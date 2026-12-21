@@ -1,0 +1,815 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌/◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.rattle_llm.crate.given as given
+from RattleIntegers.Integer use magnitude
+from Rattle.rattle_llm.crate.given use
+    ops_fast-alloc_zeros_f32-given,
+    ops_fast-alloc_zeros_i8-given,
+    ops_fast-build_f16_lut-given,
+    ops_fast-dot_f32_slices_simd-given,
+    ops_fast-dot_q8_0_f32_simd-given,
+    ops_fast-dot_q8_0_q8_0_simd-given,
+    ops_fast-dot_q8_block_i32_ref-given,
+    ops_fast-f16_matvec_seq-given,
+    ops_fast-f32_matvec_seq-given,
+    ops_fast-forward_layers_fast-given,
+    ops_fast-gqa_attention_fast-given,
+    ops_fast-q8_0_matvec_f32_seq-given,
+    ops_fast-q8_0_matvec_q8_seq-given,
+    ops_fast-quantize_f32_to_q8_0_i8-given,
+    ops_fast-rmsnorm_fast-given,
+    ops_fast-swiglu_fast-given,
+    ops_fast-vec_add_fast-given,
+    forward-forward_layers-given,
+    forward-zero_vec-given,
+    gguf-impl-GgufFile-find_tensor-given,
+    gguf-parse_gguf-given,
+    gguf-skip_kv_value-given,
+    gguf-slice_eq-given,
+    model-format_layer_name-given,
+    model-impl-KvCache-new-given,
+    model-impl-Qwen2Weights-bind_from_gguf-given,
+    ops-argmax-given,
+    ops-gqa_attention-given,
+    ops-matmul_f16_ref-given,
+    ops-matmul_f32_ref-given,
+    ops-rmsnorm-given,
+    ops-rope_neox-given,
+    ops-softmax_in_place-given,
+    ops-swiglu_in_place-given,
+    ops-vec_add_in_place-given,
+    quant-dequantize_q8_0_row-given,
+    quant-dot_q8_0_ref-given,
+    quant-q8_0_matvec_ref-given,
+    quant-read_f16_slice_into-given,
+    quant-read_f32_slice_into-given,
+    quant-read_q8_0_block-given,
+    tokenizer-append_bytes-given,
+    tokenizer-choose_pow2_cap-given,
+    tokenizer-decode_gpt2_piece_into-given,
+    tokenizer-find_ascii_space-given,
+    tokenizer-fnv1a_hash-given,
+    tokenizer-fnv1a_hash_concat-given,
+    tokenizer-impl-Qwen2Tokenizer-decode-given,
+    tokenizer-impl-Qwen2Tokenizer-encode-given,
+    tokenizer-impl-Qwen2Tokenizer-encode_chunk_into-given,
+    tokenizer-impl-Qwen2Tokenizer-encode_plain_into-given,
+    tokenizer-impl-Qwen2Tokenizer-from_gguf-given,
+    tokenizer-impl-Qwen2Tokenizer-lookup_pair-given,
+    tokenizer-impl-Qwen2Tokenizer-match_special_at-given,
+    tokenizer-insert_pair_slot-given,
+    tokenizer-insert_piece_slot-given,
+    tokenizer-lookup_piece_concat-given,
+    tokenizer-lookup_piece_table-given,
+    tokenizer-next_qwen2_chunk-given,
+    tokenizer-slice_eq_concat-given
+from Rattle.core.specs.Numbers.Bits use to_f32
+from Rattle.rattle_llm.specs.LlmSpec use
+    DEFAULT_MAX_ARRAY_LEN, DEFAULT_MAX_FILE_BYTES, ValidTensorSpan, ValidTokenSeq, f16_to_f32_bits
+from native.List use get_elem?, length
+from std.Option use none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ============================================================================
+-- GGUF Parser Invariants
+-- ============================================================================
+
+abbrev pub gguf-slice_eq {𝓁} : gguf-slice_eq-given {𝓁, _}
+gguf-slice_eq = record {
+  eq_loop = λ now. now.i ≤ length now.a.now;
+  eq_loop-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub gguf-impl-GgufFile-find_tensor {𝓁} : gguf-impl-GgufFile-find_tensor-given {𝓁, _}
+gguf-impl-GgufFile-find_tensor = record {
+  find_t = λ now. now.i ≤ length now.self.now.tensors;
+  find_t-measure = λ now. length now.self.tensors - now.i;
+}
+
+abbrev pub gguf-skip_kv_value-size {𝓁} : given.gguf-skip_kv_value-size-type {𝓁}
+gguf-skip_kv_value-size _ _ _ depth = depth
+
+abbrev pub gguf-skip_kv_value {𝓁} : gguf-skip_kv_value-given {𝓁, _}
+gguf-skip_kv_value = record {
+  skip_arr = λ now.
+      (now.i ≤ now.count)
+      × (now.p2 ≤ now.cur)
+      × (now.cur ≤ length now.data.now);
+  skip_arr-measure = λ now. now.count - now.i;
+}
+
+abbrev pub gguf-parse_gguf {𝓁} : gguf-parse_gguf-given {𝓁, _}
+gguf-parse_gguf = record {
+  parse_kv = λ now.
+      (now.kv_i ≤ now.kv_count_usize)
+      × (now.pos ≤ now.file_len)
+      × (0 < now.alignment)
+      × (now.alignment ≤ 1048576)
+      × (now.meta.arch.start + now.meta.arch.len ≤ now.file_len)
+      × (now.meta.tok_model.start + now.meta.tok_model.len ≤ now.file_len)
+      × (now.meta.tok_pre.start + now.meta.tok_pre.len ≤ now.file_len)
+      × (now.meta.tokens_array_offset ≤ now.file_len)
+      × (now.meta.tokens_count ≤ DEFAULT_MAX_ARRAY_LEN)
+      × (now.meta.token_types_offset + now.meta.token_types_count * 4 ≤ now.file_len)
+      × (now.meta.token_types_count ≤ DEFAULT_MAX_ARRAY_LEN)
+      × (now.meta.merges_array_offset ≤ now.file_len)
+      × (now.meta.merges_count ≤ DEFAULT_MAX_ARRAY_LEN);
+  parse_kv-measure = λ now. now.kv_count_usize - now.kv_i;
+
+  parse_tensors = λ now.
+      (now.ti ≤ now.tensor_count_usize)
+      × (now.pos ≤ now.file_len)
+      × (length now.raw_tensors ≡ now.ti)
+      × ((k : ℕ) → (t : _) → get_elem? now.raw_tensors k ≡ Some t
+         → (t.rel_offset % now.alignment ≡ 0)
+           × (t.name_start + t.name_len ≤ now.file_len));
+  parse_tensors-measure = λ now. now.tensor_count_usize - now.ti;
+
+  parse_dims = λ now.
+      (now.d_i ≤ now.n_dims)
+      × (now.p_d ≤ now.file_len)
+      × (now.n_elems ≤ DEFAULT_MAX_FILE_BYTES);
+  parse_dims-measure = λ now. now.n_dims - now.d_i;
+
+  validate_spans = λ now.
+      (now.vi ≤ length now.raw_tensors)
+      × (length now.tensors ≡ now.vi)
+      × ((k : ℕ) → (t : _) → get_elem? now.tensors k ≡ Some t
+         → ValidTensorSpan now.data_offset now.file_len now.alignment t.rel_offset t.byte_len
+           × (t.abs_offset ≡ now.data_offset + t.rel_offset)
+           × (t.name_start + t.name_len ≤ now.file_len));
+  validate_spans-measure = λ now. length now.raw_tensors - now.vi;
+}
+
+-- ============================================================================
+-- Quantization Layer Invariants
+-- ============================================================================
+
+abbrev pub quant-read_f32_slice_into {𝓁} : quant-read_f32_slice_into-given {𝓁, _}
+quant-read_f32_slice_into = record {
+  read_f32_loop = λ now. (now.i ≤ now.n) × (length now.out.old ≡ now.n);
+  read_f32_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub quant-read_f16_slice_into {𝓁} : quant-read_f16_slice_into-given {𝓁, _}
+quant-read_f16_slice_into = record {
+  read_f16_loop = λ now. (now.i ≤ now.n) × (length now.out.old ≡ now.n);
+  read_f16_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub quant-read_q8_0_block {𝓁} : quant-read_q8_0_block-given {𝓁, _}
+quant-read_q8_0_block = record {
+  read_q8_qs = λ now. now.j ≤ 32;
+  read_q8_qs-measure = λ now. 32 - now.j;
+}
+
+abbrev pub quant-dequantize_q8_0_row {𝓁} : quant-dequantize_q8_0_row-given {𝓁, _}
+quant-dequantize_q8_0_row = record {
+  deq_blocks = λ now. (now.b ≤ now.n_blocks) × (length now.out.old ≡ length now.args.out.old);
+  deq_blocks-measure = λ now. now.n_blocks - now.b;
+  deq_elems = λ now. (now.j ≤ 32) × (length now.out.old ≡ length now.args.out.old);
+  deq_elems-measure = λ now. 32 - now.j;
+}
+
+abbrev pub quant-dot_q8_0_ref {𝓁} : quant-dot_q8_0_ref-given {𝓁, _}
+quant-dot_q8_0_ref = record {
+  dot_blocks = λ now. now.b ≤ now.n_blocks;
+  dot_blocks-measure = λ now. now.n_blocks - now.b;
+  dot_elems = λ now. now.j ≤ 32;
+  dot_elems-measure = λ now. 32 - now.j;
+}
+
+abbrev pub quant-q8_0_matvec_ref {𝓁} : quant-q8_0_matvec_ref-given {𝓁, _}
+quant-q8_0_matvec_ref = record {
+  matvec_rows = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  matvec_rows-measure = λ now. now.n_rows - now.r;
+}
+
+-- ============================================================================
+-- Qwen2 Tokenizer Invariants
+-- ============================================================================
+
+abbrev pub tokenizer-next_qwen2_chunk {𝓁} : tokenizer-next_qwen2_chunk-given {𝓁, _}
+tokenizer-next_qwen2_chunk = record {
+  scan_letters_direct = λ now. (now.start < now.p) × (now.p ≤ length now.text.now);
+  scan_letters_direct-measure = λ now. length now.text - now.p;
+  scan_letters_prefixed = λ now. (now.start < now.p) × (now.p ≤ length now.text.now);
+  scan_letters_prefixed-measure = λ now. length now.text - now.p;
+  scan_punct = λ now. (now.start < now.p) × (now.p ≤ length now.text.now);
+  scan_punct-measure = λ now. length now.text - now.p;
+  scan_punct_nl = λ now. (now.start < now.p) × (now.p ≤ length now.text.now);
+  scan_punct_nl-measure = λ now. length now.text - now.p;
+  scan_ws = λ now.
+      (now.start ≤ now.p)
+      × (now.p ≤ length now.text.now)
+      × (now.last_nl_end ≤ now.p)
+      × (now.prev_ws_end ≤ now.p);
+  scan_ws-measure = λ now. length now.text - now.p;
+}
+
+abbrev pub tokenizer-fnv1a_hash {𝓁} : tokenizer-fnv1a_hash-given {𝓁, _}
+tokenizer-fnv1a_hash = record {
+  fnv_loop = λ now. now.i ≤ length now.bytes.now;
+  fnv_loop-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub tokenizer-fnv1a_hash_concat {𝓁} : tokenizer-fnv1a_hash_concat-given {𝓁, _}
+tokenizer-fnv1a_hash_concat = record {
+  fnv_a = λ now. now.i ≤ length now.a.now;
+  fnv_a-measure = λ now. length now.a - now.i;
+  fnv_b = λ now. now.j ≤ length now.b.now;
+  fnv_b-measure = λ now. length now.b - now.j;
+}
+
+abbrev pub tokenizer-slice_eq_concat {𝓁} : tokenizer-slice_eq_concat-given {𝓁, _}
+tokenizer-slice_eq_concat = record {
+  eq_ca = λ now. now.i ≤ length now.a.now;
+  eq_ca-measure = λ now. length now.a - now.i;
+  eq_cb = λ now. now.j ≤ length now.b.now;
+  eq_cb-measure = λ now. length now.b - now.j;
+}
+
+abbrev pub tokenizer-choose_pow2_cap {𝓁} : tokenizer-choose_pow2_cap-given {𝓁, _}
+tokenizer-choose_pow2_cap = record {
+  grow_pow2 = λ now. (8 ≤ now.cap) × (now.cap ≤ 4194304);
+  grow_pow2-measure = λ now. 4194304 - now.cap;
+}
+
+abbrev pub tokenizer-decode_gpt2_piece_into {𝓁} : tokenizer-decode_gpt2_piece_into-given {𝓁, _}
+tokenizer-decode_gpt2_piece_into = record {
+  dec_gpt2 = λ now. (now.pos ≤ length now.piece.now) × (length now.args.out.old ≤ length now.out.old);
+  dec_gpt2-measure = λ now. length now.piece - now.pos;
+  push_raw = λ now. (now.k ≤ now.cl) × (length now.args.out.old ≤ length now.out.old);
+  push_raw-measure = λ now. now.cl - now.k;
+}
+
+abbrev pub tokenizer-append_bytes {𝓁} : tokenizer-append_bytes-given {𝓁, _}
+tokenizer-append_bytes = record {
+  app_bytes = λ now.
+      (now.i ≤ length now.src.now)
+      × (length now.dst.old ≡ length now.args.dst.old + now.i);
+  app_bytes-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub tokenizer-find_ascii_space {𝓁} : tokenizer-find_ascii_space-given {𝓁, _}
+tokenizer-find_ascii_space = record {
+  find_sp = λ now. now.i ≤ length now.s.now;
+  find_sp-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub tokenizer-insert_piece_slot {𝓁} : tokenizer-insert_piece_slot-given {𝓁, _}
+tokenizer-insert_piece_slot = record {
+  ins_piece = λ now. (now.steps ≤ now.cap) × (now.slot < now.cap);
+  ins_piece-measure = λ now. now.cap - now.steps;
+}
+
+abbrev pub tokenizer-insert_pair_slot {𝓁} : tokenizer-insert_pair_slot-given {𝓁, _}
+tokenizer-insert_pair_slot = record {
+  ins_pair = λ now. (now.steps ≤ now.cap) × (now.slot < now.cap);
+  ins_pair-measure = λ now. now.cap - now.steps;
+}
+
+abbrev pub tokenizer-lookup_piece_table {𝓁} : tokenizer-lookup_piece_table-given {𝓁, _}
+tokenizer-lookup_piece_table = record {
+  probe_piece = λ now. (now.steps ≤ now.cap) × (now.slot < now.cap);
+  probe_piece-measure = λ now. now.cap - now.steps;
+}
+
+abbrev pub tokenizer-lookup_piece_concat {𝓁} : tokenizer-lookup_piece_concat-given {𝓁, _}
+tokenizer-lookup_piece_concat = record {
+  probe_concat = λ now. (now.steps ≤ now.cap) × (now.slot < now.cap);
+  probe_concat-measure = λ now. now.cap - now.steps;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-lookup_pair {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-lookup_pair-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-lookup_pair = record {
+  probe_pair = λ now. (now.steps ≤ now.self.now.pair_cap) × (now.slot < now.self.now.pair_cap);
+  probe_pair-measure = λ now. now.self.pair_cap - now.steps;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-match_special_at {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-match_special_at-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-match_special_at = record {
+  scan_special = λ now.
+      (now.k ≤ length now.self.now.special_ids)
+      × (now.best_len ≤ now.rem)
+      × ((0 < now.best_len) → now.best_id < now.self.now.vocab_size);
+  scan_special-measure = λ now. length now.self.special_ids - now.k;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-encode_chunk_into {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-encode_chunk_into-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-encode_chunk_into = record {
+  lift_chunk = λ now.
+      (now.i ≤ length now.chunk.now)
+      × (length now.work ≡ now.i)
+      × ValidTokenSeq now.work now.self.now.vocab_size;
+  lift_chunk-measure = λ now. length now.chunk - now.i;
+
+  bpe_merge = λ now.
+      (length now.work ≤ length now.chunk.now)
+      × ValidTokenSeq now.work now.self.now.vocab_size;
+  bpe_merge-measure = λ now. length now.work;
+
+  find_best = λ now.
+      (now.j < length now.work)
+      × ((now.best_rank < 4294967295)
+         → (now.best_pos + 1 < length now.work) × (now.best_merged < now.self.now.vocab_size));
+  find_best-measure = λ now. length now.work - now.j;
+
+  shift_left = λ now.
+      (now.k < length now.work)
+      × (length now.work ≡ length now.work-initial)
+      × ValidTokenSeq now.work now.self.now.vocab_size;
+  shift_left-measure = λ now. length now.work - now.k;
+
+  emit_work = λ now.
+      (now.wi ≤ length now.work)
+      × (length now.out.old ≡ length now.args.out.old + now.wi)
+      × ValidTokenSeq now.out.old now.self.now.vocab_size;
+  emit_work-measure = λ now. length now.work - now.wi;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-encode_plain_into {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-encode_plain_into-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-encode_plain_into = record {
+  chunk_loop = λ now.
+      (now.pos ≤ length now.plain.now)
+      × (length now.out.old ≤ length now.args.out.old + now.pos)
+      × ValidTokenSeq now.out.old now.self.now.vocab_size;
+  chunk_loop-measure = λ now. length now.plain - now.pos;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-encode {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-encode-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-encode = record {
+  scan_text = λ now.
+      (now.seg_start ≤ now.pos)
+      × (now.pos ≤ length now.text.now)
+      × (length now.out ≤ now.seg_start)
+      × ValidTokenSeq now.out now.self.now.vocab_size;
+  scan_text-measure = λ now. length now.text - now.pos;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-decode {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-decode-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-decode = record {
+  decode_toks = λ now. now.i ≤ length now.tokens.now;
+  decode_toks-measure = λ now. length now.tokens - now.i;
+}
+
+abbrev pub tokenizer-impl-Qwen2Tokenizer-from_gguf {𝓁} :
+    tokenizer-impl-Qwen2Tokenizer-from_gguf-given {𝓁, _}
+tokenizer-impl-Qwen2Tokenizer-from_gguf = record {
+  init_piece_tbl = λ now.
+      (now.pi ≤ now.piece_cap)
+      × (length now.piece_starts ≡ now.pi)
+      × (length now.piece_lens ≡ now.pi)
+      × (length now.piece_ids ≡ now.pi)
+      × ((s : ℕ) → (st ln : ℕ)
+         → get_elem? now.piece_starts s ≡ Some st
+         → get_elem? now.piece_lens s ≡ Some ln
+         → st + ln ≤ length now.data.now);
+  init_piece_tbl-measure = λ now. now.piece_cap - now.pi;
+
+  init_b2id = λ now.
+      (now.bi ≤ 256)
+      × (length now.byte_to_id ≡ now.bi)
+      × (length now.byte_seen ≡ now.bi)
+      × ValidTokenSeq now.byte_to_id now.vocab_size;
+  init_b2id-measure = λ now. 256 - now.bi;
+
+  load_tokens = λ now.
+      (now.tid ≤ now.vocab_size)
+      × (now.pos ≤ length now.data.now)
+      × (length now.token_offsets ≡ now.tid + 1)
+      × (get_elem? now.token_offsets now.tid ≡ Some (length now.token_bytes))
+      × ((i : ℕ) → (s e : ℕ)
+         → get_elem? now.token_offsets i ≡ Some s
+         → get_elem? now.token_offsets (i + 1) ≡ Some e
+         → (s ≤ e) × (e ≤ length now.token_bytes))
+      × (length now.byte_to_id ≡ 256)
+      × (length now.byte_seen ≡ 256)
+      × ValidTokenSeq now.byte_to_id now.vocab_size
+      × (length now.special_starts ≡ length now.special_ids)
+      × (length now.special_lens ≡ length now.special_ids)
+      × ValidTokenSeq now.special_ids now.vocab_size
+      × ((k : ℕ) → (st ln : ℕ)
+         → get_elem? now.special_starts k ≡ Some st
+         → get_elem? now.special_lens k ≡ Some ln
+         → st + ln ≤ length now.token_bytes)
+      × (length now.piece_starts ≡ now.piece_cap)
+      × (length now.piece_lens ≡ now.piece_cap)
+      × (length now.piece_ids ≡ now.piece_cap)
+      × ((s : ℕ) → (st ln : ℕ)
+         → get_elem? now.piece_starts s ≡ Some st
+         → get_elem? now.piece_lens s ≡ Some ln
+         → st + ln ≤ length now.data.now);
+  load_tokens-measure = λ now. now.vocab_size - now.tid;
+
+  check_b2id = λ now. now.cb ≤ 256;
+  check_b2id-measure = λ now. 256 - now.cb;
+
+  init_pair_tbl = λ now.
+      (now.qi ≤ now.pair_cap)
+      × (length now.pair_left ≡ now.qi)
+      × (length now.pair_right ≡ now.qi)
+      × (length now.pair_rank ≡ now.qi)
+      × (length now.pair_merged ≡ now.qi)
+      × ValidTokenSeq now.pair_merged now.vocab_size;
+  init_pair_tbl-measure = λ now. now.pair_cap - now.qi;
+
+  load_merges = λ now.
+      (now.rank ≤ now.merges_count)
+      × (now.mpos ≤ length now.data.now)
+      × (length now.pair_left ≡ now.pair_cap)
+      × (length now.pair_right ≡ now.pair_cap)
+      × (length now.pair_rank ≡ now.pair_cap)
+      × (length now.pair_merged ≡ now.pair_cap)
+      × ValidTokenSeq now.pair_merged now.vocab_size;
+  load_merges-measure = λ now. now.merges_count - now.rank;
+}
+
+-- ============================================================================
+-- Qwen2 Model & KV-Cache Invariants
+-- ============================================================================
+
+abbrev pub model-impl-KvCache-new {𝓁} : model-impl-KvCache-new-given {𝓁, _}
+model-impl-KvCache-new = record {
+  init_kv = λ now. (now.i ≤ now.total) × (length now.k ≡ now.i) × (length now.v ≡ now.i);
+  init_kv-measure = λ now. now.total - now.i;
+}
+
+abbrev pub model-format_layer_name {𝓁} : model-format_layer_name-given {𝓁, _}
+model-format_layer_name = record {
+  copy_suf = λ now. now.i ≤ length now.suffix.now;
+  copy_suf-measure = λ now. length now.suffix - now.i;
+}
+
+abbrev pub model-impl-Qwen2Weights-bind_from_gguf {𝓁} : model-impl-Qwen2Weights-bind_from_gguf-given {𝓁, _}
+model-impl-Qwen2Weights-bind_from_gguf = record {
+  bind_layers = λ now.
+      (now.l ≤ now.cfg.now.n_layers)
+      × (length now.layers ≡ now.l)
+      × ((i : ℕ) → (w : _) → get_elem? now.layers i ≡ Some w
+         → (w.attn_norm.n_cols ≡ now.cfg.now.dim) × (w.attn_norm.n_rows ≡ 1) × (w.attn_norm.abs_offset + w.attn_norm.byte_len ≤ now.gguf.now.file_len)
+           × (w.attn_q.n_cols ≡ now.cfg.now.dim) × (w.attn_q.n_rows ≡ now.cfg.now.dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ now.gguf.now.file_len)
+           × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ now.cfg.now.dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ now.gguf.now.file_len) ])
+           × (w.attn_k.n_cols ≡ now.cfg.now.dim) × (w.attn_k.n_rows ≡ now.cfg.now.kv_dim) × (w.attn_k.abs_offset + w.attn_k.byte_len ≤ now.gguf.now.file_len)
+           × (elim w.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ now.cfg.now.kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ now.gguf.now.file_len) ])
+           × (w.attn_v.n_cols ≡ now.cfg.now.dim) × (w.attn_v.n_rows ≡ now.cfg.now.kv_dim) × (w.attn_v.abs_offset + w.attn_v.byte_len ≤ now.gguf.now.file_len)
+           × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ now.cfg.now.kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ now.gguf.now.file_len) ])
+           × (w.attn_output.n_cols ≡ now.cfg.now.dim) × (w.attn_output.n_rows ≡ now.cfg.now.dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ now.gguf.now.file_len)
+           × (w.ffn_norm.n_cols ≡ now.cfg.now.dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ now.gguf.now.file_len)
+           × (w.ffn_gate.n_cols ≡ now.cfg.now.dim) × (w.ffn_gate.n_rows ≡ now.cfg.now.intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ now.gguf.now.file_len)
+           × (w.ffn_up.n_cols ≡ now.cfg.now.dim) × (w.ffn_up.n_rows ≡ now.cfg.now.intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ now.gguf.now.file_len)
+           × (w.ffn_down.n_cols ≡ now.cfg.now.intermediate_size) × (w.ffn_down.n_rows ≡ now.cfg.now.dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ now.gguf.now.file_len));
+  bind_layers-measure = λ now. now.cfg.n_layers - now.l;
+}
+
+-- ============================================================================
+-- Transformer Operator Invariants
+-- ============================================================================
+
+abbrev pub ops-vec_add_in_place {𝓁} : ops-vec_add_in_place-given {𝓁, _}
+ops-vec_add_in_place = record {
+  vadd_loop = λ now. (now.i ≤ now.n) × (length now.x.old ≡ now.n);
+  vadd_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops-rmsnorm {𝓁} : ops-rmsnorm-given {𝓁, _}
+ops-rmsnorm = record {
+  rms_sum = λ now. now.i ≤ now.n;
+  rms_sum-measure = λ now. now.n - now.i;
+  rms_scale = λ now. (now.j ≤ now.n) × (length now.out.old ≡ now.n);
+  rms_scale-measure = λ now. now.n - now.j;
+}
+
+abbrev pub ops-rope_neox {𝓁} : ops-rope_neox-given {𝓁, _}
+ops-rope_neox = record {
+  rope_dim = λ now. (now.i ≤ now.half) × (length now.vec.old ≡ now.n_heads * now.head_dim);
+  rope_dim-measure = λ now. now.half - now.i;
+  rope_head = λ now. (now.h ≤ now.n_heads) × (length now.vec.old ≡ now.n_heads * now.head_dim);
+  rope_head-measure = λ now. now.n_heads - now.h;
+}
+
+abbrev pub ops-softmax_in_place {𝓁} : ops-softmax_in_place-given {𝓁, _}
+ops-softmax_in_place = record {
+  sm_max = λ now. (now.i ≤ now.len) × (length now.x.old ≡ length now.args.x.old);
+  sm_max-measure = λ now. now.len - now.i;
+  sm_exp = λ now. (now.j ≤ now.len) × (length now.x.old ≡ length now.args.x.old);
+  sm_exp-measure = λ now. now.len - now.j;
+  sm_norm = λ now. (now.k ≤ now.len) × (length now.x.old ≡ length now.args.x.old);
+  sm_norm-measure = λ now. now.len - now.k;
+}
+
+abbrev pub ops-gqa_attention {𝓁} : ops-gqa_attention-given {𝓁, _}
+ops-gqa_attention = record {
+  gqa_head = λ now.
+      (now.h ≤ now.n_heads)
+      × (length now.out.old ≡ now.n_heads * now.head_dim)
+      × (length now.att.old ≡ length now.args.att.old);
+  gqa_head-measure = λ now. now.n_heads - now.h;
+  gqa_score_t = λ now. (now.t ≤ now.seq_len) × (length now.att.old ≡ length now.args.att.old);
+  gqa_score_t-measure = λ now. now.seq_len - now.t;
+  gqa_score_d = λ now. now.d ≤ now.head_dim;
+  gqa_score_d-measure = λ now. now.head_dim - now.d;
+  gqa_zero_d = λ now. (now.d0 ≤ now.head_dim) × (length now.out.old ≡ now.n_heads * now.head_dim);
+  gqa_zero_d-measure = λ now. now.head_dim - now.d0;
+  gqa_val_t = λ now. (now.t2 ≤ now.seq_len) × (length now.out.old ≡ now.n_heads * now.head_dim);
+  gqa_val_t-measure = λ now. now.seq_len - now.t2;
+  gqa_val_d = λ now. (now.d2 ≤ now.head_dim) × (length now.out.old ≡ now.n_heads * now.head_dim);
+  gqa_val_d-measure = λ now. now.head_dim - now.d2;
+}
+
+abbrev pub ops-swiglu_in_place {𝓁} : ops-swiglu_in_place-given {𝓁, _}
+ops-swiglu_in_place = record {
+  swiglu_loop = λ now. (now.i ≤ now.n) × (length now.gate.old ≡ now.n);
+  swiglu_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops-matmul_f32_ref {𝓁} : ops-matmul_f32_ref-given {𝓁, _}
+ops-matmul_f32_ref = record {
+  mm_f32_r = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  mm_f32_r-measure = λ now. now.n_rows - now.r;
+  mm_f32_c = λ now. now.c ≤ now.n_cols;
+  mm_f32_c-measure = λ now. now.n_cols - now.c;
+}
+
+abbrev pub ops-matmul_f16_ref {𝓁} : ops-matmul_f16_ref-given {𝓁, _}
+ops-matmul_f16_ref = record {
+  mm_f16_r = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  mm_f16_r-measure = λ now. now.n_rows - now.r;
+  mm_f16_c = λ now. now.c ≤ now.n_cols;
+  mm_f16_c-measure = λ now. now.n_cols - now.c;
+}
+
+abbrev pub ops-argmax {𝓁} : ops-argmax-given {𝓁, _}
+ops-argmax = record {
+  argmax_loop = λ now. (now.i ≤ now.n) × (now.best_idx < now.n);
+  argmax_loop-measure = λ now. now.n - now.i;
+}
+
+-- ============================================================================
+-- Forward Pass Invariants
+-- ============================================================================
+
+abbrev pub forward-zero_vec {𝓁} : forward-zero_vec-given {𝓁, _}
+forward-zero_vec = record {
+  zvec_loop = λ now. (now.i ≤ now.len) × (length now.v ≡ now.i);
+  zvec_loop-measure = λ now. now.len - now.i;
+}
+
+abbrev pub forward-forward_layers {𝓁} : forward-forward_layers-given {𝓁, _}
+forward-forward_layers = record {
+  fwd_layers = λ now.
+      (now.layer ≤ now.cfg.now.n_layers)
+      × (now.kv.old.n_layers ≡ now.cfg.now.n_layers)
+      × (now.kv.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.kv.old.n_kv_heads ≡ now.cfg.now.n_kv_heads)
+      × (now.kv.old.head_dim ≡ now.cfg.now.head_dim)
+      × (now.scratch.old.dim ≡ now.cfg.now.dim)
+      × (now.scratch.old.kv_dim ≡ now.cfg.now.kv_dim)
+      × (now.scratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.scratch.old.vocab_size ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.x ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb2 ≡ now.cfg.now.dim)
+      × (length now.scratch.old.norm_buf ≡ now.cfg.now.dim)
+      × (length now.scratch.old.kv_bias_buf ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.q ≡ now.cfg.now.dim)
+      × (length now.scratch.old.k ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size);
+  fwd_layers-measure = λ now. now.cfg.n_layers - now.layer;
+
+  store_kv_h = λ now.
+      (now.kvh ≤ now.cfg.now.n_kv_heads)
+      × (now.kv.old.n_layers ≡ now.cfg.now.n_layers)
+      × (now.kv.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.kv.old.n_kv_heads ≡ now.cfg.now.n_kv_heads)
+      × (now.kv.old.head_dim ≡ now.cfg.now.head_dim);
+  store_kv_h-measure = λ now. now.cfg.n_kv_heads - now.kvh;
+
+  store_kv_d = λ now.
+      (now.d ≤ now.cfg.now.head_dim)
+      × (now.kv.old.n_layers ≡ now.cfg.now.n_layers)
+      × (now.kv.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.kv.old.n_kv_heads ≡ now.cfg.now.n_kv_heads)
+      × (now.kv.old.head_dim ≡ now.cfg.now.head_dim);
+  store_kv_d-measure = λ now. now.cfg.head_dim - now.d;
+}
+
+-- ============================================================================
+-- Fast SIMD & Multi-Threaded Path Invariants (`src/ops_fast.rt`)
+-- ============================================================================
+
+abbrev pub ops_fast-dot_q8_block_i32_ref {𝓁} : ops_fast-dot_q8_block_i32_ref-given {𝓁, _}
+ops_fast-dot_q8_block_i32_ref = record {
+  q8_ref_loop = λ now. (now.j ≤ 32) × (magnitude now.acc ≤ 16384 * now.j);
+  q8_ref_loop-measure = λ now. 32 - now.j;
+}
+
+abbrev pub ops_fast-quantize_f32_to_q8_0_i8 {𝓁} : ops_fast-quantize_f32_to_q8_0_i8-given {𝓁, _}
+ops_fast-quantize_f32_to_q8_0_i8 = record {
+  quant_blocks = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.scales.old ≡ now.n_blocks)
+      × (length now.quants.old ≡ length now.x.now);
+  quant_blocks-measure = λ now. now.n_blocks - now.b;
+
+  amax_loop = λ now. now.k ≤ 8;
+  amax_loop-measure = λ now. 8 - now.k;
+}
+
+abbrev pub ops_fast-dot_q8_0_q8_0_simd {𝓁} : ops_fast-dot_q8_0_q8_0_simd-given {𝓁, _}
+ops_fast-dot_q8_0_q8_0_simd = record {
+  dot_q8q8_loop = λ now. now.b ≤ now.n_blocks;
+  dot_q8q8_loop-measure = λ now. now.n_blocks - now.b;
+}
+
+abbrev pub ops_fast-dot_q8_0_f32_simd {𝓁} : ops_fast-dot_q8_0_f32_simd-given {𝓁, _}
+ops_fast-dot_q8_0_f32_simd = record {
+  dot_q8f32_loop = λ now. now.b ≤ now.n_blocks;
+  dot_q8f32_loop-measure = λ now. now.n_blocks - now.b;
+}
+
+abbrev pub ops_fast-dot_f32_slices_simd {𝓁} : ops_fast-dot_f32_slices_simd-given {𝓁, _}
+ops_fast-dot_f32_slices_simd = record {
+  dot_f32_vec = λ now. now.c ≤ now.chunks;
+  dot_f32_vec-measure = λ now. now.chunks - now.c;
+
+  dot_f32_tail = λ now. now.i ≤ now.n;
+  dot_f32_tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops_fast-vec_add_fast {𝓁} : ops_fast-vec_add_fast-given {𝓁, _}
+ops_fast-vec_add_fast = record {
+  vadd_fast_vec = λ now. (now.c ≤ now.chunks) × (length now.x.old ≡ now.n);
+  vadd_fast_vec-measure = λ now. now.chunks - now.c;
+
+  vadd_fast_tail = λ now. (now.i ≤ now.n) × (length now.x.old ≡ now.n);
+  vadd_fast_tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops_fast-rmsnorm_fast {𝓁} : ops_fast-rmsnorm_fast-given {𝓁, _}
+ops_fast-rmsnorm_fast = record {
+  rms_fast_sum = λ now. now.c ≤ now.chunks;
+  rms_fast_sum-measure = λ now. now.chunks - now.c;
+
+  rms_fast_sum_tail = λ now. now.i ≤ now.n;
+  rms_fast_sum_tail-measure = λ now. now.n - now.i;
+
+  rms_fast_scale = λ now. (now.c2 ≤ now.chunks) × (length now.out.old ≡ now.n);
+  rms_fast_scale-measure = λ now. now.chunks - now.c2;
+
+  rms_fast_scale_tail = λ now. (now.j ≤ now.n) × (length now.out.old ≡ now.n);
+  rms_fast_scale_tail-measure = λ now. now.n - now.j;
+}
+
+abbrev pub ops_fast-swiglu_fast {𝓁} : ops_fast-swiglu_fast-given {𝓁, _}
+ops_fast-swiglu_fast = record {
+  swiglu_fast_vec = λ now. (now.c ≤ now.chunks) × (length now.hb.old ≡ now.n);
+  swiglu_fast_vec-measure = λ now. now.chunks - now.c;
+
+  swiglu_fast_tail = λ now. (now.i ≤ now.n) × (length now.hb.old ≡ now.n);
+  swiglu_fast_tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops_fast-gqa_attention_fast {𝓁} : ops_fast-gqa_attention_fast-given {𝓁, _}
+ops_fast-gqa_attention_fast = record {
+  gqa_fast_head = λ now.
+      (now.h ≤ now.n_heads)
+      × (length now.out.old ≡ now.n_heads * now.head_dim)
+      × (now.att_len ≤ length now.att.old);
+  gqa_fast_head-measure = λ now. now.n_heads - now.h;
+
+  gqa_fast_score_t = λ now. (now.t ≤ now.att_len) × (now.att_len ≤ length now.att.old);
+  gqa_fast_score_t-measure = λ now. now.att_len - now.t;
+
+  gqa_fast_zero = λ now. (now.d0 ≤ now.head_dim) × (length now.out.old ≡ now.n_heads * now.head_dim);
+  gqa_fast_zero-measure = λ now. now.head_dim - now.d0;
+
+  gqa_fast_val_t = λ now.
+      (now.t2 ≤ now.att_len)
+      × (length now.out.old ≡ now.n_heads * now.head_dim)
+      × (now.att_len ≤ length now.att.old);
+  gqa_fast_val_t-measure = λ now. now.att_len - now.t2;
+
+  gqa_fast_val_vec = λ now. (now.c ≤ now.chunks) × (length now.out.old ≡ now.n_heads * now.head_dim);
+  gqa_fast_val_vec-measure = λ now. now.chunks - now.c;
+
+  gqa_fast_val_tail = λ now. (now.d ≤ now.head_dim) × (length now.out.old ≡ now.n_heads * now.head_dim);
+  gqa_fast_val_tail-measure = λ now. now.head_dim - now.d;
+}
+
+abbrev pub ops_fast-q8_0_matvec_q8_seq {𝓁} : ops_fast-q8_0_matvec_q8_seq-given {𝓁, _}
+ops_fast-q8_0_matvec_q8_seq = record {
+  q8_seq_rows = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  q8_seq_rows-measure = λ now. now.n_rows - now.r;
+}
+
+abbrev pub ops_fast-q8_0_matvec_f32_seq {𝓁} : ops_fast-q8_0_matvec_f32_seq-given {𝓁, _}
+ops_fast-q8_0_matvec_f32_seq = record {
+  q8f32_seq_rows = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  q8f32_seq_rows-measure = λ now. now.n_rows - now.r;
+}
+
+abbrev pub ops_fast-f32_matvec_seq {𝓁} : ops_fast-f32_matvec_seq-given {𝓁, _}
+ops_fast-f32_matvec_seq = record {
+  f32_seq_rows = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  f32_seq_rows-measure = λ now. now.n_rows - now.r;
+
+  f32_seq_cols = λ now. now.c ≤ now.n_cols;
+  f32_seq_cols-measure = λ now. now.n_cols - now.c;
+}
+
+abbrev pub ops_fast-f16_matvec_seq {𝓁} : ops_fast-f16_matvec_seq-given {𝓁, _}
+ops_fast-f16_matvec_seq = record {
+  f16_seq_rows = λ now. (now.r ≤ now.n_rows) × (length now.out.old ≡ now.n_rows);
+  f16_seq_rows-measure = λ now. now.n_rows - now.r;
+
+  f16_seq_cols = λ now. now.c ≤ now.n_cols;
+  f16_seq_cols-measure = λ now. now.n_cols - now.c;
+}
+
+abbrev pub ops_fast-alloc_zeros_f32 {𝓁} : ops_fast-alloc_zeros_f32-given {𝓁, _}
+ops_fast-alloc_zeros_f32 = record {
+  az_f32 = λ now. (now.i ≤ now.n) × (length now.v ≡ now.i);
+  az_f32-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops_fast-alloc_zeros_i8 {𝓁} : ops_fast-alloc_zeros_i8-given {𝓁, _}
+ops_fast-alloc_zeros_i8 = record {
+  az_i8 = λ now. (now.i ≤ now.n) × (length now.v ≡ now.i);
+  az_i8-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops_fast-forward_layers_fast {𝓁} : ops_fast-forward_layers_fast-given {𝓁, _}
+ops_fast-forward_layers_fast = record {
+  fwd_fast_layers = λ now.
+      (now.layer ≤ now.cfg.now.n_layers)
+      × (now.kv.old.n_layers ≡ now.cfg.now.n_layers)
+      × (now.kv.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.kv.old.n_kv_heads ≡ now.cfg.now.n_kv_heads)
+      × (now.kv.old.head_dim ≡ now.cfg.now.head_dim)
+      × (now.scratch.old.dim ≡ now.cfg.now.dim)
+      × (now.scratch.old.kv_dim ≡ now.cfg.now.kv_dim)
+      × (now.scratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.scratch.old.vocab_size ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.x ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb2 ≡ now.cfg.now.dim)
+      × (length now.scratch.old.norm_buf ≡ now.cfg.now.dim)
+      × (length now.scratch.old.kv_bias_buf ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.q ≡ now.cfg.now.dim)
+      × (length now.scratch.old.k ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size)
+      × (now.qscratch.old.dim ≡ now.cfg.now.dim)
+      × (length now.qscratch.old.f16_lut ≡ 65536)
+      × (now.qscratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (length now.qscratch.old.dim_scales ≡ now.cfg.now.dim / 32)
+      × (length now.qscratch.old.dim_quants ≡ now.cfg.now.dim)
+      × (length now.qscratch.old.inter_scales ≡ now.cfg.now.intermediate_size / 32)
+      × (length now.qscratch.old.inter_quants ≡ now.cfg.now.intermediate_size);
+  fwd_fast_layers-measure = λ now. now.cfg.n_layers - now.layer;
+
+  store_kv_fast_h = λ now.
+      (now.kvh ≤ now.cfg.now.n_kv_heads)
+      × (now.kv.old.n_layers ≡ now.cfg.now.n_layers)
+      × (now.kv.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.kv.old.n_kv_heads ≡ now.cfg.now.n_kv_heads)
+      × (now.kv.old.head_dim ≡ now.cfg.now.head_dim);
+  store_kv_fast_h-measure = λ now. now.cfg.n_kv_heads - now.kvh;
+
+  store_kv_fast_d = λ now.
+      (now.d ≤ now.cfg.now.head_dim)
+      × (now.kv.old.n_layers ≡ now.cfg.now.n_layers)
+      × (now.kv.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.kv.old.n_kv_heads ≡ now.cfg.now.n_kv_heads)
+      × (now.kv.old.head_dim ≡ now.cfg.now.head_dim);
+  store_kv_fast_d-measure = λ now. now.cfg.head_dim - now.d;
+}
+
+abbrev pub ops_fast-build_f16_lut {𝓁} : ops_fast-build_f16_lut-given {𝓁, _}
+ops_fast-build_f16_lut = record {
+  f16_lut_loop = λ now.
+      (now.h ≤ 65536)
+      × (length now.lut ≡ now.h)
+      × ((k : ℕ) → (v : _) → get_elem? now.lut k ≡ Some v → v ≡ to_f32 (f16_to_f32_bits k));
+  f16_lut_loop-measure = λ now. 65536 - now.h;
+}

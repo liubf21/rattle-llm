@@ -1,0 +1,40 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for end-to-end Qwen2 forward pass (`src/forward.rt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod Forward ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattle_llm.crate.needs use
+    forward-forward_layers-in_bounds-value-2-goal,
+    forward-forward_layers-in_bounds-value-3-goal,
+    forward-forward_layers-overflow_mul-base-goal
+from Rattle.rattle_llm.crate.proofs.SpecTheorems use stride_bound
+from native.List use length
+from native.Nat use mul-le-mul_right
+from std.Path use ap, ◌≡◌
+
+pub forward-forward_layers-overflow_mul-base {𝓁} :
+    forward-forward_layers-overflow_mul-base-goal {𝓁}
+forward-forward_layers-overflow_mul-base known =
+    let cfg = known.args.cfg.now in
+    let h1 : known.store_kv_h.kvh * cfg.head_dim ≤ cfg.n_kv_heads * cfg.head_dim =
+        mul-le-mul_right cfg.head_dim (omega known.store_kv_h-test.is) in
+    omega (h1, known.wide_words.address_space)
+
+pub forward-forward_layers-in_bounds-value-2 {𝓁} :
+    forward-forward_layers-in_bounds-value-2-goal {𝓁}
+forward-forward_layers-in_bounds-value-2 known =
+    let cfg = known.args.cfg.now in
+    let h = stride_bound known.store_kv_h.kvh known.store_kv_d.d cfg.n_kv_heads cfg.head_dim
+              known.store_kv_h-test.is known.store_kv_d-test.is in
+    grind_qf (h, known.base.is, ap length known.deref.ensures.value)
+
+pub forward-forward_layers-in_bounds-value-3 {𝓁} :
+    forward-forward_layers-in_bounds-value-3-goal {𝓁}
+forward-forward_layers-in_bounds-value-3 known =
+    let cfg = known.args.cfg.now in
+    let h = stride_bound known.store_kv_h.kvh known.store_kv_d.d cfg.n_kv_heads cfg.head_dim
+              known.store_kv_h-test.is known.store_kv_d-test.is in
+    grind_qf (h, known.base.is, ap length known.deref-2.ensures.value)

@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI — Frozen Spec, Hygiene, Benchmark Gate & AnTT Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-spec:
+    name: Frozen Spec, Zero-Escape Audit & Fail-Closed Benchmark Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify frozen specs/LlmSpec.antt SHA-256
+        run: |
+          printf '%s  specs/LlmSpec.antt\n' 019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290 \
+            | sha256sum -c -
+
+      - name: Verify zero proof escapes or unsafe blocks
+        run: |
+          python3 - << 'EOF'
+          import os, re, sys
+          pat = re.compile(
+              r'\b(unsafe|admit|sorry|axioms?|unproved|trust_me|unchecked)\b'
+              r'|#\[partial\]'
+              r'|\bproved\s*=\s*False\b'
+          )
+          roots = ["src", "specs", "proofs", "smoke", "tests", "BUILD.bazel", "MODULE.bazel"]
+          hits = []
+          def strip_comment(path, line):
+              if path.endswith(".rt"):
+                  return line.split("//", 1)[0]
+              if path.endswith(".antt"):
+                  return line.split("--", 1)[0]
+              return line.split("#", 1)[0]
+          def scan(path):
+              if path.endswith(".py"):
+                  return
+              with open(path, "r", encoding="utf-8") as f:
+                  for lineno, line in enumerate(f, 1):
+                      code = strip_comment(path, line)
+                      if pat.search(code):
+                          hits.append(f"{path}:{lineno}: {line.rstrip()}")
+          for r in roots:
+              if os.path.isfile(r):
+                  scan(r)
+              elif os.path.isdir(r):
+                  for dp, _, fns in os.walk(r):
+                      for fn in sorted(fns):
+                          scan(os.path.join(dp, fn))
+          if hits:
+              print("ERROR: Proof escape, #[partial], or unsafe detected:", file=sys.stderr)
+              for h in hits:
+                  print("  " + h, file=sys.stderr)
+              sys.exit(1)
+          print("Zero-escape audit passed.")
+          EOF
+
+      - name: Verify no GGUF weight files are committed
+        run: |
+          if [ -n "$(find . -maxdepth 4 -name '*.gguf' 2>/dev/null)" ]; then
+            echo "ERROR: .gguf model files must never be committed to the repository!"
+            exit 1
+          fi
+
+      - name: Run fail-closed benchmark gate positive/negative regression tests
+        run: bash bench/test_gate.sh
+
+  proof-toolchain-notice:
+    name: Notice — Proof Build Skipped (No Trusted Rattle Runner)
+    runs-on: ubuntu-latest
+    needs: hygiene-and-spec
+    if: vars.RATTLE_TOOLCHAIN_AVAILABLE != 'true' || github.event_name == 'pull_request'
+    steps:
+      - name: Report skipped AnTT proof verification clearly
+        run: |
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            echo "::warning::AnTT proof build/test job on self-hosted runners is intentionally SKIPPED on pull_request events so untrusted PR code never executes on self-hosted infrastructure."
+          else
+            echo "::warning::AnTT proof build/test job was SKIPPED because repository variable RATTLE_TOOLCHAIN_AVAILABLE is not 'true'. Provision an isolated, ephemeral [self-hosted, linux, x64] runner with Rattle 0.2.0 (see REPRODUCE.md) before enabling RATTLE_TOOLCHAIN_AVAILABLE=true."
+          fi
+          {
+            echo "## ⚠️ AnTT Proof Verification Not Run in This Workflow"
+            echo ""
+            echo "Only static frozen-spec, zero-escape, and benchmark-gate checks ran on \`ubuntu-latest\`."
+            echo "Self-hosted AnTT proof builds run only on trusted \`push\` (main) or \`workflow_dispatch\` events when \`vars.RATTLE_TOOLCHAIN_AVAILABLE == 'true'\` and an isolated ephemeral runner is provisioned (never on untrusted \`pull_request\` events)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Security boundary: NEVER run untrusted pull_request workflows on persistent self-hosted runners.
+  # Only enable vars.RATTLE_TOOLCHAIN_AVAILABLE='true' when backed by an isolated, ephemeral runner.
+  build-and-prove:
+    name: Bazel Build, AnTT Proofs & Tests (Rattle 0.2.0)
+    runs-on: [self-hosted, linux, x64]
+    needs: hygiene-and-spec
+    if: >-
+      vars.RATTLE_TOOLCHAIN_AVAILABLE == 'true'
+      && github.event_name != 'pull_request'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and verify all AnTT proofs
+        run: bazel build //...
+
+      - name: Ensure zero .unproved or .axioms artifacts
+        run: |
+          if [ -n "$(find bazel-bin/ -name '*.unproved' -o -name '*.axioms' 2>/dev/null)" ]; then
+            echo "ERROR: Found .unproved or .axioms artifacts in bazel-bin/"
+            exit 1
+          fi
+
+      - name: Run all test targets
+        run: bazel test //... --nocache_test_results --test_output=errors
+
+      - name: Smoke-test static-PIE CLI malformed GGUF bomb rejection under 320 MiB RLIMIT_AS
+        run: |
+          BOMB="$(mktemp)"
+          python3 -c 'import struct, sys; open(sys.argv[1], "wb").write(struct.pack("<IIQQ", 0x46554747, 3, 10**12, 10**12))' "$BOMB"
+          set +e
+          (ulimit -v $((320 * 1024)); ./bazel-bin/rattle_llm_cli inspect "$BOMB")
+          RC=$?
+          set -e
+          rm -f "$BOMB"
+          test "$RC" -eq 2

@@ -1,0 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ops ⦃this_target : ThisTarget⦄ where

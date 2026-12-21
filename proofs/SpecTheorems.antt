@@ -1,0 +1,335 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs of all 7 core specification theorem targets in
+-- `specs/LlmSpec.antt`, plus concrete Qwen2.5-0.5B-Instruct validity witnesses
+-- and IEEE-754 binary16 conversion spot checks. Zero custom axioms.
+
+from RattleGenerated.Prelude use ThisTarget, inl, inr, ◌⊎◌
+mod SpecTheorems ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rattle_llm.specs.LlmSpec use
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_KV, DEFAULT_MAX_TENSORS, F16_BYTES, F32_BYTES,
+    GGML_TYPE_Q8_0, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_3, Q8_0_BLOCK_BYTES,
+    Q8_0_BLOCK_ELEMS, SpecAlignUpSound, SpecArgmaxInBounds, SpecF16ToF32BitsInU32,
+    SpecGqaKvHeadInBounds, SpecKvOffsetInBounds, SpecQ8_0MatrixBytesAgree,
+    SpecValidTensorSpanNoOverflow, ValidGgufLayout, ValidQ8_0Qwen2Dims, ValidQwen2Config,
+    ValidTensorSpan, align_up, argmax_idx, argmax_loop, f16_exp, f16_mant, f16_sign,
+    f16_to_f32_bits, gqa_group_size, gqa_kv_head, kv_cache_len, kv_offset, q8_0_matrix_bytes,
+    q8_0_row_bytes, tensor_byte_size
+from native.Bits use bit_or-lt-two-pow, log2_self-le, two-pow-le-two-pow
+from native.Bool use eqb, ltb
+from native.Decide use dec_le
+from native.List use length
+from native.Nat use
+    div-add-mod', div-lt_iff_lt-mul, dvd_of_mod-eq-zero, mod-lt, mul-div_assoc, mul-div_cancel',
+    mul-le-mul_right, mul-mod-mod, mul-mod_left, mul_assoc, mul_comm, suc-mul, zero-lt-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. General Arithmetic & Stride Helpers
+-- ============================================================================
+
+pub bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+pub eqb_zero_false_of_pos : (n : ℕ) → 0 < n → eqb n 0 ≡ false
+eqb_zero_false_of_pos zero hpos = absurd (omega hpos)
+eqb_zero_false_of_pos (suc _) _ = grind_qf
+
+pub pos_of_eqb_zero_false : (n : ℕ) → eqb n 0 ≡ false → 0 < n
+pos_of_eqb_zero_false zero hf = absurd (grind_qf only (hf))
+pos_of_eqb_zero_false (suc _) _ = omega
+
+-- Fundamental stride bound: `a < A ∧ b < B ⇒ a * B + b < A * B`.
+pub stride_bound : (a b A B : ℕ) → a < A → b < B → a * B + b < A * B
+stride_bound a b A B ha hb =
+    let h1 : suc a * B ≤ A * B = mul-le-mul_right B ha in
+    let h2 : suc a * B ≡ a * B + B = suc-mul a B in
+    omega (h1, h2, hb)
+
+pub log2_lt_10_of_lt_1024 : (m : ℕ) → 0 < m → m < 1024 → log2 m < 10
+log2_lt_10_of_lt_1024 m hpos hlt =
+    elim (dec_le 10 (log2 m)) [
+      | yes hge ↦
+          let hpow : 2 ^ 10 ≤ 2 ^ log2 m = two-pow-le-two-pow 10 (log2 m) hge in
+          let hle : 2 ^ log2 m ≤ m = log2_self-le m hpos in
+          absurd (omega (hpow, hle, hlt))
+      | no hnot ↦ omega hnot
+    ]
+
+-- ============================================================================
+-- 2. Theorem 1: KV-Cache Addressing Safety (`SpecKvOffsetInBounds`)
+-- ============================================================================
+
+pub kv_offset_in_bounds : SpecKvOffsetInBounds
+kv_offset_in_bounds n_layers max_seq_len n_kv_heads head_dim layer pos kv_head d hl hp hk hd =
+    let s1 : layer * max_seq_len + pos < n_layers * max_seq_len =
+        stride_bound layer pos n_layers max_seq_len hl hp in
+    let s2 : (layer * max_seq_len + pos) * n_kv_heads + kv_head
+             < (n_layers * max_seq_len) * n_kv_heads =
+        stride_bound (layer * max_seq_len + pos) kv_head
+          (n_layers * max_seq_len) n_kv_heads s1 hk in
+    stride_bound ((layer * max_seq_len + pos) * n_kv_heads + kv_head) d
+      ((n_layers * max_seq_len) * n_kv_heads) head_dim s2 hd
+
+-- ============================================================================
+-- 3. Theorem 2: GQA Query-to-KV Head Mapping (`SpecGqaKvHeadInBounds`)
+-- ============================================================================
+
+pub gqa_kv_head_in_bounds : SpecGqaKvHeadInBounds
+gqa_kv_head_in_bounds n_heads n_kv_heads q_head hh hkv hmod hq =
+    let hdvd = dvd_of_mod-eq-zero n_kv_heads hmod in
+    let hprod : n_kv_heads * (n_heads / n_kv_heads) ≡ n_heads =
+        mul-div_cancel' n_kv_heads hdvd in
+    let hgpos : 0 < gqa_group_size n_heads n_kv_heads =
+        elim (dec_le 1 (n_heads / n_kv_heads)) [
+          | yes h1 ↦ h1
+          | no h0 ↦
+              let hz : n_heads / n_kv_heads ≡ 0 = omega h0 in
+              let hnh0 : n_kv_heads * 0 ≡ n_heads =
+                  ap (λ k. n_kv_heads * k) (sym hz) ∙ hprod in
+              absurd (omega (hnh0, hh))
+        ] in
+    let hlt_prod : q_head < n_kv_heads * gqa_group_size n_heads n_kv_heads =
+        omega (hq, hprod) in
+    (div-lt_iff_lt-mul hgpos).1 hlt_prod
+
+-- ============================================================================
+-- 4. Theorem 3: Q8_0 Matrix Byte-Size Agreement (`SpecQ8_0MatrixBytesAgree`)
+-- ============================================================================
+
+pub q8_0_matrix_bytes_agree : SpecQ8_0MatrixBytesAgree
+q8_0_matrix_bytes_agree n_rows n_cols hmod =
+    let hmod_prod : (n_rows * n_cols) % Q8_0_BLOCK_ELEMS ≡ 0 =
+        sym (mul-mod-mod n_rows n_cols Q8_0_BLOCK_ELEMS)
+        ∙ ap (λ r. n_rows * r % Q8_0_BLOCK_ELEMS) hmod
+        ∙ omega in
+    let hdvd = dvd_of_mod-eq-zero Q8_0_BLOCK_ELEMS hmod in
+    let hdiv : (n_rows * n_cols) / Q8_0_BLOCK_ELEMS ≡ n_rows * (n_cols / Q8_0_BLOCK_ELEMS) =
+        mul-div_assoc Q8_0_BLOCK_ELEMS n_rows hdvd in
+    let hbytes : q8_0_row_bytes (n_rows * n_cols) ≡ q8_0_matrix_bytes n_rows n_cols =
+        ap (λ q. q * Q8_0_BLOCK_BYTES) hdiv
+        ∙ mul_assoc n_rows (n_cols / Q8_0_BLOCK_ELEMS) Q8_0_BLOCK_BYTES in
+    let heqb : eqb ((n_rows * n_cols) % Q8_0_BLOCK_ELEMS) 0 ≡ true =
+        ap (λ x. eqb x 0) hmod_prod in
+    ap (λ b. cond b (Some (q8_0_row_bytes (n_rows * n_cols))) None) heqb
+    ∙ ap Some hbytes
+
+-- ============================================================================
+-- 5. Theorem 4: Tensor Span Overflow-Freedom (`SpecValidTensorSpanNoOverflow`)
+-- ============================================================================
+
+pub valid_tensor_span_no_overflow : SpecValidTensorSpanNoOverflow
+valid_tensor_span_no_overflow _ file_size _ _ _ hspan =
+    let h_in = hspan.3 in
+    let h_max = hspan.4 in
+    (h_in, omega (h_in, h_max))
+
+-- ============================================================================
+-- 6. Theorem 5: Alignment Rounding Soundness (`SpecAlignUpSound`)
+-- ============================================================================
+
+pub align_up_sound : SpecAlignUpSound
+align_up_sound offset alignment hpos =
+    let heqb : eqb alignment 0 ≡ false = eqb_zero_false_of_pos alignment hpos in
+    let h_unfold : align_up offset alignment ≡ ((offset + (alignment - 1)) / alignment) * alignment =
+        ap (λ b. cond b offset (((offset + (alignment - 1)) / alignment) * alignment)) heqb in
+    let q = (offset + (alignment - 1)) / alignment in
+    let r = (offset + (alignment - 1)) % alignment in
+    let h_dm : q * alignment + r ≡ offset + (alignment - 1) =
+        div-add-mod' (offset + (alignment - 1)) alignment in
+    let h_rlt : r < alignment = mod-lt (offset + (alignment - 1)) hpos in
+    let h_ge : offset ≤ q * alignment = omega (h_dm, h_rlt, hpos) in
+    let h_mod : (q * alignment) % alignment ≡ 0 = mul-mod_left q alignment in
+    (omega (h_ge, h_unfold), ap (λ x. x % alignment) h_unfold ∙ h_mod)
+
+-- ============================================================================
+-- 7. Theorem 6: IEEE-754 f16 -> f32 Bit-Width Bound (`SpecF16ToF32BitsInU32`)
+-- ============================================================================
+
+pub f16_to_f32_bits_in_u32 : SpecF16ToF32BitsInU32
+f16_to_f32_bits_in_u32 h =
+    let s = f16_sign h in
+    let e = f16_exp h in
+    let m = f16_mant h in
+    let hs : s < 2 = mod-lt (h / 32768) (zero-lt-suc 1) in
+    let he : e < 32 = mod-lt (h / 1024) (zero-lt-suc 31) in
+    let hm : m < 1024 = mod-lt h (zero-lt-suc 1023) in
+    elim (bool_cases (eqb e 0)) [
+      | inl he0 ↦
+          let heq : f16_to_f32_bits h ≡
+              cond (eqb m 0)
+                (s * 2147483648)
+                (s * 2147483648 + (103 + log2 m) * 8388608
+                 + ((m * (2 ^ (10 - log2 m))) % 1024) * 8192) =
+              ap (λ b. cond b
+                (cond (eqb m 0)
+                  (s * 2147483648)
+                  (s * 2147483648 + (103 + log2 m) * 8388608
+                   + ((m * (2 ^ (10 - log2 m))) % 1024) * 8192))
+                (cond (eqb e 31)
+                  (cond (eqb m 0)
+                    (s * 2147483648 + 255 * 8388608)
+                    (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192)))
+                  (s * 2147483648 + (e + 112) * 8388608 + m * 8192))) he0 in
+          elim (bool_cases (eqb m 0)) [
+            | inl hm0 ↦
+                let hres : f16_to_f32_bits h ≡ s * 2147483648 =
+                    heq ∙ ap (λ b. cond b
+                      (s * 2147483648)
+                      (s * 2147483648 + (103 + log2 m) * 8388608
+                       + ((m * (2 ^ (10 - log2 m))) % 1024) * 8192)) hm0 in
+                omega (hres, hs)
+            | inr hmne ↦
+                let hmpos : 0 < m = pos_of_eqb_zero_false m hmne in
+                let hlog : log2 m < 10 = log2_lt_10_of_lt_1024 m hmpos hm in
+                let hnm : (m * (2 ^ (10 - log2 m))) % 1024 < 1024 =
+                    mod-lt (m * (2 ^ (10 - log2 m))) (zero-lt-suc 1023) in
+                let hres : f16_to_f32_bits h ≡
+                    s * 2147483648 + (103 + log2 m) * 8388608
+                    + ((m * (2 ^ (10 - log2 m))) % 1024) * 8192 =
+                    heq ∙ ap (λ b. cond b
+                      (s * 2147483648)
+                      (s * 2147483648 + (103 + log2 m) * 8388608
+                       + ((m * (2 ^ (10 - log2 m))) % 1024) * 8192)) hmne in
+                omega (hres, hs, hlog, hnm)
+          ]
+      | inr hene0 ↦
+          let heq1 : f16_to_f32_bits h ≡
+              cond (eqb e 31)
+                (cond (eqb m 0)
+                  (s * 2147483648 + 255 * 8388608)
+                  (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192)))
+                (s * 2147483648 + (e + 112) * 8388608 + m * 8192) =
+              ap (λ b. cond b
+                (cond (eqb m 0)
+                  (s * 2147483648)
+                  (s * 2147483648 + (103 + log2 m) * 8388608
+                   + ((m * (2 ^ (10 - log2 m))) % 1024) * 8192))
+                (cond (eqb e 31)
+                  (cond (eqb m 0)
+                    (s * 2147483648 + 255 * 8388608)
+                    (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192)))
+                  (s * 2147483648 + (e + 112) * 8388608 + m * 8192))) hene0 in
+          elim (bool_cases (eqb e 31)) [
+            | inl he31 ↦
+                let heq2 : f16_to_f32_bits h ≡
+                    cond (eqb m 0)
+                      (s * 2147483648 + 255 * 8388608)
+                      (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192)) =
+                    heq1 ∙ ap (λ b. cond b
+                      (cond (eqb m 0)
+                        (s * 2147483648 + 255 * 8388608)
+                        (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192)))
+                      (s * 2147483648 + (e + 112) * 8388608 + m * 8192)) he31 in
+                elim (bool_cases (eqb m 0)) [
+                  | inl hm0 ↦
+                      let hres : f16_to_f32_bits h ≡ s * 2147483648 + 255 * 8388608 =
+                          heq2 ∙ ap (λ b. cond b
+                            (s * 2147483648 + 255 * 8388608)
+                            (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192))) hm0 in
+                      omega (hres, hs)
+                  | inr hmne ↦
+                      let hbor : bit_or 4194304 (m * 8192) < 2 ^ 23 =
+                          bit_or-lt-two-pow 23 4194304 (m * 8192) omega (omega hm) in
+                      let hres : f16_to_f32_bits h ≡
+                          s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192) =
+                          heq2 ∙ ap (λ b. cond b
+                            (s * 2147483648 + 255 * 8388608)
+                            (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192))) hmne in
+                      omega (hres, hs, hbor)
+                ]
+            | inr hene31 ↦
+                let hres : f16_to_f32_bits h ≡
+                    s * 2147483648 + (e + 112) * 8388608 + m * 8192 =
+                    heq1 ∙ ap (λ b. cond b
+                      (cond (eqb m 0)
+                        (s * 2147483648 + 255 * 8388608)
+                        (s * 2147483648 + 255 * 8388608 + bit_or 4194304 (m * 8192)))
+                      (s * 2147483648 + (e + 112) * 8388608 + m * 8192)) hene31 in
+                omega (hres, hs, he, hm)
+          ]
+    ]
+
+-- ============================================================================
+-- 8. Theorem 7: Argmax In-Bounds Safety (`SpecArgmaxInBounds`)
+-- ============================================================================
+
+pub argmax_loop_in_bounds : {A : Type 0} → (gt : A → A → Bool)
+    → (cur_idx best_idx : ℕ) → (best_val : A) → (rest : List A)
+    → best_idx < cur_idx
+    → argmax_loop gt cur_idx best_idx best_val rest < cur_idx + length rest
+unfolding argmax_loop
+argmax_loop_in_bounds _ _ _ _ [] hlt = omega hlt
+argmax_loop_in_bounds gt cur_idx best_idx best_val (x ∷ tail) hlt =
+    elim (bool_cases (gt x best_val)) [
+      | inl ht ↦
+          let ih = argmax_loop_in_bounds gt (suc cur_idx) cur_idx x tail omega in
+          let heq : argmax_loop gt cur_idx best_idx best_val (x ∷ tail)
+                    ≡ argmax_loop gt (suc cur_idx) cur_idx x tail =
+              ap (λ b. cond b
+                (argmax_loop gt (suc cur_idx) cur_idx x tail)
+                (argmax_loop gt (suc cur_idx) best_idx best_val tail)) ht in
+          omega (heq, ih)
+      | inr hf ↦
+          let ih = argmax_loop_in_bounds gt (suc cur_idx) best_idx best_val tail (omega hlt) in
+          let heq : argmax_loop gt cur_idx best_idx best_val (x ∷ tail)
+                    ≡ argmax_loop gt (suc cur_idx) best_idx best_val tail =
+              ap (λ b. cond b
+                (argmax_loop gt (suc cur_idx) cur_idx x tail)
+                (argmax_loop gt (suc cur_idx) best_idx best_val tail)) hf in
+          omega (heq, ih)
+    ]
+
+pub argmax_in_bounds : (A : Type 0) → SpecArgmaxInBounds A
+argmax_in_bounds _ _ [] hpos = absurd (omega hpos)
+argmax_in_bounds _ gt (x ∷ rest) _ =
+    let h = argmax_loop_in_bounds gt 1 0 x rest omega in
+    omega h
+
+-- ============================================================================
+-- 9. Ground-Truth Qwen2.5-0.5B-Instruct Q8_0 GGUF Witnesses & f16 Spot Checks
+-- ============================================================================
+
+-- Witness that the probed Qwen2.5-0.5B-Instruct config satisfies ValidQwen2Config
+-- and ValidQ8_0Qwen2Dims.
+pub qwen25_05b_config_valid : ValidQwen2Config 896 4864 24 14 2 64 32768 151936
+qwen25_05b_config_valid =
+    (omega, omega, omega, omega, omega, omega, omega, refl, refl, refl)
+
+pub qwen25_05b_q8_0_dims_valid : ValidQ8_0Qwen2Dims 896 4864
+qwen25_05b_q8_0_dims_valid = (refl, refl)
+
+-- Witness that the probed Qwen2.5-0.5B-Instruct Q8_0 GGUF header satisfies ValidGgufLayout.
+pub qwen25_05b_gguf_layout_valid :
+    ValidGgufLayout GGUF_MAGIC GGUF_VERSION_3 291 26 GGUF_DEFAULT_ALIGNMENT 5947744 675710816
+qwen25_05b_gguf_layout_valid =
+    (refl, refl, omega, omega, omega, refl, omega, omega)
+
+-- Exact byte size check for token_embd.weight / output.weight: [896, 151936] Q8_0.
+pub qwen25_05b_embd_bytes : q8_0_matrix_bytes 151936 896 ≡ 144643072
+qwen25_05b_embd_bytes = refl
+
+-- Exact IEEE-754 binary16 -> binary32 spot checks (0.0, -0.0, min subnormal, 1.0, -2.0, +inf).
+pub f16_check_pos_zero : f16_to_f32_bits 0 ≡ 0
+f16_check_pos_zero = refl
+
+pub f16_check_neg_zero : f16_to_f32_bits 32768 ≡ 2147483648
+f16_check_neg_zero = refl
+
+pub f16_check_min_subnormal : f16_to_f32_bits 1 ≡ 864026624
+f16_check_min_subnormal = refl
+
+pub f16_check_one : f16_to_f32_bits 15360 ≡ 1065353216
+f16_check_one = refl
+
+pub f16_check_neg_two : f16_to_f32_bits 49152 ≡ 3221225472
+f16_check_neg_two = refl
+
+pub f16_check_pos_inf : f16_to_f32_bits 31744 ≡ 2139095040
+f16_check_pos_inf = refl

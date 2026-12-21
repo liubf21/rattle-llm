@@ -1,0 +1,119 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for GGUF v3 parser (`src/gguf.rt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod Gguf ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_llm.crate.needs use
+    gguf-parse_gguf-parse_tensors-preserved-goal,
+    gguf-parse_gguf-validate_spans-preserved-goal
+from Rattle.rattle_llm.specs.LlmSpec use ValidTensorSpan
+from native.Decide use dec_lt
+from native.List use get_elem?, length, length-append
+from native.Nat use sub-zero
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub get_elem_some_lt : {A : Type 0} → (xs : List A) (i : ℕ) (v : A)
+    → get_elem? xs i ≡ Some v → i < length xs
+get_elem_some_lt [] _ _ h = absurd (grind_qf only (h))
+get_elem_some_lt (_ ∷ _) zero _ _ = omega
+get_elem_some_lt (_ ∷ xs) (suc i) v h =
+    let ih = get_elem_some_lt xs i v h in omega ih
+
+pub get_elem_append_left : {A : Type 0} → (xs ys : List A) (i : ℕ)
+    → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get_elem_append_left [] _ _ h = absurd (omega h)
+get_elem_append_left (_ ∷ _) _ zero _ = refl
+get_elem_append_left (_ ∷ xs) ys (suc i) h = get_elem_append_left xs ys i (omega h)
+
+pub get_elem_append_right : {A : Type 0} → (xs ys : List A) (i : ℕ)
+    → length xs ≤ i → get_elem? (xs ++ ys) i ≡ get_elem? ys (i - length xs)
+get_elem_append_right [] ys i _ = ap (λ k. get_elem? ys k) (sym (sub-zero i))
+get_elem_append_right (_ ∷ _) _ zero h = absurd (omega h)
+get_elem_append_right (_ ∷ xs) ys (suc i) h =
+    let eq : suc i - suc (length xs) ≡ i - length xs = omega in
+    get_elem_append_right xs ys i (omega h) ∙ ap (λ k. get_elem? ys k) (sym eq)
+
+pub length_of_snoc : {A : Type 0} → (ys xs : List A) (x : A)
+    → ys ≡ xs ++ (x ∷ []) → length ys ≡ length xs + 1
+length_of_snoc ys xs x h = ap length h ∙ length-append xs (x ∷ [])
+
+pub all_snoc : {A : Type 0} {P : A → Type 0} → (xs : List A) (x : A)
+    → ((k : ℕ) → (v : A) → get_elem? xs k ≡ Some v → P v)
+    → P x
+    → (k : ℕ) → (v : A) → get_elem? (xs ++ (x ∷ [])) k ≡ Some v → P v
+all_snoc {A} {P} xs x hxs hx k v hk =
+    elim (dec_lt k (length xs)) [
+      | yes hlt ↦
+          let heq : get_elem? xs k ≡ Some v = sym (get_elem_append_left xs (x ∷ []) k hlt) ∙ hk in
+          hxs k v heq
+      | no hge ↦
+          let hlt_all : k < length (xs ++ (x ∷ [])) = get_elem_some_lt (xs ++ (x ∷ [])) k v hk in
+          let hlen : length (xs ++ (x ∷ [])) ≡ length xs + 1 = length-append xs (x ∷ []) in
+          let hdiff : k - length xs ≡ 0 = omega (hge, hlt_all, hlen) in
+          let hget : get_elem? (x ∷ []) 0 ≡ Some v =
+              sym (ap (λ d. get_elem? (x ∷ []) d) hdiff)
+              ∙ sym (get_elem_append_right xs (x ∷ []) k (omega hge))
+              ∙ hk in
+          let hxv : x ≡ v = grind_qf only (hget) in
+          subst P hxv hx
+    ]
+
+pub gguf-parse_gguf-parse_tensors-preserved {𝓁} :
+    gguf-parse_gguf-parse_tensors-preserved-goal {𝓁}
+gguf-parse_gguf-parse_tensors-preserved known =
+    let hpush = known.push.ensures.value in
+    let hlen_snoc = length_of_snoc known.borrow-push.new known.parse_tensors.raw_tensors _ hpush in
+    let hlen : length known.borrow-push.new ≡ known.ti.result =
+        omega (hlen_snoc, known.parse_tensors.invariant.2, known.ti.is) in
+    let hpos_ok : known.in_ok-rel_offset.field-0.1 ≤ known.len-file_len.result =
+        grind_qf in
+    let hname_ok : known.in_ok-name_span.field-0.0.start + known.in_ok-name_span.field-0.0.len ≤ known.len-file_len.result =
+        grind_qf in
+    let hnew_elem :
+        (known.in_ok-rel_offset.field-0.0 % known.parse_kv.alignment ≡ 0)
+        × (known.in_ok-name_span.field-0.0.start + known.in_ok-name_span.field-0.0.len ≤ known.len-file_len.result) =
+        (known.if-rel_offset-ne0.is, hname_ok) in
+    (omega (known.parse_tensors-test.is, known.ti.is),
+     hpos_ok,
+     hlen,
+     λ k t hk.
+       all_snoc known.parse_tensors.raw_tensors _ known.parse_tensors.invariant.3 hnew_elem k t
+         (ap (λ xs. get_elem? xs k) (sym hpush) ∙ hk))
+
+pub gguf-parse_gguf-validate_spans-preserved {𝓁} :
+    gguf-parse_gguf-validate_spans-preserved-goal {𝓁}
+gguf-parse_gguf-validate_spans-preserved known =
+    let hpush = known.push-2.ensures.value in
+    let hlen_snoc = length_of_snoc known.borrow-push-2.new known.validate_spans.tensors _ hpush in
+    let hlen : length known.borrow-push-2.new ≡ known.vi.result =
+        omega (hlen_snoc, known.validate_spans.invariant.1, known.vi.is) in
+    let hraw =
+        known.parse_tensors.invariant.3 known.validate_spans.vi known.element-value.value
+          (ap (λ xs. get_elem? xs known.validate_spans.vi) (sym known.deref-t.ensures.value)
+           ∙ known.element-value.is) in
+    let hspan : ValidTensorSpan known.data_offset.result known.len-file_len.result known.parse_kv.alignment
+                  known.element-value.value.rel_offset known.element-value.value.byte_len =
+        (known.parse_kv.invariant.2,
+         hraw.0,
+         omega (known.if-data_offset_u64-file_len.is, known.data_offset.is),
+         omega (known.avail.is, known.if-rel_offset-avail.is, known.if-byte_len-avail.is,
+                known.if-data_offset_u64-file_len.is, known.data_offset.is),
+         omega (known.if-file_len-gt17179869184.is)) in
+    let hnew_elem :
+        ValidTensorSpan known.data_offset.result known.len-file_len.result known.parse_kv.alignment
+          known.element-value.value.rel_offset known.element-value.value.byte_len
+        × (known.data_offset.result + known.element-value.value.rel_offset
+           ≡ known.data_offset.result + known.element-value.value.rel_offset)
+        × (known.element-value.value.name_start + known.element-value.value.name_len
+           ≤ known.len-file_len.result) =
+        (hspan, refl, hraw.1) in
+    (omega (known.validate_spans-test.is, known.len.ensures.value, known.vi.is),
+     hlen,
+     λ k t hk.
+       all_snoc known.validate_spans.tensors _ known.validate_spans.invariant.2 hnew_elem k t
+         (ap (λ xs. get_elem? xs k) (sym hpush) ∙ hk))

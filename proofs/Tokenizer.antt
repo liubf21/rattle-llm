@@ -1,0 +1,231 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for Qwen2 GGUF-BPE tokenizer (`src/tokenizer.rt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tokenizer ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_llm.crate.needs use
+    tokenizer-pop_valid_tok-returns-goal,
+    tokenizer-push_mono_offset-returns-goal,
+    tokenizer-push_span_pair-returns-goal,
+    tokenizer-push_valid_tok-returns-goal,
+    tokenizer-set_span_pair-returns-goal,
+    tokenizer-set_valid_tok-returns-goal
+from Rattle.rattle_llm.crate.proofs.Gguf use
+    all_snoc, get_elem_append_left, get_elem_append_right, get_elem_some_lt, length_of_snoc
+from native.Decide use dec_lt
+from native.List use get_elem?, length, length-append, length-set, length-take_of_le, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub dec_eq_nat : (a b : ℕ) → Dec (a ≡ b)
+dec_eq_nat a b =
+    elim (dec_lt a b) [
+      | yes hlt ↦ no (λ eq. omega (hlt, eq))
+      | no hge ↦
+          elim (dec_lt b a) [
+            | yes hgt ↦ no (λ eq. omega (hgt, eq))
+            | no hle ↦ yes (omega (hge, hle))
+          ]
+    ]
+
+pub get_elem_set_eq : {A : Type 0} → (xs : List A) (i : ℕ) (x : A)
+    → i < length xs → get_elem? (set xs i x) i ≡ Some x
+get_elem_set_eq [] _ _ h = absurd (omega h)
+get_elem_set_eq (_ ∷ _) zero _ _ = refl
+get_elem_set_eq (_ ∷ xs) (suc i) x h = get_elem_set_eq xs i x (omega h)
+
+pub get_elem_set_ne : {A : Type 0} → (xs : List A) (i j : ℕ) (x : A)
+    → ¬ (j ≡ i) → get_elem? (set xs i x) j ≡ get_elem? xs j
+get_elem_set_ne [] _ _ _ _ = refl
+get_elem_set_ne (_ ∷ _) zero zero _ hne = absurd (hne refl)
+get_elem_set_ne (_ ∷ _) zero (suc _) _ _ = refl
+get_elem_set_ne (_ ∷ _) (suc _) zero _ _ = refl
+get_elem_set_ne (_ ∷ xs) (suc i) (suc j) x hne =
+    get_elem_set_ne xs i j x (λ eq. hne (ap suc eq))
+
+pub get_elem_take_lt : {A : Type 0} → (n i : ℕ) (xs : List A)
+    → i < n → get_elem? (take n xs) i ≡ get_elem? xs i
+get_elem_take_lt zero _ _ h = absurd (omega h)
+get_elem_take_lt (suc _) _ [] _ = refl
+get_elem_take_lt (suc _) zero (_ ∷ _) _ = refl
+get_elem_take_lt (suc n) (suc i) (_ ∷ xs) h = get_elem_take_lt n i xs (omega h)
+
+-- 1. push_valid_tok
+pub tokenizer-push_valid_tok-returns {𝓁} : tokenizer-push_valid_tok-returns-goal {𝓁}
+tokenizer-push_valid_tok-returns known =
+    let hpush = known.push.ensures.value in
+    let hlen = length_of_snoc known.args.v.new known.args.v.old known.args.tok hpush in
+    (hlen,
+     λ i t hi.
+       all_snoc known.args.v.old known.args.tok known.requires.1 known.requires.0 i t
+         (ap (λ xs. get_elem? xs i) (sym hpush) ∙ hi))
+
+-- 2. set_valid_tok
+pub tokenizer-set_valid_tok-returns {𝓁} : tokenizer-set_valid_tok-returns-goal {𝓁}
+tokenizer-set_valid_tok-returns known =
+    let hbefore = known.deref_mut.ensures.before in
+    let hafter = known.deref_mut.ensures.after in
+    let hset : known.args.v.new ≡ set known.args.v.old known.args.idx known.args.tok =
+        sym hafter ∙ known.end-value ∙ ap (λ xs. set xs known.args.idx known.args.tok) hbefore in
+    let hlen : length known.args.v.new ≡ length known.args.v.old =
+        ap length hset ∙ length-set known.args.v.old known.args.idx known.args.tok in
+    (hlen,
+     λ j t hj.
+       let hget : get_elem? (set known.args.v.old known.args.idx known.args.tok) j ≡ Some t =
+           ap (λ xs. get_elem? xs j) (sym hset) ∙ hj in
+       elim (dec_eq_nat j known.args.idx) [
+         | yes heq ↦
+             let h1 : Some known.args.tok ≡ Some t =
+                 sym (get_elem_set_eq known.args.v.old known.args.idx known.args.tok known.requires.0)
+                 ∙ ap (λ k. get_elem? (set known.args.v.old known.args.idx known.args.tok) k) (sym heq)
+                 ∙ hget in
+             let htok : known.args.tok ≡ t = grind_qf only (h1) in
+             omega (htok, known.requires.1)
+         | no hne ↦
+             let h2 : get_elem? known.args.v.old j ≡ Some t =
+                 sym (get_elem_set_ne known.args.v.old known.args.idx j known.args.tok hne) ∙ hget in
+             known.requires.2 j t h2
+       ])
+
+-- 3. pop_valid_tok
+pub tokenizer-pop_valid_tok-returns {𝓁} : tokenizer-pop_valid_tok-returns-goal {𝓁}
+tokenizer-pop_valid_tok-returns known =
+    let hrest = known.pop.ensures.rest in
+    let n = length known.args.v.old - 1 in
+    let hlen : length known.args.v.new ≡ n =
+        ap length hrest ∙ length-take_of_le n known.args.v.old (omega known.requires.0) in
+    (hlen,
+     λ i t hi.
+       let hilt : i < n =
+           omega (get_elem_some_lt known.args.v.new i t hi, hlen) in
+       let hget : get_elem? known.args.v.old i ≡ Some t =
+           sym (get_elem_take_lt n i known.args.v.old hilt)
+           ∙ ap (λ xs. get_elem? xs i) (sym hrest)
+           ∙ hi in
+       known.requires.1 i t hget)
+
+-- 4. push_span_pair
+pub tokenizer-push_span_pair-returns {𝓁} : tokenizer-push_span_pair-returns-goal {𝓁}
+tokenizer-push_span_pair-returns known =
+    let hp1 = known.push.ensures.value in
+    let hp2 = known.push-2.ensures.value in
+    let hl1 = length_of_snoc known.args.starts.new known.args.starts.old known.args.st hp1 in
+    let hl2 = length_of_snoc known.args.lens.new known.args.lens.old known.args.ln hp2 in
+    let n = length known.args.starts.old in
+    (hl1, hl2,
+     λ s a b ha hb.
+       let hga : get_elem? (known.args.starts.old ++ (known.args.st ∷ [])) s ≡ Some a =
+           ap (λ xs. get_elem? xs s) (sym hp1) ∙ ha in
+       let hgb : get_elem? (known.args.lens.old ++ (known.args.ln ∷ [])) s ≡ Some b =
+           ap (λ xs. get_elem? xs s) (sym hp2) ∙ hb in
+       elim (dec_lt s n) [
+         | yes hlt ↦
+             let ha0 : get_elem? known.args.starts.old s ≡ Some a =
+                 sym (get_elem_append_left known.args.starts.old (known.args.st ∷ []) s hlt) ∙ hga in
+             let hb0 : get_elem? known.args.lens.old s ≡ Some b =
+                 sym (get_elem_append_left known.args.lens.old (known.args.ln ∷ []) s (omega (hlt, known.requires.0))) ∙ hgb in
+             known.requires.2 s a b ha0 hb0
+         | no hge ↦
+             let hslt : s < n + 1 =
+                 omega (get_elem_some_lt known.args.starts.new s a ha, hl1) in
+             let hdiff1 : s - n ≡ 0 = omega (hge, hslt) in
+             let hdiff2 : s - length known.args.lens.old ≡ 0 = omega (hge, hslt, known.requires.0) in
+             let h1 : get_elem? (known.args.st ∷ []) 0 ≡ Some a =
+                 sym (ap (λ d. get_elem? (known.args.st ∷ []) d) hdiff1)
+                 ∙ sym (get_elem_append_right known.args.starts.old (known.args.st ∷ []) s (omega hge))
+                 ∙ hga in
+             let h2 : get_elem? (known.args.ln ∷ []) 0 ≡ Some b =
+                 sym (ap (λ d. get_elem? (known.args.ln ∷ []) d) hdiff2)
+                 ∙ sym (get_elem_append_right known.args.lens.old (known.args.ln ∷ []) s (omega (hge, known.requires.0)))
+                 ∙ hgb in
+             let ha_eq : known.args.st ≡ a = grind_qf only (h1) in
+             let hb_eq : known.args.ln ≡ b = grind_qf only (h2) in
+             omega (ha_eq, hb_eq, known.requires.1)
+       ])
+
+-- 5. set_span_pair
+pub tokenizer-set_span_pair-returns {𝓁} : tokenizer-set_span_pair-returns-goal {𝓁}
+tokenizer-set_span_pair-returns known =
+    let hs1 : known.args.starts.new ≡ set known.args.starts.old known.args.idx known.args.st =
+        sym known.deref_mut.ensures.after ∙ known.end-value
+        ∙ ap (λ xs. set xs known.args.idx known.args.st) known.deref_mut.ensures.before in
+    let hs2 : known.args.lens.new ≡ set known.args.lens.old known.args.idx known.args.ln =
+        sym known.deref_mut-2.ensures.after ∙ known.end-value-2
+        ∙ ap (λ xs. set xs known.args.idx known.args.ln) known.deref_mut-2.ensures.before in
+    let hl1 : length known.args.starts.new ≡ length known.args.starts.old =
+        ap length hs1 ∙ length-set known.args.starts.old known.args.idx known.args.st in
+    let hl2 : length known.args.lens.new ≡ length known.args.lens.old =
+        ap length hs2 ∙ length-set known.args.lens.old known.args.idx known.args.ln in
+    (hl1, hl2,
+     λ s a b ha hb.
+       let hga : get_elem? (set known.args.starts.old known.args.idx known.args.st) s ≡ Some a =
+           ap (λ xs. get_elem? xs s) (sym hs1) ∙ ha in
+       let hgb : get_elem? (set known.args.lens.old known.args.idx known.args.ln) s ≡ Some b =
+           ap (λ xs. get_elem? xs s) (sym hs2) ∙ hb in
+       elim (dec_eq_nat s known.args.idx) [
+         | yes heq ↦
+             let h1 : Some known.args.st ≡ Some a =
+                 sym (get_elem_set_eq known.args.starts.old known.args.idx known.args.st known.requires.0)
+                 ∙ ap (λ k. get_elem? (set known.args.starts.old known.args.idx known.args.st) k) (sym heq)
+                 ∙ hga in
+             let h2 : Some known.args.ln ≡ Some b =
+                 sym (get_elem_set_eq known.args.lens.old known.args.idx known.args.ln (omega (known.requires.0, known.requires.1)))
+                 ∙ ap (λ k. get_elem? (set known.args.lens.old known.args.idx known.args.ln) k) (sym heq)
+                 ∙ hgb in
+             let ha_eq : known.args.st ≡ a = grind_qf only (h1) in
+             let hb_eq : known.args.ln ≡ b = grind_qf only (h2) in
+             omega (ha_eq, hb_eq, known.requires.2)
+         | no hne ↦
+             let ha0 : get_elem? known.args.starts.old s ≡ Some a =
+                 sym (get_elem_set_ne known.args.starts.old known.args.idx s known.args.st hne) ∙ hga in
+             let hb0 : get_elem? known.args.lens.old s ≡ Some b =
+                 sym (get_elem_set_ne known.args.lens.old known.args.idx s known.args.ln hne) ∙ hgb in
+             known.requires.3 s a b ha0 hb0
+       ])
+
+-- 6. push_mono_offset
+pub tokenizer-push_mono_offset-returns {𝓁} : tokenizer-push_mono_offset-returns-goal {𝓁}
+tokenizer-push_mono_offset-returns known =
+    let hpush = known.push.ensures.value in
+    let hlen_snoc = length_of_snoc known.args.offsets.new known.args.offsets.old known.args.new_len hpush in
+    let hlen : length known.args.offsets.new ≡ known.args.tid + 2 =
+        omega (hlen_snoc, known.requires.0) in
+    let hdiff_last : (known.args.tid + 1) - length known.args.offsets.old ≡ 0 =
+        omega known.requires.0 in
+    let hlast : get_elem? known.args.offsets.new (known.args.tid + 1) ≡ Some known.args.new_len =
+        ap (λ xs. get_elem? xs (known.args.tid + 1)) hpush
+        ∙ get_elem_append_right known.args.offsets.old (known.args.new_len ∷ []) (known.args.tid + 1) (omega known.requires.0)
+        ∙ ap (λ d. get_elem? (known.args.new_len ∷ []) d) hdiff_last in
+    (hlen, hlast,
+     λ i s e hs he.
+       let hgs : get_elem? (known.args.offsets.old ++ (known.args.new_len ∷ [])) i ≡ Some s =
+           ap (λ xs. get_elem? xs i) (sym hpush) ∙ hs in
+       let hge : get_elem? (known.args.offsets.old ++ (known.args.new_len ∷ [])) (i + 1) ≡ Some e =
+           ap (λ xs. get_elem? xs (i + 1)) (sym hpush) ∙ he in
+       let hi1_lt : i + 1 < known.args.tid + 2 =
+           omega (get_elem_some_lt known.args.offsets.new (i + 1) e he, hlen) in
+       elim (dec_lt (i + 1) (length known.args.offsets.old)) [
+         | yes hlt ↦
+             let hs0 : get_elem? known.args.offsets.old i ≡ Some s =
+                 sym (get_elem_append_left known.args.offsets.old (known.args.new_len ∷ []) i (omega hlt)) ∙ hgs in
+             let he0 : get_elem? known.args.offsets.old (i + 1) ≡ Some e =
+                 sym (get_elem_append_left known.args.offsets.old (known.args.new_len ∷ []) (i + 1) hlt) ∙ hge in
+             let hpair = known.requires.3 i s e hs0 he0 in
+             (hpair.0, omega (hpair.1, known.requires.1))
+         | no hnotlt ↦
+             let hi_eq : i ≡ known.args.tid = omega (hnotlt, hi1_lt, known.requires.0) in
+             let hs0 : get_elem? known.args.offsets.old known.args.tid ≡ Some s =
+                 ap (λ k. get_elem? known.args.offsets.old k) (sym hi_eq)
+                 ∙ sym (get_elem_append_left known.args.offsets.old (known.args.new_len ∷ []) i (omega (hi_eq, known.requires.0)))
+                 ∙ hgs in
+             let hprev_s : Some known.args.prev_len ≡ Some s = sym known.requires.2 ∙ hs0 in
+             let he_last : Some known.args.new_len ≡ Some e =
+                 sym hlast ∙ ap (λ k. get_elem? known.args.offsets.new k) (ap (λ k. k + 1) (sym hi_eq)) ∙ he in
+             let hs_eq : known.args.prev_len ≡ s = grind_qf only (hprev_s) in
+             let he_eq : known.args.new_len ≡ e = grind_qf only (he_last) in
+             (omega (hs_eq, he_eq, known.requires.1), omega he_eq)
+       ])

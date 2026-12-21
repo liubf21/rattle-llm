@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// 100% Proved Quantization & Tensor Access Layer (`#![total]`, zero `unsafe`).
+//
+// Provides:
+//   * Exact IEEE-754 binary16 -> binary32 conversion proved against `specs.f16_to_f32_bits`
+//   * Overflow-safe, in-bounds F32 and F16 little-endian slice readers
+//   * Exact Q8_0 block reader (2B f16 scale + 32 x i8 = 34B/block), row dequantizer,
+//     scalar reference dot product (`dot_q8_0_ref`), and matrix-vector multiply (`q8_0_matvec_ref`).
+
+use core::num::MaybeNan;
+
+ghost {
+    from Prim.Native.Nat use log2
+};
+ghost {
+    from Rattle.core.specs.Numbers.Bits use to_f32
+};
+
+/// Reinterprets a two's-complement byte `b` as signed `i8` (`-128 ..= 127`).
+#[inline]
+pub fn u8_to_i8_twos(b: u8) -> i8 {
+    if b < 128 {
+        b as i8
+    } else {
+        ((b as i32) - 256) as i8
+    }
+}
+
+/// Computes `floor(log2(m))` for a 10-bit positive subnormal mantissa `1 <= m < 1024`.
+pub fn floor_log2_u10(m: u32) -> u32
+    requires { (0 < m) × (m < 1024) }
+    ensures { (result < 10) × (result ≡ log2 m) }
+{
+    if m >= 512 {
+        9
+    } else if m >= 256 {
+        8
+    } else if m >= 128 {
+        7
+    } else if m >= 64 {
+        6
+    } else if m >= 32 {
+        5
+    } else if m >= 16 {
+        4
+    } else if m >= 8 {
+        3
+    } else if m >= 4 {
+        2
+    } else if m >= 2 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Exact IEEE-754 binary16 -> binary32 bit-pattern conversion (matching x86 VCVTPH2PS),
+/// formally proved identical to frozen `specs.f16_to_f32_bits`.
+pub fn f16_bits_to_f32_bits(h: u16) -> u32
+    ensures { result ≡ specs.f16_to_f32_bits h }
+{
+    let h32 = h as u32;
+    let sign = (h32 / 32768) % 2;
+    let exp = (h32 / 1024) % 32;
+    let mant = h32 % 1024;
+    let sign_part = sign * 2147483648;
+    if exp == 0 {
+        if mant == 0 {
+            sign_part
+        } else {
+            let p = floor_log2_u10(mant);
+            let exp32 = 103 + p;
+            let shift = 10 - p;
+            let norm_mant = (mant << shift) % 1024;
+            sign_part + exp32 * 8388608 + norm_mant * 8192
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign_part + 255 * 8388608
+        } else {
+            sign_part + 255 * 8388608 + (0x0040_0000u32 | (mant * 8192))
+        }
+    } else {
+        sign_part + (exp + 112) * 8388608 + mant * 8192
+    }
+}
+
+/// Converts an IEEE-754 binary16 bit pattern to `f32`.
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32
+    ensures { result ≡ to_f32 (specs.f16_to_f32_bits h) }
+{
+    f32::from_bits(f16_bits_to_f32_bits(h))
+}
+
+/// Reads an IEEE-754 little-endian `f32` at element index `elem_idx` (byte offset `elem_idx * 4`).
+#[inline]
+pub fn read_f32_le_at(bytes: &[u8], elem_idx: usize) -> f32
+    requires { (elem_idx + 1) * 4 ≤ length bytes.now }
+{
+    let off = elem_idx * 4;
+    let b0 = bytes[off] as u32;
+    let b1 = bytes[off + 1] as u32;
+    let b2 = bytes[off + 2] as u32;
+    let b3 = bytes[off + 3] as u32;
+    let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    f32::from_bits(bits)
+}
+
+/// Reads an IEEE-754 little-endian `f16` at element index `elem_idx` (byte offset `elem_idx * 2`).
+#[inline]
+pub fn read_f16_le_at(bytes: &[u8], elem_idx: usize) -> f32
+    requires { (elem_idx + 1) * 2 ≤ length bytes.now }
+{
+    let off = elem_idx * 2;
+    let b0 = bytes[off] as u16;
+    let b1 = bytes[off + 1] as u16;
+    f16_to_f32(b0 | (b1 << 8))
+}
+
+/// Decodes a tightly packed little-endian `F32` tensor byte slice into `out`.
+pub fn read_f32_slice_into(bytes: &[u8], out: &mut [f32])
+    requires { length bytes.now ≡ length out.old * 4 }
+    ensures { length out.new ≡ length out.old }
+{
+    let n = out.len();
+    let mut i: usize = 0;
+    'read_f32_loop: while i < n {
+        out[i] = read_f32_le_at(bytes, i);
+        i += 1;
+    }
+}
+
+/// Decodes a tightly packed little-endian `F16` tensor byte slice into `out`.
+pub fn read_f16_slice_into(bytes: &[u8], out: &mut [f32])
+    requires { length bytes.now ≡ length out.old * 2 }
+    ensures { length out.new ≡ length out.old }
+{
+    let n = out.len();
+    let mut i: usize = 0;
+    'read_f16_loop: while i < n {
+        out[i] = read_f16_le_at(bytes, i);
+        i += 1;
+    }
+}
+
+/// A decoded Q8_0 block: one `f32` scale (from `f16`) and 32 signed 8-bit quants.
+#[derive(Clone, Copy, Debug)]
+pub struct Q8_0Block {
+    pub scale: f32,
+    pub qs: [i8; 32],
+}
+
+/// Reads a single Q8_0 block at `block_idx` (byte span `[block_idx*34 .. (block_idx+1)*34)`).
+pub fn read_q8_0_block(bytes: &[u8], block_idx: usize) -> Q8_0Block
+    requires { (block_idx + 1) * specs.Q8_0_BLOCK_BYTES ≤ length bytes.now }
+{
+    let base = block_idx * 34;
+    let h0 = bytes[base] as u16;
+    let h1 = bytes[base + 1] as u16;
+    let scale = f16_to_f32(h0 | (h1 << 8));
+    let mut qs: [i8; 32] = [0i8; 32];
+    let mut j: usize = 0;
+    'read_q8_qs: while j < 32 {
+        qs[j] = u8_to_i8_twos(bytes[base + 2 + j]);
+        j += 1;
+    }
+    Q8_0Block { scale, qs }
+}
+
+/// Dequantizes one Q8_0 row (`n_cols` elements, `32 | n_cols`) into `out`.
+pub fn dequantize_q8_0_row(row_bytes: &[u8], out: &mut [f32])
+    requires { length out.old % specs.Q8_0_BLOCK_ELEMS ≡ 0 }
+    requires { length row_bytes.now ≡ specs.q8_0_row_bytes (length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let n_blocks = out.len() / 32;
+    let mut b: usize = 0;
+    'deq_blocks: while b < n_blocks {
+        let base = b * 34;
+        let h0 = row_bytes[base] as u16;
+        let h1 = row_bytes[base + 1] as u16;
+        let scale = MaybeNan::<f32>::new(f16_to_f32(h0 | (h1 << 8)));
+        let out_base = b * 32;
+        let mut j: usize = 0;
+        'deq_elems: while j < 32 {
+            let q = u8_to_i8_twos(row_bytes[base + 2 + j]);
+            let prod = scale * MaybeNan::<f32>::new(q as f32);
+            out[out_base + j] = f32::from_bits(prod.to_bits());
+            j += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Scalar reference dot product between one Q8_0 quantized weight row and an `f32` activation vector.
+pub fn dot_q8_0_ref(row_bytes: &[u8], x: &[f32]) -> f32
+    requires { length x.now % specs.Q8_0_BLOCK_ELEMS ≡ 0 }
+    requires { length row_bytes.now ≡ specs.q8_0_row_bytes (length x.now) }
+{
+    let n_blocks = x.len() / 32;
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'dot_blocks: while b < n_blocks {
+        let base = b * 34;
+        let h0 = row_bytes[base] as u16;
+        let h1 = row_bytes[base + 1] as u16;
+        let scale = MaybeNan::<f32>::new(f16_to_f32(h0 | (h1 << 8)));
+        let x_base = b * 32;
+        let mut block_sum = MaybeNan::<f32>::new(0.0f32);
+        let mut j: usize = 0;
+        'dot_elems: while j < 32 {
+            let q = u8_to_i8_twos(row_bytes[base + 2 + j]);
+            let qf = MaybeNan::<f32>::new(q as f32);
+            let xv = MaybeNan::<f32>::new(x[x_base + j]);
+            block_sum = block_sum + qf * xv;
+            j += 1;
+        }
+        total = total + scale * block_sum;
+        b += 1;
+    }
+    f32::from_bits(total.to_bits())
+}
+
+/// Reference Q8_0 matrix-vector multiplication: `out[r] = dot_q8_0_ref(W[r], x)`.
+pub fn q8_0_matvec_ref(
+    weight_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires { n_cols % specs.Q8_0_BLOCK_ELEMS ≡ 0 }
+    requires { length x.now ≡ n_cols }
+    requires { length out.old ≡ n_rows }
+    requires { length weight_bytes.now ≡ specs.q8_0_matrix_bytes n_rows n_cols }
+    ensures { length out.new ≡ n_rows }
+{
+    let row_stride = (n_cols / 32) * 34;
+    let mut r: usize = 0;
+    'matvec_rows: while r < n_rows {
+        let row_start = r * row_stride;
+        let row_end = row_start + row_stride;
+        out[r] = dot_q8_0_ref(&weight_bytes[row_start..row_end], x);
+        r += 1;
+    }
+}

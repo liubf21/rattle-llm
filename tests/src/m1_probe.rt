@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// M1 CLI probe binary for real-model GGUF inspection, Qwen2 tokenizer parity
+// verification, and RLIMIT_AS adversarial parsing checks.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_llm::gguf::parse_gguf;
+use rattle_llm::quant::{dequantize_q8_0_row, dot_q8_0_ref, read_f32_slice_into};
+use rattle_llm::tokenizer::Qwen2Tokenizer;
+use std::env;
+use std::fs;
+use std::io::{Read, Write, stderr, stdin, stdout};
+use std::process;
+
+fn write_err(msg: &str) {
+    let _ = stderr().write_all(msg.as_bytes());
+    let _ = stderr().write_all(b"\n");
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        write_err("Usage: m1_probe <parse-strict|inspect|tokenize> <gguf_path> [text|-]");
+        process::exit(2);
+    }
+    let cmd = args[1].as_str();
+    let path = args[2].as_str();
+
+    let data = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            write_err("ERR: failed to read file");
+            process::exit(3);
+        }
+    };
+
+    if cmd == "parse-strict" {
+        match parse_gguf(data.as_slice()) {
+            Ok(g) => {
+                println!(
+                    "OK: version={} tensors={} kv={} data_offset={} file_len={}",
+                    g.version, g.tensor_count, g.kv_count, g.data_offset, g.file_len
+                );
+                process::exit(0);
+            }
+            Err(e) => {
+                println!("REJECTED: {:?}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    let gguf = match parse_gguf(data.as_slice()) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("ERR: parse_gguf failed: {:?}", e);
+            process::exit(1);
+        }
+    };
+    assert_eq!(data.len(), gguf.file_len);
+
+    if cmd == "inspect" {
+        let m = gguf.meta;
+        println!(
+            "GGUF v{} tensors={} kv={} align={} data_offset={} file_len={}",
+            gguf.version, gguf.tensor_count, gguf.kv_count, gguf.alignment, gguf.data_offset, gguf.file_len
+        );
+        println!(
+            "META blocks={} ctx={} dim={} ffn={} heads={} kv_heads={} rope={} eps={} tokens={} merges={} bos={} eos={}",
+            m.block_count,
+            m.context_length,
+            m.embedding_length,
+            m.feed_forward_length,
+            m.head_count,
+            m.head_count_kv,
+            m.rope_freq_base,
+            m.rms_norm_eps,
+            m.tokens_count,
+            m.merges_count,
+            m.bos_token_id,
+            m.eos_token_id
+        );
+
+        let out_norm_idx = gguf
+            .find_tensor(data.as_slice(), b"output_norm.weight")
+            .expect("output_norm.weight");
+        let out_norm_bytes = gguf.tensor_data(data.as_slice(), out_norm_idx);
+        let dim = m.embedding_length as usize;
+        assert!(dim > 0 && dim % 32 == 0);
+        let mut norm_w: Vec<f32> = vec![0.0; dim];
+        assert_eq!(out_norm_bytes.len(), norm_w.len() * 4);
+        read_f32_slice_into(out_norm_bytes, norm_w.as_mut_slice());
+        println!(
+            "NORM0_BITS={} NORM1_BITS={} NORM_LAST_BITS={}",
+            norm_w[0].to_bits(),
+            norm_w[1].to_bits(),
+            norm_w[dim - 1].to_bits()
+        );
+
+        let embd_idx = gguf
+            .find_tensor(data.as_slice(), b"token_embd.weight")
+            .expect("token_embd.weight");
+        let embd_bytes = gguf.tensor_data(data.as_slice(), embd_idx);
+        let row_bytes = (dim / 32) * 34;
+        let row0 = &embd_bytes[0..row_bytes];
+        let mut deq0: Vec<f32> = vec![0.0; dim];
+        assert_eq!(deq0.len() % 32, 0);
+        assert_eq!(row0.len(), (deq0.len() / 32) * 34);
+        dequantize_q8_0_row(row0, deq0.as_mut_slice());
+        assert_eq!(norm_w.len() % 32, 0);
+        assert_eq!(row0.len(), (norm_w.len() / 32) * 34);
+        let dot0 = dot_q8_0_ref(row0, norm_w.as_slice());
+        println!(
+            "EMBD0_0_BITS={} EMBD0_31_BITS={} DOT_EMBD0_NORM_BITS={}",
+            deq0[0].to_bits(),
+            deq0[31].to_bits(),
+            dot0.to_bits()
+        );
+
+        let tok = Qwen2Tokenizer::from_gguf(data.as_slice(), &gguf).expect("from_gguf");
+        println!("TOKENIZER vocab_size={} bos={} eos={}", tok.vocab_size, tok.bos_token_id, tok.eos_token_id);
+        process::exit(0);
+    }
+
+    if cmd == "tokenize" {
+        let tok = Qwen2Tokenizer::from_gguf(data.as_slice(), &gguf).expect("from_gguf");
+        let mut input: Vec<u8> = Vec::new();
+        if args.len() >= 4 && args[3].as_str() != "-" {
+            let s = args[3].as_bytes();
+            for i in 0..s.len() {
+                input.push(s[i]);
+            }
+        } else {
+            let _ = stdin().read_to_end(&mut input).unwrap();
+        }
+        let ids = tok.encode(input.as_slice());
+        let dec = tok.decode(ids.as_slice()).expect("decode must succeed for valid token seq");
+        if dec.as_slice() != input.as_slice() {
+            write_err("ERR: roundtrip mismatch!");
+            process::exit(4);
+        }
+        for i in 0..ids.len() {
+            if i > 0 {
+                let _ = stdout().write_all(b",");
+            }
+            print!("{}", ids[i]);
+        }
+        println!("");
+        process::exit(0);
+    }
+
+    write_err("ERR: unknown command");
+    process::exit(2);
+}

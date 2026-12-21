@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Root specification module for rattle_llm.
+pub mod LlmSpec
+pub from LlmSpec use *

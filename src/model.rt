@@ -1,0 +1,777 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// 100% Proved Qwen2 Model Configuration, Weight Binding & KV-Cache (`#![total]`, zero `unsafe`).
+//
+// Machine-proves:
+//   * `specs.ValidQwen2Config` on `Qwen2Config`
+//   * Exact tensor shape, storage type (F32/F16/Q8_0), and file-span bounds on every
+//     bound weight & bias tensor across all layers (`Qwen2Weights`)
+//   * `kv_offset(layer, pos, kv_head, d) < kv_cache_len` (`SpecKvOffsetInBounds`)
+//     for every KV-cache read and write (`KvCache`).
+
+ghost {
+    from native.List use get_elem?
+};
+
+use crate::gguf::{GgufFile, slice_eq};
+use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+
+pub const MAX_LAYERS: usize = 256;
+pub const MAX_DIM: usize = 65536;
+pub const MAX_INTERMEDIATE: usize = 262144;
+pub const MAX_SEQ_LEN: usize = 131072;
+pub const MAX_VOCAB: usize = 1048576;
+pub const MAX_KV_CACHE_ELEMS: usize = 268435456; // 256M floats = 1 GiB per cache
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelError {
+    UnsupportedArchitecture,
+    InvalidConfig,
+    KvCacheTooLarge,
+    MissingTensor,
+    TensorShapeMismatch,
+    UnsupportedTensorType,
+}
+
+// ============================================================================
+// 1. Validated Qwen2Config (`specs.ValidQwen2Config`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen2Config {
+    pub dim: usize,
+    pub intermediate_size: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub kv_dim: usize,
+    pub max_seq_len: usize,
+    pub vocab_size: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    ghost valid: {
+        specs.ValidQwen2Config dim intermediate_size n_layers n_heads n_kv_heads head_dim max_seq_len vocab_size
+        × (kv_dim ≡ specs.kv_dim n_kv_heads head_dim)
+        × (n_layers ≤ 256)
+        × (0 < dim)
+        × (dim ≤ 65536)
+        × (intermediate_size ≤ 262144)
+        × (max_seq_len ≤ 131072)
+        × (vocab_size ≤ 1048576)
+        × (specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim ≤ 268435456)
+    },
+}
+
+impl Qwen2Config {
+    /// Extracts and validates a `Qwen2Config` from parsed GGUF metadata,
+    /// clamping `max_seq_len` to `max_seq_cap` when `max_seq_cap > 0`.
+    pub fn from_gguf(data: &[u8], gguf: &GgufFile, max_seq_cap: usize) -> Result<Qwen2Config, ModelError>
+        requires { length data.now ≡ gguf.now.file_len }
+    {
+        let arch = &data[gguf.meta.arch.start..(gguf.meta.arch.start + gguf.meta.arch.len)];
+        if !slice_eq(arch, b"qwen2") {
+            return Err(ModelError::UnsupportedArchitecture);
+        }
+        let dim = gguf.meta.embedding_length as usize;
+        let intermediate_size = gguf.meta.feed_forward_length as usize;
+        let n_layers = gguf.meta.block_count as usize;
+        let n_heads = gguf.meta.head_count as usize;
+        let n_kv_heads = gguf.meta.head_count_kv as usize;
+        let ctx_len = gguf.meta.context_length as usize;
+        let vocab_size = gguf.meta.tokens_count;
+
+        if n_layers == 0 || n_layers > MAX_LAYERS {
+            return Err(ModelError::InvalidConfig);
+        }
+        if n_heads == 0 || n_kv_heads == 0 || n_heads > dim {
+            return Err(ModelError::InvalidConfig);
+        }
+        if dim == 0 || dim > MAX_DIM {
+            return Err(ModelError::InvalidConfig);
+        }
+        if intermediate_size == 0 || intermediate_size > MAX_INTERMEDIATE {
+            return Err(ModelError::InvalidConfig);
+        }
+        if ctx_len == 0 || vocab_size == 0 || vocab_size > MAX_VOCAB {
+            return Err(ModelError::InvalidConfig);
+        }
+        if dim % n_heads != 0 {
+            return Err(ModelError::InvalidConfig);
+        }
+        let head_dim = dim / n_heads;
+        if head_dim == 0 || head_dim % 2 != 0 {
+            return Err(ModelError::InvalidConfig);
+        }
+        if n_heads % n_kv_heads != 0 {
+            return Err(ModelError::InvalidConfig);
+        }
+        let kv_dim = n_kv_heads * head_dim;
+
+        let max_seq_len = if max_seq_cap > 0 && max_seq_cap < ctx_len {
+            max_seq_cap
+        } else {
+            ctx_len
+        };
+        if max_seq_len == 0 || max_seq_len > MAX_SEQ_LEN {
+            return Err(ModelError::InvalidConfig);
+        }
+
+        // Overflow-safe check that kv_cache_len <= MAX_KV_CACHE_ELEMS.
+        let s1 = n_layers * max_seq_len;
+        if s1 > MAX_KV_CACHE_ELEMS {
+            return Err(ModelError::KvCacheTooLarge);
+        }
+        let s2 = s1 * n_kv_heads;
+        if s2 > MAX_KV_CACHE_ELEMS {
+            return Err(ModelError::KvCacheTooLarge);
+        }
+        let total_kv = s2 * head_dim;
+        if total_kv > MAX_KV_CACHE_ELEMS {
+            return Err(ModelError::KvCacheTooLarge);
+        }
+
+        let rope_theta = if gguf.meta.rope_freq_base > 0.0 {
+            gguf.meta.rope_freq_base
+        } else {
+            1000000.0
+        };
+        let rms_norm_eps = if gguf.meta.rms_norm_eps > 0.0 {
+            gguf.meta.rms_norm_eps
+        } else {
+            1e-6
+        };
+
+        Ok(Qwen2Config {
+            dim,
+            intermediate_size,
+            n_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            kv_dim,
+            max_seq_len,
+            vocab_size,
+            rope_theta,
+            rms_norm_eps,
+        })
+    }
+
+    pub fn kv_cache_elems(&self) -> usize
+        ensures {
+            (result ≡ specs.kv_cache_len self.now.n_layers self.now.max_seq_len self.now.n_kv_heads self.now.head_dim)
+            × (result ≤ 268435456)
+        }
+    {
+        self.n_layers * self.max_seq_len * self.n_kv_heads * self.head_dim
+    }
+}
+
+// ============================================================================
+// 2. Proved KV-Cache (`specs.kv_offset < specs.kv_cache_len`)
+// ============================================================================
+
+#[derive(Drop)]
+pub struct KvCache {
+    pub n_layers: usize,
+    pub max_seq_len: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    ghost valid: {
+        (0 < n_layers)
+        × (0 < max_seq_len)
+        × (0 < n_kv_heads)
+        × (0 < head_dim)
+        × (length k ≡ specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim)
+        × (length v ≡ specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim)
+        × (specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim ≤ 268435456)
+    },
+}
+
+/// Computes flat KV-cache index matching `specs.kv_offset` with machine-proved bounds.
+#[inline]
+pub fn kv_index(
+    n_layers: usize,
+    max_seq_len: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layer: usize,
+    pos: usize,
+    kv_head: usize,
+    d: usize,
+) -> usize
+    requires { layer < n_layers }
+    requires { pos < max_seq_len }
+    requires { kv_head < n_kv_heads }
+    requires { d < head_dim }
+    requires { specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim ≤ 268435456 }
+    ensures {
+        (result ≡ specs.kv_offset max_seq_len n_kv_heads head_dim layer pos kv_head d)
+        × (result < specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim)
+    }
+{
+    ((layer * max_seq_len + pos) * n_kv_heads + kv_head) * head_dim + d
+}
+
+impl KvCache {
+    pub fn new(cfg: &Qwen2Config) -> KvCache
+        ensures {
+            (result.n_layers ≡ cfg.now.n_layers)
+            × (result.max_seq_len ≡ cfg.now.max_seq_len)
+            × (result.n_kv_heads ≡ cfg.now.n_kv_heads)
+            × (result.head_dim ≡ cfg.now.head_dim)
+        }
+    {
+        let total = cfg.kv_cache_elems();
+        let mut k: Vec<f32> = Vec::with_capacity(total);
+        let mut v: Vec<f32> = Vec::with_capacity(total);
+        let mut i: usize = 0;
+        'init_kv: while i < total {
+            k.push(0.0);
+            v.push(0.0);
+            i += 1;
+        }
+        KvCache {
+            n_layers: cfg.n_layers,
+            max_seq_len: cfg.max_seq_len,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+            k,
+            v,
+        }
+    }
+
+    #[inline]
+    pub fn get_k(&self, layer: usize, pos: usize, kv_head: usize, d: usize) -> f32
+        requires { layer < self.now.n_layers }
+        requires { pos < self.now.max_seq_len }
+        requires { kv_head < self.now.n_kv_heads }
+        requires { d < self.now.head_dim }
+    {
+        let idx = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            d,
+        );
+        self.k[idx]
+    }
+
+    #[inline]
+    pub fn get_v(&self, layer: usize, pos: usize, kv_head: usize, d: usize) -> f32
+        requires { layer < self.now.n_layers }
+        requires { pos < self.now.max_seq_len }
+        requires { kv_head < self.now.n_kv_heads }
+        requires { d < self.now.head_dim }
+    {
+        let idx = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            d,
+        );
+        self.v[idx]
+    }
+
+    #[inline]
+    pub fn set_k(&mut self, layer: usize, pos: usize, kv_head: usize, d: usize, val: f32)
+        requires { layer < self.old.n_layers }
+        requires { pos < self.old.max_seq_len }
+        requires { kv_head < self.old.n_kv_heads }
+        requires { d < self.old.head_dim }
+        ensures {
+            (self.new.n_layers ≡ self.old.n_layers)
+            × (self.new.max_seq_len ≡ self.old.max_seq_len)
+            × (self.new.n_kv_heads ≡ self.old.n_kv_heads)
+            × (self.new.head_dim ≡ self.old.head_dim)
+        }
+    {
+        let idx = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            d,
+        );
+        self.k[idx] = val;
+    }
+
+    #[inline]
+    pub fn set_v(&mut self, layer: usize, pos: usize, kv_head: usize, d: usize, val: f32)
+        requires { layer < self.old.n_layers }
+        requires { pos < self.old.max_seq_len }
+        requires { kv_head < self.old.n_kv_heads }
+        requires { d < self.old.head_dim }
+        ensures {
+            (self.new.n_layers ≡ self.old.n_layers)
+            × (self.new.max_seq_len ≡ self.old.max_seq_len)
+            × (self.new.n_kv_heads ≡ self.old.n_kv_heads)
+            × (self.new.head_dim ≡ self.old.head_dim)
+        }
+    {
+        let idx = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            d,
+        );
+        self.v[idx] = val;
+    }
+
+    /// Returns a contiguous slice of length `self.head_dim` for key `(layer, pos, kv_head)`.
+    #[inline]
+    pub fn k_head_slice(&self, layer: usize, pos: usize, kv_head: usize) -> &[f32]
+        requires { layer < self.now.n_layers }
+        requires { pos < self.now.max_seq_len }
+        requires { kv_head < self.now.n_kv_heads }
+        ensures { length result.now ≡ self.now.head_dim }
+    {
+        let start = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            0,
+        );
+        let last = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            self.head_dim - 1,
+        );
+        let end = last + 1;
+        &self.k[start..end]
+    }
+
+    /// Returns a contiguous slice of length `self.head_dim` for value `(layer, pos, kv_head)`.
+    #[inline]
+    pub fn v_head_slice(&self, layer: usize, pos: usize, kv_head: usize) -> &[f32]
+        requires { layer < self.now.n_layers }
+        requires { pos < self.now.max_seq_len }
+        requires { kv_head < self.now.n_kv_heads }
+        ensures { length result.now ≡ self.now.head_dim }
+    {
+        let start = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            0,
+        );
+        let last = kv_index(
+            self.n_layers,
+            self.max_seq_len,
+            self.n_kv_heads,
+            self.head_dim,
+            layer,
+            pos,
+            kv_head,
+            self.head_dim - 1,
+        );
+        let end = last + 1;
+        &self.v[start..end]
+    }
+
+}
+
+// ============================================================================
+// 3. Proved TensorRef & Qwen2Weights Binding
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorRef {
+    pub abs_offset: usize,
+    pub byte_len: usize,
+    pub ggml_type: u32,
+    pub n_cols: usize,
+    pub n_rows: usize,
+    ghost valid: {
+        ((ggml_type ≡ specs.GGML_TYPE_F32) × (byte_len ≡ n_rows * n_cols * 4))
+        ⊎ (((ggml_type ≡ specs.GGML_TYPE_F16) × (byte_len ≡ n_rows * n_cols * 2))
+           ⊎ ((ggml_type ≡ specs.GGML_TYPE_Q8_0)
+              × (n_cols % specs.Q8_0_BLOCK_ELEMS ≡ 0)
+              × (byte_len ≡ specs.q8_0_matrix_bytes n_rows n_cols)))
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LayerWeights {
+    pub attn_norm: TensorRef,
+    pub attn_q: TensorRef,
+    pub attn_q_bias: Option<TensorRef>,
+    pub attn_k: TensorRef,
+    pub attn_k_bias: Option<TensorRef>,
+    pub attn_v: TensorRef,
+    pub attn_v_bias: Option<TensorRef>,
+    pub attn_output: TensorRef,
+    pub ffn_norm: TensorRef,
+    pub ffn_gate: TensorRef,
+    pub ffn_up: TensorRef,
+    pub ffn_down: TensorRef,
+}
+
+#[derive(Drop)]
+pub struct Qwen2Weights {
+    pub file_len: usize,
+    pub dim: usize,
+    pub intermediate_size: usize,
+    pub kv_dim: usize,
+    pub vocab_size: usize,
+    pub n_layers: usize,
+    pub token_embd: TensorRef,
+    pub output_norm: TensorRef,
+    pub output: TensorRef,
+    pub layers: Vec<LayerWeights>,
+    ghost valid: {
+        (length layers ≡ n_layers)
+        × (token_embd.n_cols ≡ dim) × (token_embd.n_rows ≡ vocab_size) × (token_embd.abs_offset + token_embd.byte_len ≤ file_len)
+        × (output_norm.n_cols ≡ dim) × (output_norm.n_rows ≡ 1) × (output_norm.abs_offset + output_norm.byte_len ≤ file_len)
+        × (output.n_cols ≡ dim) × (output.n_rows ≡ vocab_size) × (output.abs_offset + output.byte_len ≤ file_len)
+        × ((l : ℕ) → (lw : _) → get_elem? layers l ≡ Some lw
+           → (lw.attn_norm.n_cols ≡ dim) × (lw.attn_norm.n_rows ≡ 1) × (lw.attn_norm.abs_offset + lw.attn_norm.byte_len ≤ file_len)
+             × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
+             × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (lw.attn_k.n_cols ≡ dim) × (lw.attn_k.n_rows ≡ kv_dim) × (lw.attn_k.abs_offset + lw.attn_k.byte_len ≤ file_len)
+             × (elim lw.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (lw.attn_v.n_cols ≡ dim) × (lw.attn_v.n_rows ≡ kv_dim) × (lw.attn_v.abs_offset + lw.attn_v.byte_len ≤ file_len)
+             × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (lw.attn_output.n_cols ≡ dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
+             × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
+             × (lw.ffn_gate.n_cols ≡ dim) × (lw.ffn_gate.n_rows ≡ intermediate_size) × (lw.ffn_gate.abs_offset + lw.ffn_gate.byte_len ≤ file_len)
+             × (lw.ffn_up.n_cols ≡ dim) × (lw.ffn_up.n_rows ≡ intermediate_size) × (lw.ffn_up.abs_offset + lw.ffn_up.byte_len ≤ file_len)
+             × (lw.ffn_down.n_cols ≡ intermediate_size) × (lw.ffn_down.n_rows ≡ dim) × (lw.ffn_down.abs_offset + lw.ffn_down.byte_len ≤ file_len))
+    },
+}
+
+fn format_layer_name(layer: usize, suffix: &[u8]) -> Vec<u8>
+    requires { layer < 10000 }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(8 + suffix.len());
+    out.push(b'b');
+    out.push(b'l');
+    out.push(b'k');
+    out.push(b'.');
+    if layer >= 1000 {
+        out.push(b'0' + ((layer / 1000) % 10) as u8);
+    }
+    if layer >= 100 {
+        out.push(b'0' + ((layer / 100) % 10) as u8);
+    }
+    if layer >= 10 {
+        out.push(b'0' + ((layer / 10) % 10) as u8);
+    }
+    out.push(b'0' + (layer % 10) as u8);
+    let mut i: usize = 0;
+    'copy_suf: while i < suffix.len() {
+        out.push(suffix[i]);
+        i += 1;
+    }
+    out
+}
+
+fn bind_tensor_exact(
+    data: &[u8],
+    gguf: &GgufFile,
+    name: &[u8],
+    expect_cols: usize,
+    expect_rows: usize,
+    expect_1d: bool,
+) -> Result<TensorRef, ModelError>
+    requires { length data.now ≡ gguf.now.file_len }
+    ensures {
+        elim result [
+          | Err _ ↦ Unit
+          | Ok tr ↦
+              (tr.n_cols ≡ expect_cols)
+              × (tr.n_rows ≡ expect_rows)
+              × (tr.abs_offset + tr.byte_len ≤ gguf.now.file_len)
+        ]
+    }
+{
+    let idx = match gguf.find_tensor(data, name) {
+        Some(i) => i,
+        None => return Err(ModelError::MissingTensor),
+    };
+    let ts = gguf.tensors();
+    let t = ts[idx];
+    if expect_1d {
+        if t.n_dims != 1 || t.dim0 != (expect_cols as u64) || expect_rows != 1 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+    } else {
+        if t.n_dims != 2 || t.dim0 != (expect_cols as u64) || t.dim1 != (expect_rows as u64) {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+    }
+
+    let abs_offset = t.abs_offset;
+    let byte_len = t.byte_len as usize;
+    let ggml_type = t.ggml_type;
+
+    if ggml_type == GGML_TYPE_F32 {
+        let expected_bytes = expect_rows.checked_mul(expect_cols);
+        let expected_bytes = match expected_bytes {
+            Some(p) => match p.checked_mul(4) {
+                Some(b) => b,
+                None => return Err(ModelError::TensorShapeMismatch),
+            },
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(TensorRef {
+            abs_offset,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+        })
+    } else if ggml_type == GGML_TYPE_F16 {
+        let expected_bytes = match expect_rows.checked_mul(expect_cols) {
+            Some(p) => match p.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(ModelError::TensorShapeMismatch),
+            },
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(TensorRef {
+            abs_offset,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+        })
+    } else if ggml_type == GGML_TYPE_Q8_0 {
+        if expect_cols % 32 != 0 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        let row_bytes = match (expect_cols / 32).checked_mul(34) {
+            Some(rb) => rb,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_rows.checked_mul(row_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(TensorRef {
+            abs_offset,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+        })
+    } else {
+        Err(ModelError::UnsupportedTensorType)
+    }
+}
+
+fn bind_optional_1d(
+    data: &[u8],
+    gguf: &GgufFile,
+    name: &[u8],
+    expect_cols: usize,
+) -> Result<Option<TensorRef>, ModelError>
+    requires { length data.now ≡ gguf.now.file_len }
+    ensures {
+        elim result [
+          | Err _ ↦ Unit
+          | Ok opt ↦
+              elim opt [
+                | None ↦ Unit
+                | Some tr ↦
+                    (tr.n_cols ≡ expect_cols)
+                    × (tr.n_rows ≡ 1)
+                    × (tr.abs_offset + tr.byte_len ≤ gguf.now.file_len)
+              ]
+        ]
+    }
+{
+    match gguf.find_tensor(data, name) {
+        None => Ok(None),
+        Some(_) => {
+            let tr = bind_tensor_exact(data, gguf, name, expect_cols, 1, true)?;
+            Ok(Some(tr))
+        }
+    }
+}
+
+#[inline]
+fn push_layer_weights(
+    layers: &mut Vec<LayerWeights>,
+    lw: LayerWeights,
+    file_len: usize,
+    dim: usize,
+    kv_dim: usize,
+    intermediate_size: usize,
+)
+    requires {
+        ((l : ℕ) → (w : _) → get_elem? layers.old l ≡ Some w
+         → (w.attn_norm.n_cols ≡ dim) × (w.attn_norm.n_rows ≡ 1) × (w.attn_norm.abs_offset + w.attn_norm.byte_len ≤ file_len)
+           × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
+           × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (w.attn_k.n_cols ≡ dim) × (w.attn_k.n_rows ≡ kv_dim) × (w.attn_k.abs_offset + w.attn_k.byte_len ≤ file_len)
+           × (elim w.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (w.attn_v.n_cols ≡ dim) × (w.attn_v.n_rows ≡ kv_dim) × (w.attn_v.abs_offset + w.attn_v.byte_len ≤ file_len)
+           × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (w.attn_output.n_cols ≡ dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
+           × (w.ffn_norm.n_cols ≡ dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ file_len)
+           × (w.ffn_gate.n_cols ≡ dim) × (w.ffn_gate.n_rows ≡ intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ file_len)
+           × (w.ffn_up.n_cols ≡ dim) × (w.ffn_up.n_rows ≡ intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ file_len)
+           × (w.ffn_down.n_cols ≡ intermediate_size) × (w.ffn_down.n_rows ≡ dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ file_len))
+        × (
+(lw.attn_norm.n_cols ≡ dim) × (lw.attn_norm.n_rows ≡ 1) × (lw.attn_norm.abs_offset + lw.attn_norm.byte_len ≤ file_len)
+        × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
+        × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+        × (lw.attn_k.n_cols ≡ dim) × (lw.attn_k.n_rows ≡ kv_dim) × (lw.attn_k.abs_offset + lw.attn_k.byte_len ≤ file_len)
+        × (elim lw.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+        × (lw.attn_v.n_cols ≡ dim) × (lw.attn_v.n_rows ≡ kv_dim) × (lw.attn_v.abs_offset + lw.attn_v.byte_len ≤ file_len)
+        × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+        × (lw.attn_output.n_cols ≡ dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
+        × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
+        × (lw.ffn_gate.n_cols ≡ dim) × (lw.ffn_gate.n_rows ≡ intermediate_size) × (lw.ffn_gate.abs_offset + lw.ffn_gate.byte_len ≤ file_len)
+        × (lw.ffn_up.n_cols ≡ dim) × (lw.ffn_up.n_rows ≡ intermediate_size) × (lw.ffn_up.abs_offset + lw.ffn_up.byte_len ≤ file_len)
+        × (lw.ffn_down.n_cols ≡ intermediate_size) × (lw.ffn_down.n_rows ≡ dim) × (lw.ffn_down.abs_offset + lw.ffn_down.byte_len ≤ file_len)
+        )
+    }
+    ensures {
+        (length layers.new ≡ length layers.old + 1)
+        × ((l : ℕ) → (w : _) → get_elem? layers.new l ≡ Some w
+           → (w.attn_norm.n_cols ≡ dim) × (w.attn_norm.n_rows ≡ 1) × (w.attn_norm.abs_offset + w.attn_norm.byte_len ≤ file_len)
+             × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
+             × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (w.attn_k.n_cols ≡ dim) × (w.attn_k.n_rows ≡ kv_dim) × (w.attn_k.abs_offset + w.attn_k.byte_len ≤ file_len)
+             × (elim w.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (w.attn_v.n_cols ≡ dim) × (w.attn_v.n_rows ≡ kv_dim) × (w.attn_v.abs_offset + w.attn_v.byte_len ≤ file_len)
+             × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (w.attn_output.n_cols ≡ dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
+             × (w.ffn_norm.n_cols ≡ dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ file_len)
+             × (w.ffn_gate.n_cols ≡ dim) × (w.ffn_gate.n_rows ≡ intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ file_len)
+             × (w.ffn_up.n_cols ≡ dim) × (w.ffn_up.n_rows ≡ intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ file_len)
+             × (w.ffn_down.n_cols ≡ intermediate_size) × (w.ffn_down.n_rows ≡ dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ file_len))
+    }
+{
+    layers.push(lw);
+}
+
+impl Qwen2Weights {
+    pub fn bind_from_gguf(
+        data: &[u8],
+        gguf: &GgufFile,
+        cfg: &Qwen2Config,
+    ) -> Result<Qwen2Weights, ModelError>
+        requires { length data.now ≡ gguf.now.file_len }
+        ensures {
+            elim result [
+              | Err _ ↦ Unit
+              | Ok w ↦
+                  (w.file_len ≡ gguf.now.file_len)
+                  × (w.dim ≡ cfg.now.dim)
+                  × (w.intermediate_size ≡ cfg.now.intermediate_size)
+                  × (w.kv_dim ≡ cfg.now.kv_dim)
+                  × (w.vocab_size ≡ cfg.now.vocab_size)
+                  × (w.n_layers ≡ cfg.now.n_layers)
+            ]
+        }
+    {
+        let token_embd = bind_tensor_exact(data, gguf, b"token_embd.weight", cfg.dim, cfg.vocab_size, false)?;
+        let output_norm = bind_tensor_exact(data, gguf, b"output_norm.weight", cfg.dim, 1, true)?;
+        let output = match gguf.find_tensor(data, b"output.weight") {
+            Some(_) => bind_tensor_exact(data, gguf, b"output.weight", cfg.dim, cfg.vocab_size, false)?,
+            None => token_embd,
+        };
+
+        let mut layers: Vec<LayerWeights> = Vec::with_capacity(cfg.n_layers);
+        let mut l: usize = 0;
+        'bind_layers: while l < cfg.n_layers {
+            let n_an = format_layer_name(l, b".attn_norm.weight");
+            let n_q = format_layer_name(l, b".attn_q.weight");
+            let n_qb = format_layer_name(l, b".attn_q.bias");
+            let n_k = format_layer_name(l, b".attn_k.weight");
+            let n_kb = format_layer_name(l, b".attn_k.bias");
+            let n_v = format_layer_name(l, b".attn_v.weight");
+            let n_vb = format_layer_name(l, b".attn_v.bias");
+            let n_o = format_layer_name(l, b".attn_output.weight");
+            let n_fn = format_layer_name(l, b".ffn_norm.weight");
+            let n_fg = format_layer_name(l, b".ffn_gate.weight");
+            let n_fu = format_layer_name(l, b".ffn_up.weight");
+            let n_fd = format_layer_name(l, b".ffn_down.weight");
+
+            let attn_norm = bind_tensor_exact(data, gguf, n_an.as_slice(), cfg.dim, 1, true)?;
+            let attn_q = bind_tensor_exact(data, gguf, n_q.as_slice(), cfg.dim, cfg.dim, false)?;
+            let attn_q_bias = bind_optional_1d(data, gguf, n_qb.as_slice(), cfg.dim)?;
+            let attn_k = bind_tensor_exact(data, gguf, n_k.as_slice(), cfg.dim, cfg.kv_dim, false)?;
+            let attn_k_bias = bind_optional_1d(data, gguf, n_kb.as_slice(), cfg.kv_dim)?;
+            let attn_v = bind_tensor_exact(data, gguf, n_v.as_slice(), cfg.dim, cfg.kv_dim, false)?;
+            let attn_v_bias = bind_optional_1d(data, gguf, n_vb.as_slice(), cfg.kv_dim)?;
+            let attn_output = bind_tensor_exact(data, gguf, n_o.as_slice(), cfg.dim, cfg.dim, false)?;
+            let ffn_norm = bind_tensor_exact(data, gguf, n_fn.as_slice(), cfg.dim, 1, true)?;
+            let ffn_gate = bind_tensor_exact(data, gguf, n_fg.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
+            let ffn_up = bind_tensor_exact(data, gguf, n_fu.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
+            let ffn_down = bind_tensor_exact(data, gguf, n_fd.as_slice(), cfg.intermediate_size, cfg.dim, false)?;
+
+            let lw = LayerWeights {
+                attn_norm,
+                attn_q,
+                attn_q_bias,
+                attn_k,
+                attn_k_bias,
+                attn_v,
+                attn_v_bias,
+                attn_output,
+                ffn_norm,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+            };
+            push_layer_weights(&mut layers, lw, gguf.file_len, cfg.dim, cfg.kv_dim, cfg.intermediate_size);
+            l += 1;
+        }
+
+        Ok(Qwen2Weights {
+            file_len: gguf.file_len,
+            dim: cfg.dim,
+            intermediate_size: cfg.intermediate_size,
+            kv_dim: cfg.kv_dim,
+            vocab_size: cfg.vocab_size,
+            n_layers: cfg.n_layers,
+            token_embd,
+            output_norm,
+            output,
+            layers,
+        })
+    }
+}

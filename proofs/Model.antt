@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for Qwen2 model config, weight binding & KV-cache (`src/model.rt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod Model ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattle_llm.crate.needs use
+    model-impl-Qwen2Config-kv_cache_elems-overflow_mul-result-2-goal,
+    model-kv_index-overflow_add-result-3-goal,
+    model-kv_index-overflow_add-result-goal,
+    model-kv_index-overflow_mul-result-3-goal,
+    model-kv_index-overflow_mul-result-goal,
+    model-kv_index-returns-goal,
+    model-push_layer_weights-returns-goal
+from Rattle.rattle_llm.crate.proofs.Gguf use all_snoc, length_of_snoc
+from Rattle.rattle_llm.crate.proofs.SpecTheorems use kv_offset_in_bounds, stride_bound
+from native.List use get_elem?
+from native.Nat use le-mul_of_pos_right
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub model-impl-Qwen2Config-kv_cache_elems-overflow_mul-result-2 {𝓁} :
+    model-impl-Qwen2Config-kv_cache_elems-overflow_mul-result-2-goal {𝓁}
+model-impl-Qwen2Config-kv_cache_elems-overflow_mul-result-2 known =
+    let cfg = known.args.self.now in
+    let hhd_pos : 0 < cfg.head_dim = omega in
+    let hle : cfg.n_layers * cfg.max_seq_len * cfg.n_kv_heads
+              ≤ cfg.n_layers * cfg.max_seq_len * cfg.n_kv_heads * cfg.head_dim =
+        le-mul_of_pos_right (cfg.n_layers * cfg.max_seq_len * cfg.n_kv_heads) hhd_pos in
+    omega (hle, known.wide_words.address_space)
+
+pub model-kv_index-overflow_mul-result {𝓁} : model-kv_index-overflow_mul-result-goal {𝓁}
+model-kv_index-overflow_mul-result known =
+    let a = known.args in
+    let h1 : a.layer * a.max_seq_len + a.pos < a.n_layers * a.max_seq_len =
+        stride_bound a.layer a.pos a.n_layers a.max_seq_len known.requires.unnamed-1 known.requires.unnamed-2 in
+    let hkpos : 0 < a.n_kv_heads = omega known.requires.unnamed-3 in
+    let hdpos : 0 < a.head_dim = omega known.requires.unnamed-4 in
+    let h2 = le-mul_of_pos_right (a.n_layers * a.max_seq_len) hkpos in
+    let h3 = le-mul_of_pos_right (a.n_layers * a.max_seq_len * a.n_kv_heads) hdpos in
+    omega (h1, h2, h3, known.requires.unnamed-5, known.wide_words.address_space)
+
+pub model-kv_index-overflow_add-result {𝓁} : model-kv_index-overflow_add-result-goal {𝓁}
+model-kv_index-overflow_add-result known =
+    let a = known.args in
+    let h1 : a.layer * a.max_seq_len + a.pos < a.n_layers * a.max_seq_len =
+        stride_bound a.layer a.pos a.n_layers a.max_seq_len known.requires.unnamed-1 known.requires.unnamed-2 in
+    let hkpos : 0 < a.n_kv_heads = omega known.requires.unnamed-3 in
+    let hdpos : 0 < a.head_dim = omega known.requires.unnamed-4 in
+    let h2 = le-mul_of_pos_right (a.n_layers * a.max_seq_len) hkpos in
+    let h3 = le-mul_of_pos_right (a.n_layers * a.max_seq_len * a.n_kv_heads) hdpos in
+    omega (h1, h2, h3, known.requires.unnamed-5, known.wide_words.address_space)
+
+pub model-kv_index-overflow_mul-result-3 {𝓁} : model-kv_index-overflow_mul-result-3-goal {𝓁}
+model-kv_index-overflow_mul-result-3 known =
+    let a = known.args in
+    let h = kv_offset_in_bounds a.n_layers a.max_seq_len a.n_kv_heads a.head_dim
+              a.layer a.pos a.kv_head a.d
+              known.requires.unnamed-1 known.requires.unnamed-2 known.requires.unnamed-3 known.requires.unnamed-4 in
+    omega (h, known.requires.unnamed-5, known.wide_words.address_space)
+
+pub model-kv_index-overflow_add-result-3 {𝓁} : model-kv_index-overflow_add-result-3-goal {𝓁}
+model-kv_index-overflow_add-result-3 known =
+    let a = known.args in
+    let h = kv_offset_in_bounds a.n_layers a.max_seq_len a.n_kv_heads a.head_dim
+              a.layer a.pos a.kv_head a.d
+              known.requires.unnamed-1 known.requires.unnamed-2 known.requires.unnamed-3 known.requires.unnamed-4 in
+    omega (h, known.requires.unnamed-5, known.wide_words.address_space)
+
+pub model-kv_index-returns {𝓁} : model-kv_index-returns-goal {𝓁}
+model-kv_index-returns known =
+    let a = known.args in
+    let h = kv_offset_in_bounds a.n_layers a.max_seq_len a.n_kv_heads a.head_dim
+              a.layer a.pos a.kv_head a.d
+              known.requires.unnamed-1 known.requires.unnamed-2 known.requires.unnamed-3 known.requires.unnamed-4 in
+    (refl, h)
+
+pub model-push_layer_weights-returns {𝓁} : model-push_layer_weights-returns-goal {𝓁}
+model-push_layer_weights-returns known =
+    let hpush = known.push.ensures.value in
+    let hlen = length_of_snoc known.args.layers.new known.args.layers.old known.args.lw hpush in
+    (hlen,
+     λ l w hl.
+       all_snoc known.args.layers.old known.args.lw known.requires.0 known.requires.1 l w
+         (ap (λ xs. get_elem? xs l) (sym hpush) ∙ hl))

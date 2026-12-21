@@ -1,0 +1,713 @@
+ghost {
+    from native.List use get_elem?
+};
+
+// SPDX-License-Identifier: Apache-2.0
+//
+// 100% Proved Safe GGUF v3 Parser (`#![total]`, zero `unsafe`).
+//
+// Parses GGUF v3 headers, all 13 KV metadata value types (including bounded nested
+// arrays), and tensor info tables with fail-closed resource budgets and machine-proved
+// overflow-free tensor span bounds directly against frozen `specs/LlmSpec.antt`.
+
+use crate::{
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC,
+    GGUF_VERSION_3, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS, align_up_u64,
+};
+
+pub const DEFAULT_MAX_TENSORS: u64 = 4096;
+pub const DEFAULT_MAX_KV: u64 = 4096;
+pub const DEFAULT_MAX_STRING_BYTES: u64 = 1048576;
+pub const DEFAULT_MAX_ARRAY_LEN: u64 = 1048576;
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 17179869184;
+pub const GGUF_MAX_DIMS: u32 = 4;
+pub const GGUF_MAX_ALIGNMENT: u64 = 1048576;
+pub const GGUF_MAX_NESTING: u32 = 4;
+
+// GGUF metadata value type tags.
+pub const GGUF_TYPE_UINT8: u32 = 0;
+pub const GGUF_TYPE_INT8: u32 = 1;
+pub const GGUF_TYPE_UINT16: u32 = 2;
+pub const GGUF_TYPE_INT16: u32 = 3;
+pub const GGUF_TYPE_UINT32: u32 = 4;
+pub const GGUF_TYPE_INT32: u32 = 5;
+pub const GGUF_TYPE_FLOAT32: u32 = 6;
+pub const GGUF_TYPE_BOOL: u32 = 7;
+pub const GGUF_TYPE_STRING: u32 = 8;
+pub const GGUF_TYPE_ARRAY: u32 = 9;
+pub const GGUF_TYPE_UINT64: u32 = 10;
+pub const GGUF_TYPE_INT64: u32 = 11;
+pub const GGUF_TYPE_FLOAT64: u32 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GgufError {
+    FileTooLarge,
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    TooManyTensors,
+    TooManyKv,
+    StringTooLong,
+    ArrayTooLong,
+    BadAlignment,
+    UnsupportedValueType,
+    InvalidDims,
+    UnsupportedTensorType,
+    TensorOverflow,
+    TensorOutOfBounds,
+    TensorUnaligned,
+    NestedArrayTooDeep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl ByteSpan {
+    pub fn empty() -> ByteSpan
+        ensures { (result.start ≡ 0) × (result.len ≡ 0) }
+    {
+        ByteSpan { start: 0, len: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GgufModelMeta {
+    pub arch: ByteSpan,
+    pub block_count: u32,
+    pub context_length: u32,
+    pub embedding_length: u32,
+    pub feed_forward_length: u32,
+    pub head_count: u32,
+    pub head_count_kv: u32,
+    pub rope_freq_base: f32,
+    pub rms_norm_eps: f32,
+    pub file_type: u32,
+    pub tok_model: ByteSpan,
+    pub tok_pre: ByteSpan,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+    pub pad_token_id: u32,
+    pub add_bos_token: bool,
+    pub has_bos_token_id: bool,
+    pub has_eos_token_id: bool,
+    pub tokens_array_offset: usize,
+    pub tokens_count: usize,
+    pub token_types_offset: usize,
+    pub token_types_count: usize,
+    pub merges_array_offset: usize,
+    pub merges_count: usize,
+}
+
+impl GgufModelMeta {
+    pub fn empty() -> GgufModelMeta
+        ensures {
+            (result.arch.start ≡ 0)
+            × (result.arch.len ≡ 0)
+            × (result.tok_model.start ≡ 0)
+            × (result.tok_model.len ≡ 0)
+            × (result.tok_pre.start ≡ 0)
+            × (result.tok_pre.len ≡ 0)
+            × (result.tokens_array_offset ≡ 0)
+            × (result.tokens_count ≡ 0)
+            × (result.token_types_offset ≡ 0)
+            × (result.token_types_count ≡ 0)
+            × (result.merges_array_offset ≡ 0)
+            × (result.merges_count ≡ 0)
+        }
+    {
+        GgufModelMeta {
+            arch: ByteSpan::empty(),
+            block_count: 0,
+            context_length: 0,
+            embedding_length: 0,
+            feed_forward_length: 0,
+            head_count: 0,
+            head_count_kv: 0,
+            rope_freq_base: 10000.0,
+            rms_norm_eps: 1e-6,
+            file_type: 0,
+            tok_model: ByteSpan::empty(),
+            tok_pre: ByteSpan::empty(),
+            bos_token_id: 0,
+            eos_token_id: 0,
+            pad_token_id: 0,
+            add_bos_token: false,
+            has_bos_token_id: false,
+            has_eos_token_id: false,
+            tokens_array_offset: 0,
+            tokens_count: 0,
+            token_types_offset: 0,
+            token_types_count: 0,
+            merges_array_offset: 0,
+            merges_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GgufTensorMeta {
+    pub name_start: usize,
+    pub name_len: usize,
+    pub n_dims: u32,
+    pub dim0: u64,
+    pub dim1: u64,
+    pub dim2: u64,
+    pub dim3: u64,
+    pub ggml_type: u32,
+    pub rel_offset: u64,
+    pub byte_len: u64,
+    pub abs_offset: usize,
+}
+
+#[derive(Drop)]
+pub struct GgufFile {
+    pub version: u32,
+    pub tensor_count: u64,
+    pub kv_count: u64,
+    pub alignment: u64,
+    pub data_offset: usize,
+    pub file_len: usize,
+    pub meta: GgufModelMeta,
+    tensors: Vec<GgufTensorMeta>,
+    ghost valid: {
+        specs.ValidGgufLayout specs.GGUF_MAGIC version tensor_count kv_count alignment data_offset file_len
+        × (meta.arch.start + meta.arch.len ≤ file_len)
+        × (meta.tok_model.start + meta.tok_model.len ≤ file_len)
+        × (meta.tok_pre.start + meta.tok_pre.len ≤ file_len)
+        × (meta.tokens_array_offset ≤ file_len)
+        × (meta.tokens_count ≤ specs.DEFAULT_MAX_ARRAY_LEN)
+        × (meta.token_types_offset + meta.token_types_count * 4 ≤ file_len)
+        × (meta.token_types_count ≤ specs.DEFAULT_MAX_ARRAY_LEN)
+        × (meta.merges_array_offset ≤ file_len)
+        × (meta.merges_count ≤ specs.DEFAULT_MAX_ARRAY_LEN)
+        × ((i : ℕ) → (t : _) → get_elem? tensors i ≡ Some t
+           → specs.ValidTensorSpan data_offset file_len alignment t.rel_offset t.byte_len
+             × (t.abs_offset ≡ data_offset + t.rel_offset)
+             × (t.name_start + t.name_len ≤ file_len))
+    },
+}
+
+impl GgufFile {
+    pub fn tensors(&self) -> &[GgufTensorMeta]
+        ensures {
+            (length result.now ≡ length self.now.tensors)
+            × ((i : ℕ) → (t : _) → get_elem? result.now i ≡ Some t
+               → specs.ValidTensorSpan self.now.data_offset self.now.file_len self.now.alignment t.rel_offset t.byte_len
+                 × (t.abs_offset ≡ self.now.data_offset + t.rel_offset)
+                 × (t.name_start + t.name_len ≤ self.now.file_len))
+        }
+    {
+        self.tensors.as_slice()
+    }
+
+    pub fn tensor_count_usize(&self) -> usize
+        ensures { result ≡ length self.now.tensors }
+    {
+        self.tensors.len()
+    }
+
+    pub fn tensor_data<'a>(&self, data: &'a [u8], idx: usize) -> &'a [u8]
+        requires { length data.now ≡ self.now.file_len }
+        requires { idx < length self.now.tensors }
+        ensures {
+            elim (get_elem? self.now.tensors idx) [
+              | None ↦ ⊥
+              | Some t ↦ length result.now ≡ t.byte_len
+            ]
+        }
+    {
+        let t = self.tensors[idx];
+        let start = t.abs_offset;
+        let end = start + (t.byte_len as usize);
+        &data[start..end]
+    }
+
+    pub fn tensor_name<'a>(&self, data: &'a [u8], idx: usize) -> &'a [u8]
+        requires { length data.now ≡ self.now.file_len }
+        requires { idx < length self.now.tensors }
+    {
+        let t = self.tensors[idx];
+        &data[t.name_start..(t.name_start + t.name_len)]
+    }
+
+    pub fn find_tensor(&self, data: &[u8], name: &[u8]) -> Option<usize>
+        requires { length data.now ≡ self.now.file_len }
+        ensures {
+            elim result [
+              | None ↦ Unit
+              | Some idx ↦ idx < length self.now.tensors
+            ]
+        }
+    {
+        let mut i: usize = 0;
+        'find_t: while i < self.tensors.len() {
+            let t = self.tensors[i];
+            if slice_eq(&data[t.name_start..(t.name_start + t.name_len)], name) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+pub fn slice_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'eq_loop: while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ============================================================================
+// Overflow-Safe Little-Endian Readers (Zero Allocation)
+// ============================================================================
+
+fn read_u8(data: &[u8], pos: usize) -> Result<(u8, usize), GgufError>
+    requires { pos ≤ length data.now }
+    ensures {
+        elim result [
+          | Ok p ↦ (p.1 ≡ pos + 1) × (p.1 ≤ length data.now)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if data.len() - pos < 1 {
+        return Err(GgufError::Truncated);
+    }
+    Ok((data[pos], pos + 1))
+}
+
+fn read_u16_le(data: &[u8], pos: usize) -> Result<(u16, usize), GgufError>
+    requires { pos ≤ length data.now }
+    ensures {
+        elim result [
+          | Ok p ↦ (p.1 ≡ pos + 2) × (p.1 ≤ length data.now)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if data.len() - pos < 2 {
+        return Err(GgufError::Truncated);
+    }
+    let b0 = data[pos] as u16;
+    let b1 = data[pos + 1] as u16;
+    Ok((b0 | (b1 << 8), pos + 2))
+}
+
+pub fn read_u32_le(data: &[u8], pos: usize) -> Result<(u32, usize), GgufError>
+    requires { pos ≤ length data.now }
+    ensures {
+        elim result [
+          | Ok p ↦ (p.1 ≡ pos + 4) × (p.1 ≤ length data.now)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if data.len() - pos < 4 {
+        return Err(GgufError::Truncated);
+    }
+    let b0 = data[pos] as u32;
+    let b1 = data[pos + 1] as u32;
+    let b2 = data[pos + 2] as u32;
+    let b3 = data[pos + 3] as u32;
+    let v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    Ok((v, pos + 4))
+}
+
+pub fn read_u64_le(data: &[u8], pos: usize) -> Result<(u64, usize), GgufError>
+    requires { pos ≤ length data.now }
+    ensures {
+        elim result [
+          | Ok p ↦ (p.1 ≡ pos + 8) × (p.1 ≤ length data.now)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if data.len() - pos < 8 {
+        return Err(GgufError::Truncated);
+    }
+    let b0 = data[pos] as u64;
+    let b1 = data[pos + 1] as u64;
+    let b2 = data[pos + 2] as u64;
+    let b3 = data[pos + 3] as u64;
+    let b4 = data[pos + 4] as u64;
+    let b5 = data[pos + 5] as u64;
+    let b6 = data[pos + 6] as u64;
+    let b7 = data[pos + 7] as u64;
+    let lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    let hi = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+    Ok((lo | (hi << 32), pos + 8))
+}
+
+pub fn read_string_span(data: &[u8], pos: usize) -> Result<(ByteSpan, usize), GgufError>
+    requires { pos ≤ length data.now }
+    ensures {
+        elim result [
+          | Ok p ↦
+              (p.0.len ≤ specs.DEFAULT_MAX_STRING_BYTES)
+              × (p.0.start + p.0.len ≤ length data.now)
+              × (p.1 ≡ p.0.start + p.0.len)
+              × (pos ≤ p.1)
+              × (p.1 ≤ length data.now)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    let (len_u64, str_start) = read_u64_le(data, pos)?;
+    if len_u64 > DEFAULT_MAX_STRING_BYTES {
+        return Err(GgufError::StringTooLong);
+    }
+    let len = len_u64 as usize;
+    if data.len() - str_start < len {
+        return Err(GgufError::Truncated);
+    }
+    let end = str_start + len;
+    Ok((ByteSpan { start: str_start, len }, end))
+}
+
+fn scalar_value_size(vtype: u32) -> Option<usize>
+    ensures {
+        elim result [
+          | None ↦ Unit
+          | Some sz ↦ (0 < sz) × (sz ≤ 8)
+        ]
+    }
+{
+    if vtype == GGUF_TYPE_UINT8 || vtype == GGUF_TYPE_INT8 || vtype == GGUF_TYPE_BOOL {
+        Some(1)
+    } else if vtype == GGUF_TYPE_UINT16 || vtype == GGUF_TYPE_INT16 {
+        Some(2)
+    } else if vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 || vtype == GGUF_TYPE_FLOAT32 {
+        Some(4)
+    } else if vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64 || vtype == GGUF_TYPE_FLOAT64 {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+fn check_array_len(count_u64: u64) -> Result<usize, GgufError>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≡ count_u64) × (n ≤ specs.DEFAULT_MAX_ARRAY_LEN)
+          | Err _ ↦ specs.DEFAULT_MAX_ARRAY_LEN < count_u64
+        ]
+    }
+{
+    if count_u64 > DEFAULT_MAX_ARRAY_LEN {
+        return Err(GgufError::ArrayTooLong);
+    }
+    Ok(count_u64 as usize)
+}
+
+fn skip_kv_value(data: &[u8], pos: usize, vtype: u32, depth: u32) -> Result<usize, GgufError>
+    requires { pos ≤ length data.now }
+    ensures {
+        elim result [
+          | Ok next_pos ↦ (pos ≤ next_pos) × (next_pos ≤ length data.now)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if let Some(sz) = scalar_value_size(vtype) {
+        if data.len() - pos < sz {
+            return Err(GgufError::Truncated);
+        }
+        return Ok(pos + sz);
+    }
+    if vtype == GGUF_TYPE_STRING {
+        let (_, end) = read_string_span(data, pos)?;
+        return Ok(end);
+    }
+    if vtype == GGUF_TYPE_ARRAY {
+        if depth == 0 {
+            return Err(GgufError::NestedArrayTooDeep);
+        }
+        let (elem_type, p1) = read_u32_le(data, pos)?;
+        let (count_u64, p2) = read_u64_le(data, p1)?;
+        let count = check_array_len(count_u64)?;
+        if let Some(sz) = scalar_value_size(elem_type) {
+            let total = count * sz;
+            if data.len() - p2 < total {
+                return Err(GgufError::Truncated);
+            }
+            return Ok(p2 + total);
+        }
+        let mut cur = p2;
+        let mut i: usize = 0;
+        'skip_arr: while i < count {
+            cur = skip_kv_value(data, cur, elem_type, depth - 1)?;
+            i += 1;
+        }
+        return Ok(cur);
+    }
+    Err(GgufError::UnsupportedValueType)
+}
+
+fn compute_tensor_byte_size(ggml_type: u32, n_elems: u64, dim0: u64) -> Result<u64, GgufError>
+    requires { n_elems ≤ specs.DEFAULT_MAX_FILE_BYTES }
+    ensures {
+        elim result [
+          | Ok sz ↦ specs.tensor_byte_size ggml_type n_elems ≡ Some sz
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if ggml_type == GGML_TYPE_F32 {
+        Ok(n_elems * 4)
+    } else if ggml_type == GGML_TYPE_F16 {
+        Ok(n_elems * 2)
+    } else if ggml_type == GGML_TYPE_Q8_0 {
+        if dim0 % Q8_0_BLOCK_ELEMS != 0 || n_elems % Q8_0_BLOCK_ELEMS != 0 {
+            return Err(GgufError::InvalidDims);
+        }
+        Ok((n_elems / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES)
+    } else {
+        Err(GgufError::UnsupportedTensorType)
+    }
+}
+
+fn checked_mul_elems(a: u64, b: u64) -> Result<u64, GgufError>
+    requires { a ≤ specs.DEFAULT_MAX_FILE_BYTES }
+    ensures {
+        elim result [
+          | Ok p ↦ (p ≡ a * b) × (p ≤ specs.DEFAULT_MAX_FILE_BYTES)
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    if a == 0 || b == 0 {
+        return Err(GgufError::InvalidDims);
+    }
+    if b > DEFAULT_MAX_FILE_BYTES / a {
+        return Err(GgufError::TensorOverflow);
+    }
+    Ok(a * b)
+}
+
+/// Parses a GGUF v3 binary buffer with strict fail-closed budgets and
+/// machine-proved tensor span safety (`ValidGgufLayout` + `ValidTensorSpan`).
+pub fn parse_gguf(data: &[u8]) -> Result<GgufFile, GgufError>
+    ensures {
+        elim result [
+          | Ok g ↦
+              (g.file_len ≡ length data.now)
+              × specs.ValidGgufLayout specs.GGUF_MAGIC g.version g.tensor_count g.kv_count g.alignment g.data_offset g.file_len
+          | Err _ ↦ Unit
+        ]
+    }
+{
+    let file_len = data.len();
+    if (file_len as u64) > DEFAULT_MAX_FILE_BYTES {
+        return Err(GgufError::FileTooLarge);
+    }
+
+    let (magic, p1) = read_u32_le(data, 0)?;
+    if magic != GGUF_MAGIC {
+        return Err(GgufError::BadMagic);
+    }
+    let (version, p2) = read_u32_le(data, p1)?;
+    if version != GGUF_VERSION_3 {
+        return Err(GgufError::UnsupportedVersion);
+    }
+    let (tensor_count, p3) = read_u64_le(data, p2)?;
+    if tensor_count > DEFAULT_MAX_TENSORS {
+        return Err(GgufError::TooManyTensors);
+    }
+    let (kv_count, mut pos) = read_u64_le(data, p3)?;
+    if kv_count > DEFAULT_MAX_KV {
+        return Err(GgufError::TooManyKv);
+    }
+
+    let mut alignment: u64 = GGUF_DEFAULT_ALIGNMENT;
+    let mut meta = GgufModelMeta::empty();
+
+    let kv_count_usize = kv_count as usize;
+    let mut kv_i: usize = 0;
+    'parse_kv: while kv_i < kv_count_usize {
+        let (key_span, p_val) = read_string_span(data, pos)?;
+        let (vtype, p_body) = read_u32_le(data, p_val)?;
+        let key = &data[key_span.start..(key_span.start + key_span.len)];
+
+        if vtype == GGUF_TYPE_UINT32 {
+            let (v, p_next) = read_u32_le(data, p_body)?;
+            if slice_eq(key, b"general.alignment") {
+                let a = v as u64;
+                if a == 0 || a > GGUF_MAX_ALIGNMENT {
+                    return Err(GgufError::BadAlignment);
+                }
+                alignment = a;
+            } else if slice_eq(key, b"qwen2.block_count") {
+                meta.block_count = v;
+            } else if slice_eq(key, b"qwen2.context_length") {
+                meta.context_length = v;
+            } else if slice_eq(key, b"qwen2.embedding_length") {
+                meta.embedding_length = v;
+            } else if slice_eq(key, b"qwen2.feed_forward_length") {
+                meta.feed_forward_length = v;
+            } else if slice_eq(key, b"qwen2.attention.head_count") {
+                meta.head_count = v;
+            } else if slice_eq(key, b"qwen2.attention.head_count_kv") {
+                meta.head_count_kv = v;
+            } else if slice_eq(key, b"general.file_type") {
+                meta.file_type = v;
+            } else if slice_eq(key, b"tokenizer.ggml.bos_token_id") {
+                meta.bos_token_id = v;
+                meta.has_bos_token_id = true;
+            } else if slice_eq(key, b"tokenizer.ggml.eos_token_id") {
+                meta.eos_token_id = v;
+                meta.has_eos_token_id = true;
+            } else if slice_eq(key, b"tokenizer.ggml.padding_token_id") {
+                meta.pad_token_id = v;
+            }
+            pos = p_next;
+        } else if vtype == GGUF_TYPE_FLOAT32 {
+            let (bits, p_next) = read_u32_le(data, p_body)?;
+            let fval = f32::from_bits(bits);
+            if slice_eq(key, b"qwen2.rope.freq_base") {
+                meta.rope_freq_base = fval;
+            } else if slice_eq(key, b"qwen2.attention.layer_norm_rms_epsilon") {
+                meta.rms_norm_eps = fval;
+            }
+            pos = p_next;
+        } else if vtype == GGUF_TYPE_BOOL {
+            let (bval, p_next) = read_u8(data, p_body)?;
+            if slice_eq(key, b"tokenizer.ggml.add_bos_token") {
+                meta.add_bos_token = bval != 0;
+            }
+            pos = p_next;
+        } else if vtype == GGUF_TYPE_STRING {
+            let (val_span, p_next) = read_string_span(data, p_body)?;
+            if slice_eq(key, b"general.architecture") {
+                meta.arch = val_span;
+            } else if slice_eq(key, b"tokenizer.ggml.model") {
+                meta.tok_model = val_span;
+            } else if slice_eq(key, b"tokenizer.ggml.pre") {
+                meta.tok_pre = val_span;
+            }
+            pos = p_next;
+        } else if vtype == GGUF_TYPE_ARRAY {
+            let (elem_type, p_cnt) = read_u32_le(data, p_body)?;
+            let (cnt_u64, p_elems) = read_u64_le(data, p_cnt)?;
+            let cnt = check_array_len(cnt_u64)?;
+            let p_next = skip_kv_value(data, p_body, GGUF_TYPE_ARRAY, GGUF_MAX_NESTING)?;
+            if elem_type == GGUF_TYPE_STRING && slice_eq(key, b"tokenizer.ggml.tokens") {
+                meta.tokens_array_offset = p_elems;
+                meta.tokens_count = cnt;
+            } else if elem_type == GGUF_TYPE_STRING && slice_eq(key, b"tokenizer.ggml.merges") {
+                meta.merges_array_offset = p_elems;
+                meta.merges_count = cnt;
+            } else if elem_type == GGUF_TYPE_INT32 && slice_eq(key, b"tokenizer.ggml.token_type") {
+                let total_bytes = cnt * 4;
+                if file_len - p_elems >= total_bytes {
+                    meta.token_types_offset = p_elems;
+                    meta.token_types_count = cnt;
+                }
+            }
+            pos = p_next;
+        } else {
+            pos = skip_kv_value(data, p_body, vtype, GGUF_MAX_NESTING)?;
+        }
+        kv_i += 1;
+    }
+
+    // Parse tensor info entries (first pass collects metadata; offsets validated once data_offset is known).
+    let tensor_count_usize = tensor_count as usize;
+    let mut raw_tensors: Vec<GgufTensorMeta> = Vec::with_capacity(tensor_count_usize);
+    let mut ti: usize = 0;
+    'parse_tensors: while ti < tensor_count_usize {
+        let (name_span, p_nd) = read_string_span(data, pos)?;
+        let (n_dims, mut p_d) = read_u32_le(data, p_nd)?;
+        if n_dims == 0 || n_dims > GGUF_MAX_DIMS {
+            return Err(GgufError::InvalidDims);
+        }
+        let mut dim0: u64 = 1;
+        let mut dim1: u64 = 1;
+        let mut dim2: u64 = 1;
+        let mut dim3: u64 = 1;
+        let mut n_elems: u64 = 1;
+        let mut d_i: u32 = 0;
+        'parse_dims: while d_i < n_dims {
+            let (dv, p_next) = read_u64_le(data, p_d)?;
+            n_elems = checked_mul_elems(n_elems, dv)?;
+            if d_i == 0 {
+                dim0 = dv;
+            } else if d_i == 1 {
+                dim1 = dv;
+            } else if d_i == 2 {
+                dim2 = dv;
+            } else {
+                dim3 = dv;
+            }
+            p_d = p_next;
+            d_i += 1;
+        }
+        let (ggml_type, p_off) = read_u32_le(data, p_d)?;
+        let (rel_offset, p_end) = read_u64_le(data, p_off)?;
+        let byte_len = compute_tensor_byte_size(ggml_type, n_elems, dim0)?;
+        if rel_offset % alignment != 0 {
+            return Err(GgufError::TensorUnaligned);
+        }
+        raw_tensors.push(GgufTensorMeta {
+            name_start: name_span.start,
+            name_len: name_span.len,
+            n_dims,
+            dim0,
+            dim1,
+            dim2,
+            dim3,
+            ggml_type,
+            rel_offset,
+            byte_len,
+            abs_offset: 0,
+        });
+        pos = p_end;
+        ti += 1;
+    }
+
+    // Compute aligned data_offset and verify it lies within file_len.
+    let data_offset_u64 = align_up_u64(pos as u64, alignment);
+    if data_offset_u64 > (file_len as u64) {
+        return Err(GgufError::Truncated);
+    }
+    let data_offset = data_offset_u64 as usize;
+
+    // Validate every tensor span against [data_offset, file_len] with zero overflow.
+    let mut tensors: Vec<GgufTensorMeta> = Vec::with_capacity(tensor_count_usize);
+    let mut vi: usize = 0;
+    'validate_spans: while vi < raw_tensors.len() {
+        let mut t = raw_tensors[vi];
+        let avail = (file_len - data_offset) as u64;
+        if t.rel_offset > avail {
+            return Err(GgufError::TensorOutOfBounds);
+        }
+        if t.byte_len > avail - t.rel_offset {
+            return Err(GgufError::TensorOutOfBounds);
+        }
+        t.abs_offset = data_offset + (t.rel_offset as usize);
+        tensors.push(t);
+        vi += 1;
+    }
+
+    Ok(GgufFile {
+        version,
+        tensor_count,
+        kv_count,
+        alignment,
+        data_offset,
+        file_len,
+        meta,
+        tensors,
+    })
+}
+

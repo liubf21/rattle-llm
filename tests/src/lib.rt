@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Conformance & adversarial unit tests for M1 (`gguf`, `quant`, `tokenizer`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_llm::gguf::{
+    DEFAULT_MAX_ARRAY_LEN, DEFAULT_MAX_KV, DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_TENSORS,
+    GGUF_TYPE_ARRAY, GGUF_TYPE_BOOL, GGUF_TYPE_FLOAT32, GGUF_TYPE_INT32, GGUF_TYPE_STRING,
+    GGUF_TYPE_UINT32, GgufError, parse_gguf,
+};
+use rattle_llm::quant::{
+    dequantize_q8_0_row, dot_q8_0_ref, f16_bits_to_f32_bits, f16_to_f32, q8_0_matvec_ref,
+    read_f16_slice_into, read_f32_slice_into, read_q8_0_block, u8_to_i8_twos,
+};
+use rattle_llm::model::{ModelError, Qwen2Config};
+use rattle_llm::tokenizer::{Qwen2Tokenizer, TokenizerError, gpt2_byte_to_cp, gpt2_cp_to_byte};
+use rattle_llm::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGUF_MAGIC, GGUF_VERSION_3};
+
+fn push_u16_le(buf: &mut Vec<u8>, v: u16) {
+    buf.push((v & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+}
+
+fn push_u32_le(buf: &mut Vec<u8>, v: u32) {
+    buf.push((v & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+    buf.push(((v >> 16) & 0xFF) as u8);
+    buf.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn push_u64_le(buf: &mut Vec<u8>, v: u64) {
+    push_u32_le(buf, (v & 0xFFFF_FFFF) as u32);
+    push_u32_le(buf, ((v >> 32) & 0xFFFF_FFFF) as u32);
+}
+
+fn push_gguf_str(buf: &mut Vec<u8>, s: &[u8]) {
+    push_u64_le(buf, s.len() as u64);
+    for i in 0..s.len() {
+        buf.push(s[i]);
+    }
+}
+
+fn push_utf8_cp(buf: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        buf.push(cp as u8);
+    } else if cp < 0x800 {
+        buf.push((0xC0 | (cp >> 6)) as u8);
+        buf.push((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        buf.push((0xE0 | (cp >> 12)) as u8);
+        buf.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        buf.push((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+#[test]
+fn test_f16_exhaustive_65536() {
+    // Spot checks
+    assert_eq!(f16_bits_to_f32_bits(0x0000), 0x0000_0000);
+    assert_eq!(f16_bits_to_f32_bits(0x8000), 0x8000_0000);
+    assert_eq!(f16_bits_to_f32_bits(0x0001), 0x3380_0000);
+    assert_eq!(f16_bits_to_f32_bits(0x03FF), 0x387F_C000);
+    assert_eq!(f16_bits_to_f32_bits(0x0400), 0x3880_0000);
+    assert_eq!(f16_bits_to_f32_bits(0x3C00), 0x3F80_0000);
+    assert_eq!(f16_bits_to_f32_bits(0xBC00), 0xBF80_0000);
+    assert_eq!(f16_bits_to_f32_bits(0xC000), 0xC000_0000);
+    assert_eq!(f16_bits_to_f32_bits(0x7BFF), 0x477F_E000);
+    assert_eq!(f16_bits_to_f32_bits(0x7C00), 0x7F80_0000);
+    assert_eq!(f16_bits_to_f32_bits(0xFC00), 0xFF80_0000);
+    assert_eq!(f16_bits_to_f32_bits(0x7E00), 0x7FC0_0000);
+
+    // Exhaustive monotonicity & sign symmetry over all 65,536 binary16 patterns.
+    let mut prev_pos: u32 = 0;
+    for h in 0u32..32768u32 {
+        let pos_bits = f16_bits_to_f32_bits(h as u16);
+        let neg_bits = f16_bits_to_f32_bits((h | 0x8000) as u16);
+        assert_eq!(neg_bits, pos_bits | 0x8000_0000);
+        assert_eq!(pos_bits & 0x8000_0000, 0);
+        if h <= 0x7C00 {
+            if h > 0 {
+                assert!(pos_bits > prev_pos);
+            }
+            prev_pos = pos_bits;
+        } else {
+            // NaN: exponent == 0xFF and quiet bit 22 set
+            assert_eq!((pos_bits >> 23) & 0xFF, 0xFF);
+            assert!((pos_bits & 0x0040_0000) != 0);
+        }
+    }
+}
+
+#[test]
+fn test_gpt2_byte_bijection_all_256() {
+    for b in 0u32..256u32 {
+        let cp = gpt2_byte_to_cp(b as u8);
+        assert_eq!(gpt2_cp_to_byte(cp), Some(b as u8));
+    }
+    assert_eq!(gpt2_cp_to_byte(0), None);
+    assert_eq!(gpt2_cp_to_byte(324), None);
+}
+
+#[test]
+fn test_quant_q8_0_and_f16_f32_readers() {
+    // 2 Q8_0 blocks = 64 elements = 68 bytes.
+    // Block 0: scale = 0.5 (f16 0x3800), qs = [0, 1, 2, ..., 31]
+    // Block 1: scale = -1.0 (f16 0xBC00), qs = [-128, -1, 1, 2, ..., 29]
+    let mut row: Vec<u8> = Vec::new();
+    push_u16_le(&mut row, 0x3800); // 0.5
+    for j in 0u8..32u8 {
+        row.push(j);
+    }
+    push_u16_le(&mut row, 0xBC00); // -1.0
+    row.push(0x80); // -128
+    row.push(0xFF); // -1
+    for j in 2u8..32u8 {
+        row.push(j - 1); // 1..30
+    }
+    assert_eq!(row.len(), 68);
+
+    let blk0 = read_q8_0_block(row.as_slice(), 0);
+    assert_eq!(blk0.scale.to_bits(), 0.5f32.to_bits());
+    assert_eq!(blk0.qs[31], 31i8);
+    let blk1 = read_q8_0_block(row.as_slice(), 1);
+    assert_eq!(blk1.scale.to_bits(), (-1.0f32).to_bits());
+    assert_eq!(blk1.qs[0], -128i8);
+    assert_eq!(blk1.qs[1], -1i8);
+    assert_eq!(u8_to_i8_twos(0x80), -128i8);
+    assert_eq!(u8_to_i8_twos(0xFF), -1i8);
+
+    let mut deq: Vec<f32> = Vec::new();
+    for _ in 0..64 {
+        deq.push(0.0);
+    }
+    assert_eq!(deq.len(), 64);
+    dequantize_q8_0_row(row.as_slice(), deq.as_mut_slice());
+    assert_eq!(deq[0].to_bits(), 0.0f32.to_bits());
+    assert_eq!(deq[10].to_bits(), 5.0f32.to_bits());
+    assert_eq!(deq[32].to_bits(), 128.0f32.to_bits());
+    assert_eq!(deq[33].to_bits(), 1.0f32.to_bits());
+
+    // Dot product with x = [1.0; 64]:
+    // Block 0: 0.5 * (0+1+...+31) = 0.5 * 496 = 248.0
+    // Block 1: -1.0 * (-128 + (-1) + (1+...+30)) = -1.0 * (-129 + 465) = -336.0
+    // Total = -88.0
+    let mut x: Vec<f32> = Vec::new();
+    for _ in 0..64 {
+        x.push(1.0);
+    }
+    assert_eq!(x.len(), 64);
+    let d = dot_q8_0_ref(row.as_slice(), x.as_slice());
+    assert_eq!(d.to_bits(), (-88.0f32).to_bits());
+
+    // 2-row matvec
+    let mut mat: Vec<u8> = Vec::new();
+    for i in 0..row.len() {
+        mat.push(row[i]);
+    }
+    for i in 0..row.len() {
+        mat.push(row[i]);
+    }
+    let mut out = [0.0f32; 2];
+    assert_eq!(mat.len(), 136);
+    q8_0_matvec_ref(mat.as_slice(), 2, 64, x.as_slice(), &mut out);
+    assert_eq!(out[0].to_bits(), (-88.0f32).to_bits());
+    assert_eq!(out[1].to_bits(), (-88.0f32).to_bits());
+
+    // F32 and F16 slice readers
+    let mut f32_bytes: Vec<u8> = Vec::new();
+    push_u32_le(&mut f32_bytes, 1.5f32.to_bits());
+    push_u32_le(&mut f32_bytes, (-2.25f32).to_bits());
+    let mut f32_out = [0.0f32; 2];
+    assert_eq!(f32_bytes.len(), 8);
+    read_f32_slice_into(f32_bytes.as_slice(), &mut f32_out);
+    assert_eq!(f32_out[0].to_bits(), 1.5f32.to_bits());
+    assert_eq!(f32_out[1].to_bits(), (-2.25f32).to_bits());
+
+    let mut f16_bytes: Vec<u8> = Vec::new();
+    push_u16_le(&mut f16_bytes, 0x3C00); // 1.0
+    push_u16_le(&mut f16_bytes, 0xC000); // -2.0
+    let mut f16_out = [0.0f32; 2];
+    assert_eq!(f16_bytes.len(), 4);
+    read_f16_slice_into(f16_bytes.as_slice(), &mut f16_out);
+    assert_eq!(f16_out[0].to_bits(), f16_to_f32(0x3C00).to_bits());
+    assert_eq!(f16_out[1].to_bits(), f16_to_f32(0xC000).to_bits());
+}
+
+#[test]
+fn test_synthetic_gguf_and_tokenizer_roundtrip() {
+    let mut buf: Vec<u8> = Vec::new();
+    push_u32_le(&mut buf, GGUF_MAGIC);
+    push_u32_le(&mut buf, GGUF_VERSION_3);
+    push_u64_le(&mut buf, 2); // 2 tensors
+    push_u64_le(&mut buf, 10); // 10 KV entries
+
+    // KV 0: general.architecture = "qwen2"
+    push_gguf_str(&mut buf, b"general.architecture");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"qwen2");
+
+    // KV 0b: tokenizer.ggml.model = "gpt2"
+    push_gguf_str(&mut buf, b"tokenizer.ggml.model");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"gpt2");
+
+    // KV 0c: tokenizer.ggml.pre = "qwen2"
+    push_gguf_str(&mut buf, b"tokenizer.ggml.pre");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"qwen2");
+
+    // KV 1: qwen2.block_count = 1
+    push_gguf_str(&mut buf, b"qwen2.block_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 1);
+
+    // KV 2: qwen2.rope.freq_base = 1000000.0
+    push_gguf_str(&mut buf, b"qwen2.rope.freq_base");
+    push_u32_le(&mut buf, GGUF_TYPE_FLOAT32);
+    push_u32_le(&mut buf, 1000000.0f32.to_bits());
+
+    // KV 3: tokenizer.ggml.add_bos_token = false
+    push_gguf_str(&mut buf, b"tokenizer.ggml.add_bos_token");
+    push_u32_le(&mut buf, GGUF_TYPE_BOOL);
+    buf.push(0);
+
+    // KV 4: tokenizer.ggml.eos_token_id = 259
+    push_gguf_str(&mut buf, b"tokenizer.ggml.eos_token_id");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 259);
+
+    // KV 5: tokenizer.ggml.tokens (256 base bytes + "he" + "ll" + "<|im_start|>" + "<|im_end|>")
+    push_gguf_str(&mut buf, b"tokenizer.ggml.tokens");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 260);
+    for b in 0u32..256u32 {
+        let mut piece: Vec<u8> = Vec::new();
+        push_utf8_cp(&mut piece, gpt2_byte_to_cp(b as u8));
+        push_gguf_str(&mut buf, piece.as_slice());
+    }
+    push_gguf_str(&mut buf, b"he"); // 256
+    push_gguf_str(&mut buf, b"ll"); // 257
+    push_gguf_str(&mut buf, b"<|im_start|>"); // 258
+    push_gguf_str(&mut buf, b"<|im_end|>"); // 259
+
+    // KV 6: tokenizer.ggml.token_type
+    push_gguf_str(&mut buf, b"tokenizer.ggml.token_type");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_INT32);
+    push_u64_le(&mut buf, 260);
+    for _ in 0..258 {
+        push_u32_le(&mut buf, 1);
+    }
+    push_u32_le(&mut buf, 3);
+    push_u32_le(&mut buf, 3);
+
+    // KV 7: tokenizer.ggml.merges
+    push_gguf_str(&mut buf, b"tokenizer.ggml.merges");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 2);
+    push_gguf_str(&mut buf, b"h e");
+    push_gguf_str(&mut buf, b"l l");
+
+    // Tensor 0: norm.weight [4] F32 at rel_offset 0 (16 bytes)
+    push_gguf_str(&mut buf, b"norm.weight");
+    push_u32_le(&mut buf, 1);
+    push_u64_le(&mut buf, 4);
+    push_u32_le(&mut buf, GGML_TYPE_F32);
+    push_u64_le(&mut buf, 0);
+
+    // Tensor 1: proj.weight [32, 1] Q8_0 at rel_offset 32 (34 bytes)
+    push_gguf_str(&mut buf, b"proj.weight");
+    push_u32_le(&mut buf, 2);
+    push_u64_le(&mut buf, 32);
+    push_u64_le(&mut buf, 1);
+    push_u32_le(&mut buf, GGML_TYPE_Q8_0);
+    push_u64_le(&mut buf, 32);
+
+    // Pad to 32-byte boundary
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    // Data: 32 bytes for tensor 0 (16 bytes payload + 16 pad) + 34 bytes for tensor 1
+    for _ in 0..4 {
+        push_u32_le(&mut buf, 2.0f32.to_bits());
+    }
+    for _ in 0..16 {
+        buf.push(0);
+    }
+    push_u16_le(&mut buf, 0x3C00); // 1.0
+    for _ in 0..32 {
+        buf.push(1);
+    }
+
+    let g = parse_gguf(buf.as_slice()).expect("valid synthetic GGUF");
+    assert_eq!(g.tensor_count, 2);
+    assert_eq!(g.kv_count, 10);
+    assert_eq!(g.meta.block_count, 1);
+    assert_eq!(g.meta.eos_token_id, 259);
+    assert_eq!(g.find_tensor(buf.as_slice(), b"proj.weight"), Some(1));
+
+    let tok = Qwen2Tokenizer::from_gguf(buf.as_slice(), &g).expect("valid synthetic tokenizer");
+    let prompt = b"<|im_start|>hello<|im_end|>";
+    let ids = tok.encode(prompt);
+    assert_eq!(ids.as_slice(), &[258u32, 256u32, 257u32, b'o' as u32, 259u32]);
+    let dec = tok.decode(ids.as_slice()).expect("decode valid");
+    assert_eq!(dec.as_slice(), prompt);
+    assert_eq!(tok.decode(&[260u32]), None); // OOB rejected
+}
+
+#[test]
+fn test_adversarial_malformed_gguf_rejected() {
+    // 1. Truncated header
+    assert_eq!(parse_gguf(&[b'G', b'G', b'U']).err(), Some(GgufError::Truncated));
+
+    // 2. Bad magic
+    assert_eq!(parse_gguf(&[0u8; 24]).err(), Some(GgufError::BadMagic));
+
+    // 3. Unsupported version (v2)
+    let mut v2: Vec<u8> = Vec::new();
+    push_u32_le(&mut v2, GGUF_MAGIC);
+    push_u32_le(&mut v2, 2);
+    push_u64_le(&mut v2, 0);
+    push_u64_le(&mut v2, 0);
+    assert_eq!(parse_gguf(v2.as_slice()).err(), Some(GgufError::UnsupportedVersion));
+
+    // 4. Huge tensor_count (> frozen spec literal 4096)
+    assert_eq!(DEFAULT_MAX_TENSORS, 4096);
+    let mut huge_t: Vec<u8> = Vec::new();
+    push_u32_le(&mut huge_t, GGUF_MAGIC);
+    push_u32_le(&mut huge_t, GGUF_VERSION_3);
+    push_u64_le(&mut huge_t, 4097);
+    push_u64_le(&mut huge_t, 0);
+    assert_eq!(parse_gguf(huge_t.as_slice()).err(), Some(GgufError::TooManyTensors));
+
+    // 5. Huge kv_count (> frozen spec literal 4096)
+    assert_eq!(DEFAULT_MAX_KV, 4096);
+    let mut huge_kv: Vec<u8> = Vec::new();
+    push_u32_le(&mut huge_kv, GGUF_MAGIC);
+    push_u32_le(&mut huge_kv, GGUF_VERSION_3);
+    push_u64_le(&mut huge_kv, 0);
+    push_u64_le(&mut huge_kv, 4097);
+    assert_eq!(parse_gguf(huge_kv.as_slice()).err(), Some(GgufError::TooManyKv));
+
+    // 6. Huge string length (> frozen spec literal 1_048_576)
+    assert_eq!(DEFAULT_MAX_STRING_BYTES, 1_048_576);
+    let mut huge_str: Vec<u8> = Vec::new();
+    push_u32_le(&mut huge_str, GGUF_MAGIC);
+    push_u32_le(&mut huge_str, GGUF_VERSION_3);
+    push_u64_le(&mut huge_str, 0);
+    push_u64_le(&mut huge_str, 1);
+    push_u64_le(&mut huge_str, 1_048_577);
+    assert_eq!(parse_gguf(huge_str.as_slice()).err(), Some(GgufError::StringTooLong));
+
+    // 7. Huge array length (> frozen spec literal 1_048_576)
+    assert_eq!(DEFAULT_MAX_ARRAY_LEN, 1_048_576);
+    let mut huge_arr: Vec<u8> = Vec::new();
+    push_u32_le(&mut huge_arr, GGUF_MAGIC);
+    push_u32_le(&mut huge_arr, GGUF_VERSION_3);
+    push_u64_le(&mut huge_arr, 0);
+    push_u64_le(&mut huge_arr, 1);
+    push_gguf_str(&mut huge_arr, b"k");
+    push_u32_le(&mut huge_arr, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut huge_arr, GGUF_TYPE_UINT32);
+    push_u64_le(&mut huge_arr, 1_048_577);
+    assert_eq!(parse_gguf(huge_arr.as_slice()).err(), Some(GgufError::ArrayTooLong));
+
+    // 8. Overflowing tensor dimensions (dim0 * dim1 > DEFAULT_MAX_FILE_BYTES / 2^64)
+    let mut ovf_dim: Vec<u8> = Vec::new();
+    push_u32_le(&mut ovf_dim, GGUF_MAGIC);
+    push_u32_le(&mut ovf_dim, GGUF_VERSION_3);
+    push_u64_le(&mut ovf_dim, 1);
+    push_u64_le(&mut ovf_dim, 0);
+    push_gguf_str(&mut ovf_dim, b"bad.w");
+    push_u32_le(&mut ovf_dim, 2);
+    push_u64_le(&mut ovf_dim, 1u64 << 32);
+    push_u64_le(&mut ovf_dim, 1u64 << 32);
+    push_u32_le(&mut ovf_dim, GGML_TYPE_F32);
+    push_u64_le(&mut ovf_dim, 0);
+    assert_eq!(parse_gguf(ovf_dim.as_slice()).err(), Some(GgufError::TensorOverflow));
+
+    // 9. OOB tensor offset
+    let mut oob_off: Vec<u8> = Vec::new();
+    push_u32_le(&mut oob_off, GGUF_MAGIC);
+    push_u32_le(&mut oob_off, GGUF_VERSION_3);
+    push_u64_le(&mut oob_off, 1);
+    push_u64_le(&mut oob_off, 0);
+    push_gguf_str(&mut oob_off, b"oob.w");
+    push_u32_le(&mut oob_off, 1);
+    push_u64_le(&mut oob_off, 4);
+    push_u32_le(&mut oob_off, GGML_TYPE_F16);
+    push_u64_le(&mut oob_off, 1024);
+    while oob_off.len() % 32 != 0 {
+        oob_off.push(0);
+    }
+    for _ in 0..32 {
+        oob_off.push(0);
+    }
+    assert_eq!(parse_gguf(oob_off.as_slice()).err(), Some(GgufError::TensorOutOfBounds));
+
+    // 10. Unaligned tensor offset
+    let mut unaligned: Vec<u8> = Vec::new();
+    push_u32_le(&mut unaligned, GGUF_MAGIC);
+    push_u32_le(&mut unaligned, GGUF_VERSION_3);
+    push_u64_le(&mut unaligned, 1);
+    push_u64_le(&mut unaligned, 0);
+    push_gguf_str(&mut unaligned, b"u.w");
+    push_u32_le(&mut unaligned, 1);
+    push_u64_le(&mut unaligned, 4);
+    push_u32_le(&mut unaligned, GGML_TYPE_F32);
+    push_u64_le(&mut unaligned, 7);
+    assert_eq!(parse_gguf(unaligned.as_slice()).err(), Some(GgufError::TensorUnaligned));
+}
+
+#[test]
+fn test_m2_transformer_ops_and_argmax() {
+    use rattle_llm::ops::{
+        argmax, matmul_f16_ref, matmul_f32_ref, rmsnorm, rope_neox, softmax_in_place,
+        swiglu_in_place,
+    };
+
+    // 1. RMSNorm: x = [3.0, 4.0], mean(x^2) = 12.5, rms = sqrt(12.5), weight = [1.0, 2.0]
+    let x = [3.0f32, 4.0f32];
+    let w = [1.0f32, 2.0f32];
+    let mut out = [0.0f32; 2];
+    rmsnorm(&mut out, &x, &w, 0.0);
+    let expected0 = 3.0f32 / (12.5f32).sqrt();
+    let expected1 = (4.0f32 / (12.5f32).sqrt()) * 2.0f32;
+    assert!((out[0] - expected0).abs() < 1e-5);
+    assert!((out[1] - expected1).abs() < 1e-5);
+
+    // 2. RoPE NeoX at pos=0 is exact identity; at pos=1 preserves L2 norm per head
+    let mut q = [1.0f32, 2.0, 3.0, 4.0];
+    rope_neox(&mut q, 1, 4, 0, 1000000.0);
+    assert!((q[0] - 1.0).abs() < 1e-6);
+    assert!((q[1] - 2.0).abs() < 1e-6);
+    assert!((q[2] - 3.0).abs() < 1e-6);
+    assert!((q[3] - 4.0).abs() < 1e-6);
+    rope_neox(&mut q, 1, 4, 5, 1000000.0);
+    let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    assert!((norm2 - 30.0).abs() < 1e-4);
+
+    // 3. Softmax sums to 1.0 and preserves ordering
+    let mut sm = [1.0f32, 3.0, 2.0];
+    softmax_in_place(&mut sm, 3);
+    assert!((sm[0] + sm[1] + sm[2] - 1.0).abs() < 1e-6);
+    assert!(sm[1] > sm[2] && sm[2] > sm[0]);
+
+    // 4. SwiGLU: silu(0.0) * up = 0.0; silu(2.0) * 3.0
+    let mut gate = [0.0f32, 2.0];
+    let up = [5.0f32, 3.0];
+    swiglu_in_place(&mut gate, &up);
+    assert!(gate[0].abs() < 1e-6);
+    let expected_sw = (2.0f32 / (1.0f32 + (-2.0f32).exp())) * 3.0f32;
+    assert!((gate[1] - expected_sw).abs() < 1e-5);
+
+    // 5. F32 & F16 matmul
+    let mut w_f32: Vec<u8> = Vec::new();
+    push_u32_le(&mut w_f32, 1.0f32.to_bits());
+    push_u32_le(&mut w_f32, 2.0f32.to_bits());
+    push_u32_le(&mut w_f32, 3.0f32.to_bits());
+    push_u32_le(&mut w_f32, (-1.0f32).to_bits());
+    assert_eq!(w_f32.len(), 16);
+    let mut mm_out = [0.0f32; 2];
+    matmul_f32_ref(w_f32.as_slice(), 2, 2, &[4.0f32, 5.0f32], &mut mm_out);
+    assert!((mm_out[0] - 14.0).abs() < 1e-6);
+    assert!((mm_out[1] - 7.0).abs() < 1e-6);
+
+    let mut w_f16: Vec<u8> = Vec::new();
+    push_u16_le(&mut w_f16, 0x3C00); // 1.0
+    push_u16_le(&mut w_f16, 0x4000); // 2.0
+    assert_eq!(w_f16.len(), 4);
+    let mut mm16_out = [0.0f32; 1];
+    matmul_f16_ref(w_f16.as_slice(), 1, 2, &[3.0f32, 4.0f32], &mut mm16_out);
+    assert!((mm16_out[0] - 11.0).abs() < 1e-6);
+
+    // 6. Argmax (including leftmost tie-break)
+    assert_eq!(argmax(&[-2.0f32, 5.0, 5.0, 1.0]), 1);
+    assert_eq!(argmax(&[-10.0f32, -3.0, -5.0]), 1);
+}
+
+#[test]
+fn test_m3_simd_and_parallel_matvec() {
+    use rattle_llm::ops::{rmsnorm, swiglu_in_place, vec_add_in_place};
+    use rattle_llm::ops_fast::{
+        build_f16_lut, dot_q8_0_f32_simd, dot_q8_0_q8_0_simd, dot_q8_block_i16_simd,
+        dot_q8_block_i32_ref, q8_0_matvec_f32_par, q8_0_matvec_q8_par, quantize_f32_to_q8_0_i8,
+        rmsnorm_fast, swiglu_fast, vec_add_fast,
+    };
+    use rattle_llm::quant::{dot_q8_0_ref, f16_to_f32};
+
+    // 1. Exact integer Q8_0 block inner product equivalence (all -128x-128, -128x-127, & mixed)
+    let w_ext: [u8; 32] = [0x80u8; 32]; // all -128
+    let x_min: [i8; 32] = [-128i8; 32]; // all -128 (maximum possible product +16384 per lane)
+    assert_eq!(dot_q8_block_i32_ref(&w_ext, &x_min), 524_288);
+    assert_eq!(dot_q8_block_i16_simd(&w_ext, &x_min), 524_288);
+
+    let x_i8_ext: [i8; 32] = [-127i8; 32];
+    let ref_ext = dot_q8_block_i32_ref(&w_ext, &x_i8_ext);
+    let simd_ext = dot_q8_block_i16_simd(&w_ext, &x_i8_ext);
+    assert_eq!(ref_ext, 32 * 128 * 127);
+    assert_eq!(simd_ext, ref_ext);
+
+    let mut w_mix: [u8; 32] = [0u8; 32];
+    let mut x_i8_mix: [i8; 32] = [0i8; 32];
+    for j in 0..32 {
+        w_mix[j] = ((j as u8).wrapping_mul(17)).wrapping_sub(90);
+        x_i8_mix[j] = ((j as i32) * 7 - 110) as i8;
+    }
+    assert_eq!(dot_q8_block_i16_simd(&w_mix, &x_i8_mix), dot_q8_block_i32_ref(&w_mix, &x_i8_mix));
+
+    // 2. Proved f16 LUT bit-exactness on boundary values
+    let lut = build_f16_lut();
+    assert_eq!(lut.len(), 65536);
+    for h in [0x0000u16, 0x8000, 0x0001, 0x03ff, 0x3c00, 0xc000, 0x7bff, 0x7c00, 0xfc00] {
+        assert_eq!(lut[h as usize].to_bits(), f16_to_f32(h).to_bits());
+    }
+
+    // 3. SIMD rmsnorm_fast, swiglu_fast, vec_add_fast match reference
+    let mut x_in: [f32; 64] = [0.0f32; 64];
+    let mut w_norm: [f32; 64] = [0.0f32; 64];
+    for i in 0..64 {
+        x_in[i] = ((i as f32) - 31.5) * 0.125;
+        w_norm[i] = 0.5 + (i as f32) * 0.01;
+    }
+    let mut out_ref: [f32; 64] = [0.0f32; 64];
+    let mut out_fast: [f32; 64] = [0.0f32; 64];
+    rmsnorm(&mut out_ref, &x_in, &w_norm, 1e-6);
+    rmsnorm_fast(&mut out_fast, &x_in, &w_norm, 1e-6);
+    for i in 0..64 {
+        assert!((out_ref[i] - out_fast[i]).abs() < 1e-5);
+    }
+
+    let mut hb_ref = x_in;
+    let mut hb_fast = x_in;
+    swiglu_in_place(&mut hb_ref, &w_norm);
+    swiglu_fast(&mut hb_fast, &w_norm);
+    for i in 0..64 {
+        assert!((hb_ref[i] - hb_fast[i]).abs() < 1e-5);
+    }
+
+    let mut va_ref = x_in;
+    let mut va_fast = x_in;
+    vec_add_in_place(&mut va_ref, &w_norm);
+    vec_add_fast(&mut va_fast, &w_norm);
+    for i in 0..64 {
+        assert_eq!(va_ref[i].to_bits(), va_fast[i].to_bits());
+    }
+
+    // 4. Multi-threaded Q8_0 matvec determinism across 1, 4, 8 threads & closeness to scalar ref
+    let mut w_bytes: [u8; 96 * 68] = [0u8; 96 * 68];
+    for r in 0..96 {
+        for b in 0..2 {
+            let off = r * 68 + b * 34;
+            w_bytes[off] = 0x00;
+            w_bytes[off + 1] = 0x34; // f16 0.25
+            for j in 0..32 {
+                w_bytes[off + 2 + j] = (((r * 13 + b * 7 + j * 5) % 200) as i32 - 100) as i8 as u8;
+            }
+        }
+    }
+    let mut x_scales: [f32; 2] = [0.0f32; 2];
+    let mut x_quants: [i8; 64] = [0i8; 64];
+    quantize_f32_to_q8_0_i8(&x_in, &mut x_scales, &mut x_quants);
+
+    let mut o_t1: [f32; 96] = [0.0f32; 96];
+    let mut o_t4: [f32; 96] = [0.0f32; 96];
+    let mut o_t8: [f32; 96] = [0.0f32; 96];
+    let mut o_f32: [f32; 96] = [0.0f32; 96];
+    q8_0_matvec_q8_par(&w_bytes, 96, 64, &x_scales, &x_quants, lut.as_slice(), &mut o_t1, 1);
+    q8_0_matvec_q8_par(&w_bytes, 96, 64, &x_scales, &x_quants, lut.as_slice(), &mut o_t4, 4);
+    q8_0_matvec_q8_par(&w_bytes, 96, 64, &x_scales, &x_quants, lut.as_slice(), &mut o_t8, 8);
+    q8_0_matvec_f32_par(&w_bytes, 96, 64, &x_in, lut.as_slice(), &mut o_f32, 4);
+
+    for r in 0..96 {
+        assert_eq!(o_t1[r].to_bits(), o_t4[r].to_bits());
+        assert_eq!(o_t1[r].to_bits(), o_t8[r].to_bits());
+        let row = &w_bytes[r * 68..(r + 1) * 68];
+        let row_ref = dot_q8_0_ref(row, &x_in);
+        let row_f32_simd = dot_q8_0_f32_simd(row, &x_in, lut.as_slice());
+        assert!((row_ref - row_f32_simd).abs() < 1e-3);
+        assert_eq!(o_f32[r].to_bits(), row_f32_simd.to_bits());
+        let row_q8 = dot_q8_0_q8_0_simd(row, &x_scales, &x_quants, lut.as_slice());
+        assert_eq!(o_t1[r].to_bits(), row_q8.to_bits());
+    }
+}
+
+fn make_compat_gguf(arch: &[u8], tok_model: &[u8], tok_pre: &[u8]) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    push_u32_le(&mut buf, GGUF_MAGIC);
+    push_u32_le(&mut buf, GGUF_VERSION_3);
+    push_u64_le(&mut buf, 0); // 0 tensors
+    push_u64_le(&mut buf, 11); // 11 KV entries
+
+    push_gguf_str(&mut buf, b"general.architecture");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, arch);
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.model");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, tok_model);
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.pre");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, tok_pre);
+
+    push_gguf_str(&mut buf, b"qwen2.block_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 1);
+
+    push_gguf_str(&mut buf, b"qwen2.context_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 32);
+
+    push_gguf_str(&mut buf, b"qwen2.embedding_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 32);
+
+    push_gguf_str(&mut buf, b"qwen2.feed_forward_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 32);
+
+    push_gguf_str(&mut buf, b"qwen2.attention.head_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 2);
+
+    push_gguf_str(&mut buf, b"qwen2.attention.head_count_kv");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 2);
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.tokens");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 256);
+    for b in 0u32..256u32 {
+        let mut piece: Vec<u8> = Vec::new();
+        push_utf8_cp(&mut piece, gpt2_byte_to_cp(b as u8));
+        push_gguf_str(&mut buf, piece.as_slice());
+    }
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.merges");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 0);
+
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    buf
+}
+
+#[test]
+fn test_fail_closed_model_and_tokenizer_compat() {
+    let ok_buf = make_compat_gguf(b"qwen2", b"gpt2", b"qwen2");
+    let ok_g = parse_gguf(ok_buf.as_slice()).expect("valid compat gguf");
+    assert!(Qwen2Config::from_gguf(ok_buf.as_slice(), &ok_g, 32).is_ok());
+    assert!(Qwen2Tokenizer::from_gguf(ok_buf.as_slice(), &ok_g).is_ok());
+
+    let bad_arch = make_compat_gguf(b"other", b"gpt2", b"qwen2");
+    let g_arch = parse_gguf(bad_arch.as_slice()).expect("parse bad_arch");
+    assert_eq!(
+        Qwen2Config::from_gguf(bad_arch.as_slice(), &g_arch, 32).err(),
+        Some(ModelError::UnsupportedArchitecture)
+    );
+
+    let bad_tok_model = make_compat_gguf(b"qwen2", b"none", b"qwen2");
+    let g_tm = parse_gguf(bad_tok_model.as_slice()).expect("parse bad_tok_model");
+    assert_eq!(
+        Qwen2Tokenizer::from_gguf(bad_tok_model.as_slice(), &g_tm).err(),
+        Some(TokenizerError::UnsupportedTokenizer)
+    );
+
+    let bad_tok_pre = make_compat_gguf(b"qwen2", b"gpt2", b"other");
+    let g_tp = parse_gguf(bad_tok_pre.as_slice()).expect("parse bad_tok_pre");
+    assert_eq!(
+        Qwen2Tokenizer::from_gguf(bad_tok_pre.as_slice(), &g_tp).err(),
+        Some(TokenizerError::UnsupportedTokenizer)
+    );
+}

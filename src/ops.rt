@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// 100% Proved Qwen2 Transformer Operators (`#![total]`, zero `unsafe`).
+//
+// Implements and proves memory/index/termination safety for:
+//   * `rmsnorm` (with `eps = 1e-6`)
+//   * `rope_neox` (Qwen2 NeoX half-split rotary embeddings `(i, i + head_dim / 2)`)
+//   * `softmax_in_place` (numerically stable max-shifted softmax)
+//   * `gqa_attention` (Grouped-Query Attention with causal mask `t <= pos`)
+//   * `swiglu_in_place` (`silu(gate) * up`)
+//   * `matmul_q8_0_ref`, `matmul_f16_ref`, `matmul_f32_ref`, `matmul_tensor_ref`
+//   * `load_embedding_row`, `read_1d_tensor_into`, `add_1d_bias_in_place`, `vec_add_in_place`
+//   * `argmax` (machine-proved `result < logits.len()`).
+
+use core::num::casts::FloatCast;
+use core::num::MaybeNan;
+
+use crate::model::{KvCache, TensorRef};
+use crate::quant::{
+    dequantize_q8_0_row, q8_0_matvec_ref, read_f16_le_at, read_f16_slice_into, read_f32_le_at,
+    read_f32_slice_into,
+};
+use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+
+#[inline]
+fn usize_to_mn32(v: usize) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(v)
+}
+
+#[inline]
+fn usize_to_mn64(v: usize) -> MaybeNan<f64> {
+    FloatCast::<MaybeNan<f64>>::cast(v)
+}
+
+#[inline]
+fn f64_to_mn32(v: f64) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(MaybeNan::<f64>::new(v))
+}
+
+#[inline]
+fn to_f32(v: MaybeNan<f32>) -> f32 {
+    f32::from_bits(v.to_bits())
+}
+
+#[inline]
+fn to_f64(v: MaybeNan<f64>) -> f64 {
+    f64::from_bits(v.to_bits())
+}
+
+/// Computes `gqa_kv_head = q_head / (n_heads / n_kv_heads)`, proved `< n_kv_heads`.
+#[inline]
+pub fn gqa_head_idx(n_heads: usize, n_kv_heads: usize, q_head: usize) -> usize
+    requires { (0 < n_heads) × (0 < n_kv_heads) × (n_heads % n_kv_heads ≡ 0) × (q_head < n_heads) }
+    ensures { (result ≡ specs.gqa_kv_head n_heads n_kv_heads q_head) × (result < n_kv_heads) }
+{
+    let group_size = n_heads / n_kv_heads;
+    q_head / group_size
+}
+
+/// Computes `x[i] += y[i]` in place.
+pub fn vec_add_in_place(x: &mut [f32], y: &[f32])
+    requires { length x.old ≡ length y.now }
+    ensures { length x.new ≡ length x.old }
+{
+    let n = x.len();
+    let mut i: usize = 0;
+    'vadd_loop: while i < n {
+        let s = MaybeNan::<f32>::new(x[i]) + MaybeNan::<f32>::new(y[i]);
+        x[i] = to_f32(s);
+        i += 1;
+    }
+}
+
+/// RMSNorm: `out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]`.
+pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32)
+    requires { (0 < length x.now) × (length out.old ≡ length x.now) × (length weight.now ≡ length x.now) }
+    ensures { length out.new ≡ length out.old }
+{
+    let n = x.len();
+    let mut ss = MaybeNan::<f32>::new(0.0f32);
+    let mut i: usize = 0;
+    'rms_sum: while i < n {
+        let v = MaybeNan::<f32>::new(x[i]);
+        ss = ss + v * v;
+        i += 1;
+    }
+    let nf = usize_to_mn32(n);
+    let mean_sq = ss / nf + MaybeNan::<f32>::new(eps);
+    let inv_rms = MaybeNan::<f32>::new(1.0f32) / mean_sq.sqrt();
+    let mut j: usize = 0;
+    'rms_scale: while j < n {
+        let scaled = MaybeNan::<f32>::new(x[j]) * inv_rms * MaybeNan::<f32>::new(weight[j]);
+        out[j] = to_f32(scaled);
+        j += 1;
+    }
+}
+
+/// Qwen2 NeoX half-split RoPE: rotates `(i, i + head_dim / 2)` for every head `0..n_heads`.
+pub fn rope_neox(vec: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, rope_theta: f32)
+    requires { (0 < n_heads) × (0 < head_dim) × (head_dim % 2 ≡ 0) × (length vec.old ≡ n_heads * head_dim) }
+    ensures { length vec.new ≡ length vec.old }
+{
+    let half = head_dim / 2;
+    let theta_f64 = MaybeNan::<f64>::from(MaybeNan::<f32>::new(rope_theta));
+    let hd_f64 = usize_to_mn64(head_dim);
+    let pos_f64 = usize_to_mn64(pos);
+
+    let mut i: usize = 0;
+    'rope_dim: while i < half {
+        let two_i = usize_to_mn64(2 * i);
+        let exponent = to_f64(two_i / hd_f64);
+        let denom = MaybeNan::<f64>::new(to_f64(theta_f64).powf(exponent));
+        let angle = to_f64(pos_f64 / denom);
+        let cos_v = f64_to_mn32(angle.cos_almost_nearest());
+        let sin_v = f64_to_mn32(angle.sin_almost_nearest());
+
+        let mut h: usize = 0;
+        'rope_head: while h < n_heads {
+            let base = h * head_dim;
+            let idx0 = base + i;
+            let idx1 = base + i + half;
+            let x0 = MaybeNan::<f32>::new(vec[idx0]);
+            let x1 = MaybeNan::<f32>::new(vec[idx1]);
+            vec[idx0] = to_f32(x0 * cos_v - x1 * sin_v);
+            vec[idx1] = to_f32(x0 * sin_v + x1 * cos_v);
+            h += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Numerically stable max-shifted softmax over `x[0..len]`.
+pub fn softmax_in_place(x: &mut [f32], len: usize)
+    requires { (0 < len) × (len ≤ length x.old) }
+    ensures { length x.new ≡ length x.old }
+{
+    let mut max_v = x[0];
+    let mut i: usize = 1;
+    'sm_max: while i < len {
+        let v = x[i];
+        if v > max_v {
+            max_v = v;
+        }
+        i += 1;
+    }
+
+    let max_mn = MaybeNan::<f32>::new(max_v);
+    let mut sum = MaybeNan::<f32>::new(0.0f32);
+    let mut j: usize = 0;
+    'sm_exp: while j < len {
+        let shifted = to_f32(MaybeNan::<f32>::new(x[j]) - max_mn);
+        let e = shifted.exp();
+        x[j] = e;
+        sum = sum + MaybeNan::<f32>::new(e);
+        j += 1;
+    }
+
+    let mut k: usize = 0;
+    'sm_norm: while k < len {
+        let normed = MaybeNan::<f32>::new(x[k]) / sum;
+        x[k] = to_f32(normed);
+        k += 1;
+    }
+}
+
+/// Grouped-Query Attention (GQA) with causal mask `t = 0 ..= pos`.
+pub fn gqa_attention(
+    out: &mut [f32],
+    att: &mut [f32],
+    q: &[f32],
+    kv: &KvCache,
+    layer: usize,
+    pos: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+)
+    requires {
+        (0 < n_heads)
+        × (0 < n_kv_heads)
+        × (0 < head_dim)
+        × (n_heads % n_kv_heads ≡ 0)
+        × (length q.now ≡ n_heads * head_dim)
+        × (length out.old ≡ n_heads * head_dim)
+        × (layer < kv.now.n_layers)
+        × (pos < kv.now.max_seq_len)
+        × (n_kv_heads ≡ kv.now.n_kv_heads)
+        × (head_dim ≡ kv.now.head_dim)
+        × (pos + 1 ≤ length att.old)
+    }
+    ensures { (length out.new ≡ length out.old) × (length att.new ≡ length att.old) }
+{
+    let inv_sqrt_hd = MaybeNan::<f32>::new(1.0f32)
+        / usize_to_mn32(head_dim).sqrt();
+    let seq_len = pos + 1;
+
+    let mut h: usize = 0;
+    'gqa_head: while h < n_heads {
+        let kvh = gqa_head_idx(n_heads, n_kv_heads, h);
+        let q_base = h * head_dim;
+
+        // 1. Attention scores: dot(q_h, k_{t, kvh}) / sqrt(head_dim) for t = 0..=pos
+        let mut t: usize = 0;
+        'gqa_score_t: while t < seq_len {
+            let mut score = MaybeNan::<f32>::new(0.0f32);
+            let mut d: usize = 0;
+            'gqa_score_d: while d < head_dim {
+                let qv = MaybeNan::<f32>::new(q[q_base + d]);
+                let kv_val = MaybeNan::<f32>::new(kv.get_k(layer, t, kvh, d));
+                score = score + qv * kv_val;
+                d += 1;
+            }
+            att[t] = to_f32(score * inv_sqrt_hd);
+            t += 1;
+        }
+
+        // 2. Softmax over att[0..seq_len]
+        softmax_in_place(att, seq_len);
+
+        // 3. Weighted sum of V over t = 0..=pos into out[q_base..q_base+head_dim]
+        let mut d0: usize = 0;
+        'gqa_zero_d: while d0 < head_dim {
+            out[q_base + d0] = 0.0;
+            d0 += 1;
+        }
+
+        let mut t2: usize = 0;
+        'gqa_val_t: while t2 < seq_len {
+            let a = MaybeNan::<f32>::new(att[t2]);
+            let mut d2: usize = 0;
+            'gqa_val_d: while d2 < head_dim {
+                let cur = MaybeNan::<f32>::new(out[q_base + d2]);
+                let vv = MaybeNan::<f32>::new(kv.get_v(layer, t2, kvh, d2));
+                out[q_base + d2] = to_f32(cur + a * vv);
+                d2 += 1;
+            }
+            t2 += 1;
+        }
+
+        h += 1;
+    }
+}
+
+/// SwiGLU activation in place: `gate[i] = silu(gate[i]) * up[i]`.
+pub fn swiglu_in_place(gate: &mut [f32], up: &[f32])
+    requires { length gate.old ≡ length up.now }
+    ensures { length gate.new ≡ length gate.old }
+{
+    let n = gate.len();
+    let one = MaybeNan::<f32>::new(1.0f32);
+    let mut i: usize = 0;
+    'swiglu_loop: while i < n {
+        let g = MaybeNan::<f32>::new(gate[i]);
+        let neg_g = to_f32(-g);
+        let denom = one + MaybeNan::<f32>::new(neg_g.exp());
+        let silu = g / denom;
+        let prod = silu * MaybeNan::<f32>::new(up[i]);
+        gate[i] = to_f32(prod);
+        i += 1;
+    }
+}
+
+/// Reference `Q8_0` matrix-vector product.
+pub fn matmul_q8_0_ref(
+    weight_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires { n_cols % specs.Q8_0_BLOCK_ELEMS ≡ 0 }
+    requires { length x.now ≡ n_cols }
+    requires { length out.old ≡ n_rows }
+    requires { length weight_bytes.now ≡ specs.q8_0_matrix_bytes n_rows n_cols }
+    ensures { length out.new ≡ n_rows }
+{
+    q8_0_matvec_ref(weight_bytes, n_rows, n_cols, x, out);
+}
+
+/// Reference `F32` matrix-vector product: `out[r] = sum_c W[r, c] * x[c]`.
+pub fn matmul_f32_ref(
+    weight_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires { length x.now ≡ n_cols }
+    requires { length out.old ≡ n_rows }
+    requires { length weight_bytes.now ≡ n_rows * n_cols * 4 }
+    ensures { length out.new ≡ n_rows }
+{
+    let mut r: usize = 0;
+    'mm_f32_r: while r < n_rows {
+        let row_off = r * n_cols;
+        let mut acc = MaybeNan::<f32>::new(0.0f32);
+        let mut c: usize = 0;
+        'mm_f32_c: while c < n_cols {
+            let wv = MaybeNan::<f32>::new(read_f32_le_at(weight_bytes, row_off + c));
+            let xv = MaybeNan::<f32>::new(x[c]);
+            acc = acc + wv * xv;
+            c += 1;
+        }
+        out[r] = to_f32(acc);
+        r += 1;
+    }
+}
+
+/// Reference `F16` matrix-vector product: `out[r] = sum_c f16_to_f32(W[r, c]) * x[c]`.
+pub fn matmul_f16_ref(
+    weight_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires { length x.now ≡ n_cols }
+    requires { length out.old ≡ n_rows }
+    requires { length weight_bytes.now ≡ n_rows * n_cols * 2 }
+    ensures { length out.new ≡ n_rows }
+{
+    let mut r: usize = 0;
+    'mm_f16_r: while r < n_rows {
+        let row_off = r * n_cols;
+        let mut acc = MaybeNan::<f32>::new(0.0f32);
+        let mut c: usize = 0;
+        'mm_f16_c: while c < n_cols {
+            let wv = MaybeNan::<f32>::new(read_f16_le_at(weight_bytes, row_off + c));
+            let xv = MaybeNan::<f32>::new(x[c]);
+            acc = acc + wv * xv;
+            c += 1;
+        }
+        out[r] = to_f32(acc);
+        r += 1;
+    }
+}
+
+/// Dispatches matrix-vector multiply over a verified `TensorRef` (`Q8_0`, `F16`, or `F32`).
+pub fn matmul_tensor_ref(data: &[u8], tr: TensorRef, x: &[f32], out: &mut [f32])
+    requires {
+        (tr.abs_offset + tr.byte_len ≤ length data.now)
+        × (length x.now ≡ tr.n_cols)
+        × (length out.old ≡ tr.n_rows)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let bytes = &data[tr.abs_offset..(tr.abs_offset + tr.byte_len)];
+    if tr.ggml_type == GGML_TYPE_Q8_0 {
+        matmul_q8_0_ref(bytes, tr.n_rows, tr.n_cols, x, out);
+    } else if tr.ggml_type == GGML_TYPE_F16 {
+        matmul_f16_ref(bytes, tr.n_rows, tr.n_cols, x, out);
+    } else {
+        matmul_f32_ref(bytes, tr.n_rows, tr.n_cols, x, out);
+    }
+}
+
+/// Loads a 1D tensor (`n_rows == 1`, `F32`/`F16`/`Q8_0`) into `out`.
+pub fn read_1d_tensor_into(data: &[u8], tr: TensorRef, out: &mut [f32])
+    requires {
+        (tr.abs_offset + tr.byte_len ≤ length data.now)
+        × (tr.n_rows ≡ 1)
+        × (length out.old ≡ tr.n_cols)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let bytes = &data[tr.abs_offset..(tr.abs_offset + tr.byte_len)];
+    if tr.ggml_type == GGML_TYPE_F32 {
+        read_f32_slice_into(bytes, out);
+    } else if tr.ggml_type == GGML_TYPE_F16 {
+        read_f16_slice_into(bytes, out);
+    } else {
+        dequantize_q8_0_row(bytes, out);
+    }
+}
+
+/// Adds an optional 1D bias tensor (`F32`/`F16`/`Q8_0`) in place onto `x`.
+pub fn add_1d_bias_in_place(data: &[u8], tr: TensorRef, x: &mut [f32], scratch: &mut [f32])
+    requires {
+        (tr.abs_offset + tr.byte_len ≤ length data.now)
+        × (tr.n_rows ≡ 1)
+        × (length x.old ≡ tr.n_cols)
+        × (length scratch.old ≡ tr.n_cols)
+    }
+    ensures { (length x.new ≡ length x.old) × (length scratch.new ≡ length scratch.old) }
+{
+    read_1d_tensor_into(data, tr, scratch);
+    vec_add_in_place(x, scratch);
+}
+
+/// Loads row `token` from `token_embd.weight` (`[dim, vocab_size]`, `Q8_0`/`F16`/`F32`) into `out`.
+pub fn load_embedding_row(data: &[u8], embd: TensorRef, token: usize, out: &mut [f32])
+    requires {
+        (embd.abs_offset + embd.byte_len ≤ length data.now)
+        × (token < embd.n_rows)
+        × (length out.old ≡ embd.n_cols)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let bytes = &data[embd.abs_offset..(embd.abs_offset + embd.byte_len)];
+    if embd.ggml_type == GGML_TYPE_Q8_0 {
+        let row_bytes = (embd.n_cols / 32) * 34;
+        let start = token * row_bytes;
+        dequantize_q8_0_row(&bytes[start..(start + row_bytes)], out);
+    } else if embd.ggml_type == GGML_TYPE_F16 {
+        let row_bytes = embd.n_cols * 2;
+        let start = token * row_bytes;
+        read_f16_slice_into(&bytes[start..(start + row_bytes)], out);
+    } else {
+        let row_bytes = embd.n_cols * 4;
+        let start = token * row_bytes;
+        read_f32_slice_into(&bytes[start..(start + row_bytes)], out);
+    }
+}
+
+/// Greedy argmax over a non-empty `f32` slice, machine-proved `result < logits.len()`.
+pub fn argmax(logits: &[f32]) -> usize
+    requires { 0 < length logits.now }
+    ensures { result < length logits.now }
+{
+    let n = logits.len();
+    let mut best_idx: usize = 0;
+    let mut best_val = logits[0];
+    let mut i: usize = 1;
+    'argmax_loop: while i < n {
+        let v = logits[i];
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+        i += 1;
+    }
+    best_idx
+}

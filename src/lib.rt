@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// rattle-llm: Machine-verified Qwen2.5 CPU inference engine (`#![total]`, zero `unsafe`).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod gguf;
+pub mod quant;
+pub mod tokenizer;
+pub mod model;
+pub mod ops;
+pub mod forward;
+pub mod ops_fast;
+
+pub const GGUF_MAGIC: u32 = 0x4655_4747;
+pub const GGUF_VERSION_3: u32 = 3;
+pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
+pub const GGML_TYPE_F32: u32 = 0;
+pub const GGML_TYPE_F16: u32 = 1;
+pub const GGML_TYPE_Q8_0: u32 = 8;
+pub const Q8_0_BLOCK_ELEMS: u64 = 32;
+pub const Q8_0_BLOCK_BYTES: u64 = 34;
+
+pub fn q8_0_row_bytes_u64(n_cols: u64) -> u64
+    requires { n_cols % 32 ≡ 0 }
+    requires { (n_cols / 32) * 34 < 2 ^ 64 }
+    ensures { result ≡ (n_cols / 32) * 34 }
+{
+    (n_cols / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES
+}
+
+pub fn align_up_u64(offset: u64, alignment: u64) -> u64
+    requires { 0 < alignment }
+    requires { offset + (alignment - 1) < 2 ^ 64 }
+    requires { ((offset + (alignment - 1)) / alignment) * alignment < 2 ^ 64 }
+    ensures { result ≡ ((offset + (alignment - 1)) / alignment) * alignment }
+{
+    let rem = alignment - 1;
+    ((offset + rem) / alignment) * alignment
+}
+
+#[test]
+fn test_m0_spec_constants() {
+    assert_eq!(GGUF_MAGIC, 1179993927);
+    assert_eq!(q8_0_row_bytes_u64(896), 952);
+    assert_eq!(q8_0_row_bytes_u64(4864), 5168);
+    assert_eq!(align_up_u64(5947741, 32), 5947744);
+    assert_eq!(align_up_u64(5947744, 32), 5947744);
+}

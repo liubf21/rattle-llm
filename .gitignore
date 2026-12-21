@@ -1,0 +1,10 @@
+/bazel-*
+/.bazelrc.local
+/user.bazelrc
+*.gguf
+*.gguf.part
+__pycache__/
+*.pyc
+*.swp
+*~
+.DS_Store

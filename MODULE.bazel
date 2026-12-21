@@ -1,0 +1,6 @@
+module(
+    name = "rattle_llm",
+    version = "0.0.1",
+)
+
+bazel_dep(name = "rattle")

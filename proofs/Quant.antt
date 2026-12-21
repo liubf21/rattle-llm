@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for quantization & IEEE-754 f16 layer (`src/quant.rt`).
+
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Quant ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, log2, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rattle_llm.crate.needs use
+    quant-f16_bits_to_f32_bits-overflow_add-result-else-mant-eq0-3-goal,
+    quant-floor_log2_u10-returns-goal
+from native.Bits use bit_or-lt-two-pow, log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Decide use dec_le
+from native.Nat use mod-lt, zero-lt-suc
+from std.Path use sym, ◌≡◌
+
+pub log2_eq_of_bounds : (k m : ℕ) → 2 ^ k ≤ m → m < 2 ^ suc k → log2 m ≡ k
+log2_eq_of_bounds k m hlo hhi =
+    let hmpos : 0 < m = omega (two-pow-pos k, hlo) in
+    let hle : log2 m ≤ k =
+        elim (dec_le (suc k) (log2 m)) [
+          | yes hge ↦
+              let h1 : 2 ^ suc k ≤ 2 ^ log2 m = two-pow-le-two-pow (suc k) (log2 m) hge in
+              let h2 : 2 ^ log2 m ≤ m = log2_self-le m hmpos in
+              absurd (omega (h1, h2, hhi))
+          | no hlt ↦ omega hlt
+        ] in
+    let hge : k ≤ log2 m =
+        elim (dec_le (suc (log2 m)) k) [
+          | yes hbig ↦
+              let h1 : 2 ^ suc (log2 m) ≤ 2 ^ k = two-pow-le-two-pow (suc (log2 m)) k hbig in
+              let h2 : m < 2 ^ suc (log2 m) = lt-log2_self m in
+              absurd (omega (h1, h2, hlo))
+          | no hlt ↦ omega hlt
+        ] in
+    omega (hle, hge)
+
+pub quant-floor_log2_u10-returns {𝓁} : quant-floor_log2_u10-returns-goal {𝓁}
+quant-floor_log2_u10-returns known =
+    let m = known.args.m in
+    let hpos = known.requires.0 in
+    let hlt1024 = known.requires.1 in
+    elim known.if-m-ge512.branch [
+      | inl w9 ↦
+          let heq = log2_eq_of_bounds 9 m w9.if-m-ge512.is hlt1024 in
+          (omega w9.value-is, omega (w9.value-is, heq))
+      | inr w8' ↦ elim w8'.if-m-ge256.branch [
+          | inl w8 ↦
+              let heq = log2_eq_of_bounds 8 m w8.if-m-ge256.is w8'.if-m-ge512.is in
+              (omega (w8'.value-is, w8.value-is), omega (w8'.value-is, w8.value-is, heq))
+          | inr w7' ↦ elim w7'.if-m-ge128.branch [
+              | inl w7 ↦
+                  let heq = log2_eq_of_bounds 7 m w7.if-m-ge128.is w7'.if-m-ge256.is in
+                  (omega (w8'.value-is, w7'.value-is, w7.value-is),
+                   omega (w8'.value-is, w7'.value-is, w7.value-is, heq))
+              | inr w6' ↦ elim w6'.if-m-ge64.branch [
+                  | inl w6 ↦
+                      let heq = log2_eq_of_bounds 6 m w6.if-m-ge64.is w6'.if-m-ge128.is in
+                      (omega (w8'.value-is, w7'.value-is, w6'.value-is, w6.value-is),
+                       omega (w8'.value-is, w7'.value-is, w6'.value-is, w6.value-is, heq))
+                  | inr w5' ↦ elim w5'.if-m-ge32.branch [
+                      | inl w5 ↦
+                          let heq = log2_eq_of_bounds 5 m w5.if-m-ge32.is w5'.if-m-ge64.is in
+                          (omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w5.value-is),
+                           omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w5.value-is, heq))
+                      | inr w4' ↦ elim w4'.if-m-ge16.branch [
+                          | inl w4 ↦
+                              let heq = log2_eq_of_bounds 4 m w4.if-m-ge16.is w4'.if-m-ge32.is in
+                              (omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w4.value-is),
+                               omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w4.value-is, heq))
+                          | inr w3' ↦ elim w3'.if-m-ge8.branch [
+                              | inl w3 ↦
+                                  let heq = log2_eq_of_bounds 3 m w3.if-m-ge8.is w3'.if-m-ge16.is in
+                                  (omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w3.value-is),
+                                   omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w3.value-is, heq))
+                              | inr w2' ↦ elim w2'.if-m-ge4.branch [
+                                  | inl w2 ↦
+                                      let heq = log2_eq_of_bounds 2 m w2.if-m-ge4.is w2'.if-m-ge8.is in
+                                      (omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w2'.value-is, w2.value-is),
+                                       omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w2'.value-is, w2.value-is, heq))
+                                  | inr w1' ↦ elim w1'.if-m-ge2.branch [
+                                      | inl w1 ↦
+                                          let heq = log2_eq_of_bounds 1 m w1.if-m-ge2.is w1'.if-m-ge4.is in
+                                          (omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w2'.value-is, w1'.value-is, w1.value-is),
+                                           omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w2'.value-is, w1'.value-is, w1.value-is, heq))
+                                      | inr w0 ↦
+                                          let heq = log2_eq_of_bounds 0 m hpos w0.if-m-ge2.is in
+                                          (omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w2'.value-is, w1'.value-is, w0.value-is),
+                                           omega (w8'.value-is, w7'.value-is, w6'.value-is, w5'.value-is, w4'.value-is, w3'.value-is, w2'.value-is, w1'.value-is, w0.value-is, heq))
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+pub quant-f16_bits_to_f32_bits-overflow_add-result-else-mant-eq0-3 {𝓁} :
+    quant-f16_bits_to_f32_bits-overflow_add-result-else-mant-eq0-3-goal {𝓁}
+quant-f16_bits_to_f32_bits-overflow_add-result-else-mant-eq0-3 known =
+    let hs : known.sign.result < 2 =
+        omega (known.sign.is, mod-lt (known.h32.result / 32768) (zero-lt-suc 1)) in
+    let hm : known.mant.result < 1024 =
+        omega (known.mant.is, mod-lt known.h32.result (zero-lt-suc 1023)) in
+    let hbor : bit_or 4194304 (known.mant.result * 8192) < 2 ^ 23 =
+        bit_or-lt-two-pow 23 4194304 (known.mant.result * 8192) omega (omega hm) in
+    omega (known.sign_part.is, hs, hbor)

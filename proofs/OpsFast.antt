@@ -1,0 +1,81 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for SIMD & multi-threaded Qwen2 fast path (`src/ops_fast.rt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod OpsFast ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use to_f32
+from Rattle.rattle_llm.crate.needs use
+    ops_fast-build_f16_lut-f16_lut_loop-preserved-goal,
+    ops_fast-forward_layers_fast-in_bounds-value-2-goal,
+    ops_fast-forward_layers_fast-in_bounds-value-3-goal,
+    ops_fast-forward_layers_fast-overflow_mul-base-goal
+from Rattle.rattle_llm.crate.proofs.Gguf use
+    get_elem_append_left, get_elem_append_right, get_elem_some_lt, length_of_snoc
+from Rattle.rattle_llm.crate.proofs.SpecTheorems use stride_bound
+from Rattle.rattle_llm.specs.LlmSpec use f16_to_f32_bits
+from native.Decide use dec_lt
+from native.List use get_elem?, length
+from native.Nat use mul-le-mul_right
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some as Some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ops_fast-forward_layers_fast-overflow_mul-base {𝓁} :
+    ops_fast-forward_layers_fast-overflow_mul-base-goal {𝓁}
+ops_fast-forward_layers_fast-overflow_mul-base known =
+    let cfg = known.args.cfg.now in
+    let h1 : known.store_kv_fast_h.kvh * cfg.head_dim ≤ cfg.n_kv_heads * cfg.head_dim =
+        mul-le-mul_right cfg.head_dim (omega known.store_kv_fast_h-test.is) in
+    omega (h1, known.wide_words.address_space)
+
+pub ops_fast-forward_layers_fast-in_bounds-value-2 {𝓁} :
+    ops_fast-forward_layers_fast-in_bounds-value-2-goal {𝓁}
+ops_fast-forward_layers_fast-in_bounds-value-2 known =
+    let cfg = known.args.cfg.now in
+    let h = stride_bound known.store_kv_fast_h.kvh known.store_kv_fast_d.d cfg.n_kv_heads cfg.head_dim
+              known.store_kv_fast_h-test.is known.store_kv_fast_d-test.is in
+    grind_qf (h, known.base.is, ap length known.deref.ensures.value)
+
+pub ops_fast-forward_layers_fast-in_bounds-value-3 {𝓁} :
+    ops_fast-forward_layers_fast-in_bounds-value-3-goal {𝓁}
+ops_fast-forward_layers_fast-in_bounds-value-3 known =
+    let cfg = known.args.cfg.now in
+    let h = stride_bound known.store_kv_fast_h.kvh known.store_kv_fast_d.d cfg.n_kv_heads cfg.head_dim
+              known.store_kv_fast_h-test.is known.store_kv_fast_d-test.is in
+    grind_qf (h, known.base.is, ap length known.deref-2.ensures.value)
+
+pub ops_fast-build_f16_lut-f16_lut_loop-preserved {𝓁} :
+    ops_fast-build_f16_lut-f16_lut_loop-preserved-goal {𝓁}
+ops_fast-build_f16_lut-f16_lut_loop-preserved known =
+    let hpush = known.push.ensures.value in
+    let hlen_snoc = length_of_snoc known.borrow-push.new known.f16_lut_loop.lut known.f16_to_f32.result hpush in
+    let hlen : length known.borrow-push.new ≡ known.h.result =
+        omega (hlen_snoc, known.f16_lut_loop.invariant.1, known.h.is) in
+    (omega (known.f16_lut_loop-test.is, known.h.is),
+     hlen,
+     λ k v hk.
+       let hga : get_elem? (known.f16_lut_loop.lut ++ (known.f16_to_f32.result ∷ [])) k ≡ Some v =
+           ap (λ xs. get_elem? xs k) (sym hpush) ∙ hk in
+       elim (dec_lt k known.f16_lut_loop.h) [
+         | yes hlt ↦
+             let h0 : get_elem? known.f16_lut_loop.lut k ≡ Some v =
+                 sym (get_elem_append_left known.f16_lut_loop.lut (known.f16_to_f32.result ∷ []) k
+                       (omega (hlt, known.f16_lut_loop.invariant.1))) ∙ hga in
+             known.f16_lut_loop.invariant.2 k v h0
+         | no hge ↦
+             let hklt : k < known.f16_lut_loop.h + 1 =
+                 omega (get_elem_some_lt known.borrow-push.new k v hk, hlen, known.h.is) in
+             let hkeq : k ≡ known.f16_lut_loop.h = omega (hge, hklt) in
+             let hdiff : k - length known.f16_lut_loop.lut ≡ 0 =
+                 omega (hkeq, known.f16_lut_loop.invariant.1) in
+             let h1 : get_elem? (known.f16_to_f32.result ∷ []) 0 ≡ Some v =
+                 sym (ap (λ d. get_elem? (known.f16_to_f32.result ∷ []) d) hdiff)
+                 ∙ sym (get_elem_append_right known.f16_lut_loop.lut (known.f16_to_f32.result ∷ []) k
+                        (omega (hkeq, known.f16_lut_loop.invariant.1)))
+                 ∙ hga in
+             let hv : known.f16_to_f32.result ≡ v = grind_qf only (h1) in
+             sym hv ∙ known.f16_to_f32.ensures.value ∙ ap (λ idx. to_f32 (f16_to_f32_bits idx)) (sym hkeq)
+       ])

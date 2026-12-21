@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "conformance",
+    root = "src/lib.rt",
+    srcs = ["src/lib.rt"],
+    deps = [
+        "//:rattle_llm",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "conformance_test",
+    crate = ":conformance",
+)
+
+rattle_binary(
+    name = "m1_probe",
+    root = "src/m1_probe.rt",
+    srcs = ["src/m1_probe.rt"],
+    specs = [],
+    proofs = ["proofs/Lib.antt"],
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//:rattle_llm",
+        "@rattle//library/std",
+    ],
+)

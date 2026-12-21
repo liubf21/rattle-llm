@@ -1,0 +1,331 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Frozen Mathematical Specification of Verified Qwen2.5 CPU Inference (rattle-llm)
+--
+-- This file is the single source of truth for all rattle-llm implementations:
+--   * Safe GGUF v3 binary parsing & resource budget enforcement (M1)
+--   * Quantization layout (Q8_0 / F16 / F32) & IEEE-754 binary16 decoding (M2)
+--   * Qwen2.5 Transformer configuration, GQA head mapping & KV-Cache addressing (M2/M3)
+--   * Token ID validity & argmax sampling bounds (M1/M2)
+--   * Adversarial mutation testing & verification audits (M4)
+--
+-- Grounded in official Qwen2.5-0.5B-Instruct Q8_0 GGUF v3 metadata:
+--   dim = 896, intermediate_size = 4864, n_layers = 24, n_heads = 14,
+--   n_kv_heads = 2, head_dim = 64, context_length = 32768, vocab_size = 151936,
+--   alignment = 32, tensors = 291 (170 Q8_0 + 121 F32), kv_count = 26.
+
+from Prim.Native.Nat use bit_or, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ============================================================================
+-- 1. GGUF v3 Binary Safety & Resource Budget Specification
+-- ============================================================================
+
+-- Little-endian ASCII "GGUF" = 0x46554747.
+abbrev pub GGUF_MAGIC : ℕ
+GGUF_MAGIC = 1179993927
+
+-- Supported GGUF format version (v3).
+abbrev pub GGUF_VERSION_3 : ℕ
+GGUF_VERSION_3 = 3
+
+-- Default tensor data alignment in bytes when general.alignment is omitted.
+abbrev pub GGUF_DEFAULT_ALIGNMENT : ℕ
+GGUF_DEFAULT_ALIGNMENT = 32
+
+-- Maximum number of dimensions per GGUF tensor.
+abbrev pub GGUF_MAX_DIMS : ℕ
+GGUF_MAX_DIMS = 4
+
+-- Conservative fail-closed parser budgets preventing OOM / integer overflow
+-- on untrusted or malicious GGUF files.
+abbrev pub DEFAULT_MAX_TENSORS : ℕ
+DEFAULT_MAX_TENSORS = 4096
+
+abbrev pub DEFAULT_MAX_KV : ℕ
+DEFAULT_MAX_KV = 4096
+
+abbrev pub DEFAULT_MAX_STRING_BYTES : ℕ
+DEFAULT_MAX_STRING_BYTES = 1048576
+
+abbrev pub DEFAULT_MAX_ARRAY_LEN : ℕ
+DEFAULT_MAX_ARRAY_LEN = 1048576
+
+-- 16 GiB upper bound on mapped/loaded GGUF file size (< 2^35 << 2^64).
+abbrev pub DEFAULT_MAX_FILE_BYTES : ℕ
+DEFAULT_MAX_FILE_BYTES = 17179869184
+
+-- GGML tensor storage type tags supported by rattle-llm.
+abbrev pub GGML_TYPE_F32 : ℕ
+GGML_TYPE_F32 = 0
+
+abbrev pub GGML_TYPE_F16 : ℕ
+GGML_TYPE_F16 = 1
+
+abbrev pub GGML_TYPE_Q8_0 : ℕ
+GGML_TYPE_Q8_0 = 8
+
+-- Byte widths for unquantized element types.
+abbrev pub F32_BYTES : ℕ
+F32_BYTES = 4
+
+abbrev pub F16_BYTES : ℕ
+F16_BYTES = 2
+
+-- ============================================================================
+-- 2. Quantization (Q8_0) & IEEE-754 binary16 -> binary32 Bit-Layout Spec
+-- ============================================================================
+
+-- Q8_0 block geometry: 32 elements encoded as 2-byte f16 scale + 32 int8 quants.
+abbrev pub Q8_0_BLOCK_ELEMS : ℕ
+Q8_0_BLOCK_ELEMS = 32
+
+abbrev pub Q8_0_BLOCK_BYTES : ℕ
+Q8_0_BLOCK_BYTES = 34
+
+-- Byte length of one Q8_0-quantized row with `n_cols` elements (requires 32 | n_cols).
+abbrev pub q8_0_row_bytes : ℕ → ℕ
+q8_0_row_bytes n_cols = (n_cols / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES
+
+-- Byte length of a 2D Q8_0 matrix of shape `[n_cols, n_rows]` (GGUF order).
+abbrev pub q8_0_matrix_bytes : ℕ → ℕ → ℕ
+q8_0_matrix_bytes n_rows n_cols = n_rows * q8_0_row_bytes n_cols
+
+-- Exact tensor payload byte size for supported GGML types, or `None` if
+-- the type tag is unsupported or Q8_0 element count is not a multiple of 32.
+abbrev pub tensor_byte_size : ℕ → ℕ → Option ℕ
+tensor_byte_size ggml_type n_elems =
+    cond (eqb ggml_type GGML_TYPE_F32)
+      (Some (n_elems * F32_BYTES))
+      (cond (eqb ggml_type GGML_TYPE_F16)
+        (Some (n_elems * F16_BYTES))
+        (cond (eqb ggml_type GGML_TYPE_Q8_0)
+          (cond (eqb (n_elems % Q8_0_BLOCK_ELEMS) 0)
+            (Some (q8_0_row_bytes n_elems))
+            None)
+          None))
+
+-- Align `offset` up to the next multiple of `alignment` (identity if alignment = 0).
+abbrev pub align_up : ℕ → ℕ → ℕ
+align_up offset alignment =
+    cond (eqb alignment 0)
+      offset
+      (((offset + (alignment - 1)) / alignment) * alignment)
+
+-- A tensor span `(rel_offset, byte_len)` relative to `data_start` is valid iff:
+--   1. `alignment > 0` and `rel_offset` is a multiple of `alignment`,
+--   2. `data_start ≤ file_size ≤ DEFAULT_MAX_FILE_BYTES`,
+--   3. `data_start + rel_offset + byte_len ≤ file_size` (overflow-free & in-bounds).
+abbrev pub ValidTensorSpan : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidTensorSpan data_start file_size alignment rel_offset byte_len =
+    (0 < alignment)
+    × (rel_offset % alignment ≡ 0)
+    × (data_start ≤ file_size)
+    × (data_start + rel_offset + byte_len ≤ file_size)
+    × (file_size ≤ DEFAULT_MAX_FILE_BYTES)
+
+abbrev pub TensorSpanEntry : Type 0
+TensorSpanEntry = ℕ × ℕ
+
+abbrev pub AllValidTensorSpans : ℕ → ℕ → ℕ → List TensorSpanEntry → Type 0
+AllValidTensorSpans data_start file_size alignment spans =
+    (i : ℕ) → (entry : TensorSpanEntry) → get_elem? spans i ≡ Some entry
+    → ValidTensorSpan data_start file_size alignment entry.0 entry.1
+
+-- Overall GGUF v3 header + data-section layout validity predicate.
+abbrev pub ValidGgufLayout : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidGgufLayout magic version n_tensors n_kv alignment data_start file_size =
+    (magic ≡ GGUF_MAGIC)
+    × (version ≡ GGUF_VERSION_3)
+    × (n_tensors ≤ DEFAULT_MAX_TENSORS)
+    × (n_kv ≤ DEFAULT_MAX_KV)
+    × (0 < alignment)
+    × (data_start % alignment ≡ 0)
+    × (data_start ≤ file_size)
+    × (file_size ≤ DEFAULT_MAX_FILE_BYTES)
+
+-- IEEE-754 binary16 bit-field projections for a 16-bit word `h`.
+abbrev pub f16_sign : ℕ → ℕ
+f16_sign h = (h / 32768) % 2
+
+abbrev pub f16_exp : ℕ → ℕ
+f16_exp h = (h / 1024) % 32
+
+abbrev pub f16_mant : ℕ → ℕ
+f16_mant h = h % 1024
+
+-- IEEE-754 binary16 classification predicates.
+abbrev pub f16_is_zero : ℕ → Bool
+f16_is_zero h = cond (eqb (f16_exp h) 0) (eqb (f16_mant h) 0) (eqb 0 1)
+
+abbrev pub f16_is_subnormal : ℕ → Bool
+f16_is_subnormal h = cond (eqb (f16_exp h) 0) (ltb 0 (f16_mant h)) (eqb 0 1)
+
+abbrev pub f16_is_inf : ℕ → Bool
+f16_is_inf h = cond (eqb (f16_exp h) 31) (eqb (f16_mant h) 0) (eqb 0 1)
+
+abbrev pub f16_is_nan : ℕ → Bool
+f16_is_nan h = cond (eqb (f16_exp h) 31) (ltb 0 (f16_mant h)) (eqb 0 1)
+
+-- Exact IEEE-754 binary16 -> binary32 bit-pattern conversion (matching x86 VCVTPH2PS):
+--   * Zero      (exp = 0, mant = 0):    sign << 31
+--   * Subnormal (exp = 0, mant > 0):    p = log2(mant) in 0..9;
+--                                       exp32 = 103 + p,
+--                                       mant32 = ((mant * 2^(10 - p)) % 1024) << 13
+--   * Normal    (1 <= exp <= 30):       exp32 = exp + 112, mant32 = mant << 13
+--   * Inf       (exp = 31, mant = 0):   (sign << 31) | (255 << 23)
+--   * NaN       (exp = 31, mant > 0):   (sign << 31) | (255 << 23) | (0x00400000 | (mant << 13))
+abbrev pub f16_to_f32_bits : ℕ → ℕ
+f16_to_f32_bits h =
+    let sign_part = f16_sign h * 2147483648 in
+    let exp = f16_exp h in
+    let mant = f16_mant h in
+    cond (eqb exp 0)
+      (cond (eqb mant 0)
+        sign_part
+        (let p = log2 mant in
+         let exp32 = 103 + p in
+         let norm_mant = (mant * (2 ^ (10 - p))) % 1024 in
+         sign_part + exp32 * 8388608 + norm_mant * 8192))
+      (cond (eqb exp 31)
+        (cond (eqb mant 0)
+          (sign_part + 255 * 8388608)
+          (sign_part + 255 * 8388608 + bit_or 4194304 (mant * 8192)))
+        (sign_part + (exp + 112) * 8388608 + mant * 8192))
+
+-- ============================================================================
+-- 3. Qwen2.5 Config, GQA Mapping & KV-Cache Addressing Invariants
+-- ============================================================================
+
+-- Structural well-formedness of a Qwen2 / Qwen2.5 Transformer configuration.
+abbrev pub ValidQwen2Config : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidQwen2Config dim intermediate_size n_layers n_heads n_kv_heads head_dim max_seq_len vocab_size =
+    (0 < n_layers)
+    × (0 < n_heads)
+    × (0 < n_kv_heads)
+    × (0 < head_dim)
+    × (0 < intermediate_size)
+    × (0 < max_seq_len)
+    × (0 < vocab_size)
+    × (dim ≡ n_heads * head_dim)
+    × (n_heads % n_kv_heads ≡ 0)
+    × (head_dim % 2 ≡ 0)
+
+-- Additional block-divisibility condition required when weights are Q8_0 quantized.
+abbrev pub ValidQ8_0Qwen2Dims : ℕ → ℕ → Type 0
+ValidQ8_0Qwen2Dims dim intermediate_size =
+    (dim % Q8_0_BLOCK_ELEMS ≡ 0)
+    × (intermediate_size % Q8_0_BLOCK_ELEMS ≡ 0)
+
+-- Grouped-Query Attention (GQA) dimensions and head mapping.
+abbrev pub kv_dim : ℕ → ℕ → ℕ
+kv_dim n_kv_heads head_dim = n_kv_heads * head_dim
+
+abbrev pub gqa_group_size : ℕ → ℕ → ℕ
+gqa_group_size n_heads n_kv_heads = n_heads / n_kv_heads
+
+abbrev pub gqa_kv_head : ℕ → ℕ → ℕ → ℕ
+gqa_kv_head n_heads n_kv_heads q_head = q_head / gqa_group_size n_heads n_kv_heads
+
+-- Total element count of one flat KV-cache buffer (either K or V) laid out as
+-- `[n_layers][max_seq_len][n_kv_heads][head_dim]`.
+abbrev pub kv_cache_len : ℕ → ℕ → ℕ → ℕ → ℕ
+kv_cache_len n_layers max_seq_len n_kv_heads head_dim =
+    n_layers * max_seq_len * n_kv_heads * head_dim
+
+-- Flat element index into K or V cache for `(layer, pos, kv_head, d)`.
+abbrev pub kv_offset : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+kv_offset max_seq_len n_kv_heads head_dim layer pos kv_head d =
+    ((layer * max_seq_len + pos) * n_kv_heads + kv_head) * head_dim + d
+
+-- ============================================================================
+-- 4. Tokenizer & Sampling Safety Specification
+-- ============================================================================
+
+-- Single token ID validity (`id < vocab_size`).
+abbrev pub ValidTokenId : ℕ → ℕ → Type 0
+ValidTokenId id vocab_size = id < vocab_size
+
+-- Every token ID in a sequence is strictly within `[0, vocab_size)`.
+abbrev pub ValidTokenSeq : List ℕ → ℕ → Type 0
+ValidTokenSeq ids vocab_size =
+    (i : ℕ) → (tok : ℕ) → get_elem? ids i ≡ Some tok → ValidTokenId tok vocab_size
+
+-- Pure total argmax index over a non-empty list using a boolean strict-greater
+-- comparator `gt : A → A → Bool` (leftmost tie-breaking).
+unfoldable pub argmax_loop : {A : Type 0} → (A → A → Bool) → ℕ → ℕ → A → List A → ℕ
+argmax_loop _ _ best_idx _ [] = best_idx
+argmax_loop gt cur_idx best_idx best_val (x ∷ rest) =
+    cond (gt x best_val)
+      (argmax_loop gt (suc cur_idx) cur_idx x rest)
+      (argmax_loop gt (suc cur_idx) best_idx best_val rest)
+
+abbrev pub argmax_idx : {A : Type 0} → (A → A → Bool) → List A → ℕ
+argmax_idx _ [] = 0
+argmax_idx gt (x ∷ rest) = argmax_loop gt 1 0 x rest
+
+-- ============================================================================
+-- 5. Core Theorem Targets (Proved in proofs/SpecTheorems.antt)
+-- ============================================================================
+
+-- Theorem 1: Every valid 4D KV-cache coordinate maps strictly within `kv_cache_len`.
+abbrev pub SpecKvOffsetInBounds : Type 0
+SpecKvOffsetInBounds =
+    (n_layers max_seq_len n_kv_heads head_dim layer pos kv_head d : ℕ)
+    → layer < n_layers
+    → pos < max_seq_len
+    → kv_head < n_kv_heads
+    → d < head_dim
+    → kv_offset max_seq_len n_kv_heads head_dim layer pos kv_head d
+      < kv_cache_len n_layers max_seq_len n_kv_heads head_dim
+
+-- Theorem 2: GQA query head mapping always produces a valid KV head index.
+abbrev pub SpecGqaKvHeadInBounds : Type 0
+SpecGqaKvHeadInBounds =
+    (n_heads n_kv_heads q_head : ℕ)
+    → 0 < n_heads
+    → 0 < n_kv_heads
+    → n_heads % n_kv_heads ≡ 0
+    → q_head < n_heads
+    → gqa_kv_head n_heads n_kv_heads q_head < n_kv_heads
+
+-- Theorem 3: Q8_0 matrix byte size agrees with flat tensor byte size when 32 | n_cols.
+abbrev pub SpecQ8_0MatrixBytesAgree : Type 0
+SpecQ8_0MatrixBytesAgree =
+    (n_rows n_cols : ℕ)
+    → n_cols % Q8_0_BLOCK_ELEMS ≡ 0
+    → tensor_byte_size GGML_TYPE_Q8_0 (n_rows * n_cols)
+      ≡ Some (q8_0_matrix_bytes n_rows n_cols)
+
+-- Theorem 4: Every valid tensor span lies strictly within 64-bit unsigned address space
+-- and has `data_start + rel_offset + byte_len ≤ file_size < 2^64`.
+abbrev pub SpecValidTensorSpanNoOverflow : Type 0
+SpecValidTensorSpanNoOverflow =
+    (data_start file_size alignment rel_offset byte_len : ℕ)
+    → ValidTensorSpan data_start file_size alignment rel_offset byte_len
+    → (data_start + rel_offset + byte_len ≤ file_size)
+      × (data_start + rel_offset + byte_len < 2 ^ 64)
+
+-- Theorem 5: `align_up` produces a multiple of `alignment` that is `≥ offset`.
+abbrev pub SpecAlignUpSound : Type 0
+SpecAlignUpSound =
+    (offset alignment : ℕ)
+    → 0 < alignment
+    → (offset ≤ align_up offset alignment)
+      × (align_up offset alignment % alignment ≡ 0)
+
+-- Theorem 6: `f16_to_f32_bits` always fits in an unsigned 32-bit word (`< 2^32`).
+abbrev pub SpecF16ToF32BitsInU32 : Type 0
+SpecF16ToF32BitsInU32 =
+    (h : ℕ) → f16_to_f32_bits h < 2 ^ 32
+
+-- Theorem 7: `argmax_idx` on any non-empty list always returns an in-bounds index.
+abbrev pub SpecArgmaxInBounds : (A : Type 0) → Type 0
+SpecArgmaxInBounds A =
+    (gt : A → A → Bool) → (xs : List A)
+    → 0 < length xs → argmax_idx gt xs < length xs
