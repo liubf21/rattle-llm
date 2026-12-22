@@ -1,4 +1,38 @@
 -- SPDX-License-Identifier: Apache-2.0
+--
+-- Machine-checked proofs for Qwen2 / Qwen3 / Qwen3-MoE operators (`src/ops.rt`).
 
 from RattleGenerated.Prelude use ThisTarget
 mod Ops ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.rattle_llm.crate.needs use
+    ops-moe_router_topk_softmax-moe_topk_outer-preserved-goal
+from Rattle.rattle_llm.crate.proofs.Gguf use all_snoc, length_of_snoc
+from native.List use get_elem?, length
+from std.Option use some as Some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ops-moe_router_topk_softmax-moe_topk_outer-preserved {𝓁} :
+    ops-moe_router_topk_softmax-moe_topk_outer-preserved-goal {𝓁}
+ops-moe_router_topk_softmax-moe_topk_outer-preserved known =
+    let hpush_i = known.push.ensures.value in
+    let hpush_w = known.push-2.ensures.value in
+    let hlen_i = length_of_snoc known.borrow-push.new known.moe_topk_outer.indices
+                   known.moe_topk_inner.best_idx hpush_i in
+    let hlen_w = length_of_snoc known.borrow-push-2.new known.moe_topk_outer.weights
+                   known.moe_topk_inner.best_val hpush_w in
+    let hused_len : length known.borrow-deref_mut-3.new ≡ known.len-n.result =
+        omega (ap length known.deref_mut-3.ensures.after,
+               known.deref_mut-3.range-last_length,
+               ap length known.deref_mut-3.ensures.before,
+               known.moe_topk_outer.invariant.3) in
+    (omega (known.moe_topk_outer-test.is, known.step.is),
+     omega (hlen_i, known.moe_topk_outer.invariant.1, known.step.is),
+     omega (hlen_w, known.moe_topk_outer.invariant.2, known.step.is),
+     hused_len,
+     known.moe_topk_outer.invariant.4,
+     λ j idx hj.
+       all_snoc known.moe_topk_outer.indices known.moe_topk_inner.best_idx
+         known.moe_topk_outer.invariant.5 known.moe_topk_inner.invariant.1 j idx
+         (ap (λ xs. get_elem? xs j) (sym hpush_i) ∙ hj))

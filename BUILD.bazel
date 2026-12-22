@@ -13,6 +13,7 @@ rattle_library(
         "src/ops.rt",
         "src/forward.rt",
         "src/ops_fast.rt",
+        "src/sample.rt",
     ],
     deps = ["@rattle//library/std"],
 )
@@ -20,13 +21,40 @@ rattle_library(
 rattle_binary(
     name = "rattle_llm_cli",
     root = "src/main.rt",
-    srcs = ["src/main.rt", "src/pool.rt"],
+    srcs = [
+        "src/main.rt",
+        "src/cli.rt",
+        "src/pool.rt",
+        "src/backend_v3.rt",
+    ],
     specs = [],
     proofs = [],
     o3 = True,
     whole_program = True,
     deps = [
         ":rattle_llm",
+        "//kernels/v3:rattle_kernels_v3",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "rattle_llm_cli_avx512",
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    root = "src/main_avx512.rt",
+    srcs = [
+        "src/main_avx512.rt",
+        "src/cli.rt",
+        "src/pool.rt",
+        "src/backend_avx512.rt",
+    ],
+    specs = [],
+    proofs = [],
+    o3 = True,
+    whole_program = True,
+    deps = [
+        ":rattle_llm",
+        "//kernels/avx512:rattle_kernels_avx512",
         "@rattle//library/std",
     ],
 )

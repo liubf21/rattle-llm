@@ -463,6 +463,7 @@ int main(int argc, char **argv) {
     float step0_val = logits[next_tok];
 
     uint32_t *gen_ids = (uint32_t *)calloc(gen_tokens, sizeof(uint32_t));
+    uint32_t decode_steps = 0;
     double t2 = now_sec();
     for (uint32_t s = 0; s < gen_tokens; s++) {
         gen_ids[s] = next_tok;
@@ -470,16 +471,18 @@ int main(int argc, char **argv) {
             next_tok = forward_step(&m, k_cache, v_cache, max_seq, next_tok, pos++,
                                     use_q8, threads, 1,
                                     x, xb, xb2, q, k, v, hb, hb2, att, logits, xs, xq);
+            decode_steps++;
         }
     }
     double t3 = now_sec();
 
     double prompt_ms = (t1 - t0) * 1000.0;
-    double gen_ms = (t3 - t2) * 1000.0;
-    uint32_t decode_steps = gen_tokens > 1 ? gen_tokens - 1 : 1;
+    double gen_sec = decode_steps > 0 ? (t3 - t2) : 0.0;
+    double gen_ms = gen_sec * 1000.0;
+    double gen_tok_s = (decode_steps > 0 && gen_sec > 0.0) ? ((double)decode_steps / gen_sec) : 0.0;
     printf("mode=%s\nthreads=%d\nprompt_tokens=%u\ngen_tokens=%u\ndecode_steps=%u\nprompt_ms=%.3f\nprompt_tok_s=%.3f\ngen_ms=%.3f\ngen_tok_s=%.3f\nstep0_top_id=%u\nstep0_top_val=%.6f\ngen_ids=",
            use_q8 ? "c_q8" : "c_f32", threads, p_len, gen_tokens, decode_steps,
-           prompt_ms, (double)p_len / (t1 - t0), gen_ms, (double)decode_steps / (t3 - t2),
+           prompt_ms, (double)p_len / (t1 - t0), gen_ms, gen_tok_s,
            step0_id, step0_val);
     for (uint32_t s = 0; s < gen_tokens; s++) printf("%s%u", s ? "," : "", gen_ids[s]);
     printf("\n");

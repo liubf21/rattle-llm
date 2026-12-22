@@ -17,6 +17,10 @@ from Rattle.rattle_llm.specs.LlmSpec use
     ValidTensorSpan, align_up, argmax_idx, argmax_loop, f16_exp, f16_mant, f16_sign,
     f16_to_f32_bits, gqa_group_size, gqa_kv_head, kv_cache_len, kv_offset, q8_0_matrix_bytes,
     q8_0_row_bytes, tensor_byte_size
+from Rattle.rattle_llm.specs.V2Spec use ValidQwenConfig, q4_k_matrix_bytes
+from Rattle.rattle_llm.specs.V3Spec use
+    SpecExpertSliceInBounds, SpecValidTensorSpanV3NoOverflow, V3_MAX_FILE_BYTES, ValidGgufLayoutV3,
+    ValidQwen3MoEConfig, ValidTensorSpanV3, expert_slice_offset
 from native.Bits use bit_or-lt-two-pow, log2_self-le, two-pow-le-two-pow
 from native.Bool use eqb, ltb
 from native.Decide use dec_le
@@ -333,3 +337,40 @@ f16_check_neg_two = refl
 
 pub f16_check_pos_inf : f16_to_f32_bits 31744 ≡ 2139095040
 f16_check_pos_inf = refl
+
+-- ============================================================================
+-- 10. v0.3 Specification Theorems & Qwen3-30B-A3B-Q4_K_M Witnesses
+-- ============================================================================
+
+-- Theorem 8: Every valid v0.3 tensor span lies strictly within 64-bit unsigned address space.
+pub valid_tensor_span_v3_no_overflow : SpecValidTensorSpanV3NoOverflow
+valid_tensor_span_v3_no_overflow _ file_size _ _ _ hspan =
+    let h_in = hspan.3 in
+    let h_max = hspan.4 in
+    (h_in, omega (h_in, h_max))
+
+-- Theorem 9: Every valid expert slice `expert_idx < expert_count` lies strictly within `file_len`.
+pub expert_slice_in_bounds : SpecExpertSliceInBounds
+expert_slice_in_bounds base expert_idx expert_count expert_bytes file_len hidx hbound =
+    let h1 : suc expert_idx * expert_bytes ≤ expert_count * expert_bytes =
+        mul-le-mul_right expert_bytes hidx in
+    let h2 : suc expert_idx * expert_bytes ≡ expert_idx * expert_bytes + expert_bytes =
+        suc-mul expert_idx expert_bytes in
+    omega (h1, h2, hbound)
+
+-- Concrete ground-truth witnesses for official Qwen3-30B-A3B-Q4_K_M.gguf (18,556,685,824 bytes).
+pub qwen3_30b_a3b_config_valid : ValidQwenConfig 2048 4096 6144 48 32 4 128 40960 151936
+qwen3_30b_a3b_config_valid =
+    (omega, omega, omega, omega, omega, omega, omega, omega, omega, refl, refl, refl)
+
+pub qwen3_30b_a3b_moe_config_valid : ValidQwen3MoEConfig 128 8 768
+qwen3_30b_a3b_moe_config_valid = (omega, omega, omega, omega)
+
+pub qwen3_30b_a3b_gguf_layout_valid :
+    ValidGgufLayoutV3 GGUF_MAGIC GGUF_VERSION_3 579 31 GGUF_DEFAULT_ALIGNMENT 6260736 18556685824
+qwen3_30b_a3b_gguf_layout_valid =
+    (refl, refl, omega, omega, omega, refl, omega, omega)
+
+-- Exact single-expert gate/up Q4_K slice size: [2048, 768] = 768 * (2048 / 256) * 144 = 884,736 bytes.
+pub qwen3_30b_a3b_expert_gate_q4_k_bytes : q4_k_matrix_bytes 768 2048 ≡ 884736
+qwen3_30b_a3b_expert_gate_q4_k_bytes = refl

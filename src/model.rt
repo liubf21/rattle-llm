@@ -21,6 +21,7 @@ pub const MAX_DIM: usize = 65536;
 pub const MAX_INTERMEDIATE: usize = 262144;
 pub const MAX_SEQ_LEN: usize = 131072;
 pub const MAX_VOCAB: usize = 1048576;
+pub const MAX_EXPERTS: usize = 4096;
 pub const MAX_KV_CACHE_ELEMS: usize = 268435456; // 256M floats = 1 GiB per cache
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub enum ModelError {
 pub enum ArchKind {
     Qwen2,
     Qwen3,
+    Qwen3MoE,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +58,9 @@ pub struct Qwen2Config {
     pub kv_dim: usize,
     pub max_seq_len: usize,
     pub vocab_size: usize,
+    pub expert_count: usize,
+    pub expert_used_count: usize,
+    pub expert_ffn_dim: usize,
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
     ghost valid: {
@@ -72,6 +77,10 @@ pub struct Qwen2Config {
         × (max_seq_len ≤ 131072)
         × (vocab_size ≤ 1048576)
         × (specs.kv_cache_len n_layers max_seq_len n_kv_heads head_dim ≤ 268435456)
+        × (expert_count ≤ 4096)
+        × (expert_used_count ≤ expert_count)
+        × (expert_ffn_dim ≤ 262144)
+        × ((0 < expert_count) → specs.ValidQwen3MoEConfig expert_count expert_used_count expert_ffn_dim)
     },
 }
 
@@ -86,16 +95,44 @@ impl Qwen2Config {
             ArchKind::Qwen2
         } else if slice_eq(arch, b"qwen3") {
             ArchKind::Qwen3
+        } else if slice_eq(arch, b"qwen3moe") {
+            ArchKind::Qwen3MoE
         } else {
             return Err(ModelError::UnsupportedArchitecture);
         };
         let dim = gguf.meta.embedding_length as usize;
-        let intermediate_size = gguf.meta.feed_forward_length as usize;
+        let raw_inter = gguf.meta.feed_forward_length as usize;
         let n_layers = gguf.meta.block_count as usize;
         let n_heads = gguf.meta.head_count as usize;
         let n_kv_heads = gguf.meta.head_count_kv as usize;
         let ctx_len = gguf.meta.context_length as usize;
         let vocab_size = gguf.meta.tokens_count;
+
+        let (expert_count, expert_used_count, expert_ffn_dim, intermediate_size) =
+            if arch_kind == ArchKind::Qwen3MoE {
+                if !gguf.meta.has_expert_count
+                    || !gguf.meta.has_expert_used_count
+                    || !gguf.meta.has_expert_feed_forward_length
+                {
+                    return Err(ModelError::InvalidConfig);
+                }
+                let ec = gguf.meta.expert_count as usize;
+                let euc = gguf.meta.expert_used_count as usize;
+                let effn = gguf.meta.expert_feed_forward_length as usize;
+                if ec == 0 || ec > MAX_EXPERTS || euc == 0 || euc > ec || effn == 0 || effn > MAX_INTERMEDIATE {
+                    return Err(ModelError::InvalidConfig);
+                }
+                let inter = if raw_inter > 0 { raw_inter } else { effn };
+                if inter == 0 || inter > MAX_INTERMEDIATE {
+                    return Err(ModelError::InvalidConfig);
+                }
+                (ec, euc, effn, inter)
+            } else {
+                if raw_inter == 0 || raw_inter > MAX_INTERMEDIATE {
+                    return Err(ModelError::InvalidConfig);
+                }
+                (0usize, 0usize, 0usize, raw_inter)
+            };
 
         if n_layers == 0 || n_layers > MAX_LAYERS {
             return Err(ModelError::InvalidConfig);
@@ -104,9 +141,6 @@ impl Qwen2Config {
             return Err(ModelError::InvalidConfig);
         }
         if dim == 0 || dim > MAX_DIM {
-            return Err(ModelError::InvalidConfig);
-        }
-        if intermediate_size == 0 || intermediate_size > MAX_INTERMEDIATE {
             return Err(ModelError::InvalidConfig);
         }
         if ctx_len == 0 || vocab_size == 0 || vocab_size > MAX_VOCAB {
@@ -125,7 +159,7 @@ impl Qwen2Config {
         let head_dim = if has_kl {
             kl
         } else {
-            if arch_kind == ArchKind::Qwen3 || dim % n_heads != 0 {
+            if arch_kind == ArchKind::Qwen3 || arch_kind == ArchKind::Qwen3MoE || dim % n_heads != 0 {
                 return Err(ModelError::InvalidConfig);
             }
             let derived = dim / n_heads;
@@ -201,6 +235,9 @@ impl Qwen2Config {
             kv_dim,
             max_seq_len,
             vocab_size,
+            expert_count,
+            expert_used_count,
+            expert_ffn_dim,
             rope_theta,
             rms_norm_eps,
         })
@@ -476,6 +513,83 @@ pub struct TensorRef {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tensor3DRef {
+    pub abs_offset: usize,
+    pub slice_bytes: usize,
+    pub byte_len: usize,
+    pub ggml_type: u32,
+    pub n_cols: usize,
+    pub n_rows: usize,
+    pub n_slices: usize,
+    ghost valid: {
+        (byte_len ≡ n_slices * slice_bytes)
+        × (abs_offset + byte_len ≤ specs.V3_MAX_FILE_BYTES)
+        × (((ggml_type ≡ specs.GGML_TYPE_F32) × (slice_bytes ≡ n_rows * n_cols * 4))
+           ⊎ (((ggml_type ≡ specs.GGML_TYPE_F16) × (slice_bytes ≡ n_rows * n_cols * 2))
+              ⊎ (((ggml_type ≡ specs.GGML_TYPE_Q8_0)
+                  × (n_cols % specs.Q8_0_BLOCK_ELEMS ≡ 0)
+                  × (slice_bytes ≡ specs.q8_0_matrix_bytes n_rows n_cols))
+                 ⊎ (((ggml_type ≡ specs.GGML_TYPE_Q4_K)
+                     × (n_cols % specs.QK_K ≡ 0)
+                     × (slice_bytes ≡ specs.q4_k_matrix_bytes n_rows n_cols))
+                    ⊎ ((ggml_type ≡ specs.GGML_TYPE_Q6_K)
+                       × (n_cols % specs.QK_K ≡ 0)
+                       × (slice_bytes ≡ specs.q6_k_matrix_bytes n_rows n_cols))))))
+    },
+}
+
+impl Tensor3DRef {
+    /// Returns the verified 2D `TensorRef` for expert `expert_idx < self.n_slices`,
+    /// with machine-proved overflow-free, in-bounds byte offset via `SpecExpertSliceInBounds`.
+    #[inline]
+    pub fn expert_slice(&self, expert_idx: usize) -> TensorRef
+        requires { expert_idx < self.now.n_slices }
+        ensures {
+            (result.abs_offset ≡ specs.expert_slice_offset self.now.abs_offset expert_idx self.now.slice_bytes)
+            × (result.byte_len ≡ self.now.slice_bytes)
+            × (result.ggml_type ≡ self.now.ggml_type)
+            × (result.n_cols ≡ self.now.n_cols)
+            × (result.n_rows ≡ self.now.n_rows)
+            × (result.abs_offset + result.byte_len ≤ self.now.abs_offset + self.now.byte_len)
+        }
+    {
+        let off = self.abs_offset + expert_idx * self.slice_bytes;
+        TensorRef {
+            abs_offset: off,
+            byte_len: self.slice_bytes,
+            ggml_type: self.ggml_type,
+            n_cols: self.n_cols,
+            n_rows: self.n_rows,
+        }
+    }
+
+    /// Zero-precondition checked wrapper for `expert_slice` callable from CLI/pool code.
+    #[inline]
+    pub fn checked_expert_slice(&self, expert_idx: usize) -> Option<TensorRef> {
+        if expert_idx < self.n_slices {
+            Some(self.expert_slice(expert_idx))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DenseFfnWeights {
+    pub ffn_gate: TensorRef,
+    pub ffn_up: TensorRef,
+    pub ffn_down: TensorRef,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MoeFfnWeights {
+    pub ffn_gate_inp: TensorRef,
+    pub ffn_gate_exps: Tensor3DRef,
+    pub ffn_up_exps: Tensor3DRef,
+    pub ffn_down_exps: Tensor3DRef,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LayerWeights {
     pub attn_norm: TensorRef,
@@ -489,9 +603,8 @@ pub struct LayerWeights {
     pub attn_v_bias: Option<TensorRef>,
     pub attn_output: TensorRef,
     pub ffn_norm: TensorRef,
-    pub ffn_gate: TensorRef,
-    pub ffn_up: TensorRef,
-    pub ffn_down: TensorRef,
+    pub dense_ffn: Option<DenseFfnWeights>,
+    pub moe_ffn: Option<MoeFfnWeights>,
 }
 
 #[derive(Drop)]
@@ -504,6 +617,9 @@ pub struct Qwen2Weights {
     pub kv_dim: usize,
     pub vocab_size: usize,
     pub n_layers: usize,
+    pub expert_count: usize,
+    pub expert_used_count: usize,
+    pub expert_ffn_dim: usize,
     pub token_embd: TensorRef,
     pub output_norm: TensorRef,
     pub output: TensorRef,
@@ -525,9 +641,16 @@ pub struct Qwen2Weights {
              × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
              × (lw.attn_output.n_cols ≡ q_dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
              × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
-             × (lw.ffn_gate.n_cols ≡ dim) × (lw.ffn_gate.n_rows ≡ intermediate_size) × (lw.ffn_gate.abs_offset + lw.ffn_gate.byte_len ≤ file_len)
-             × (lw.ffn_up.n_cols ≡ dim) × (lw.ffn_up.n_rows ≡ intermediate_size) × (lw.ffn_up.abs_offset + lw.ffn_up.byte_len ≤ file_len)
-             × (lw.ffn_down.n_cols ≡ intermediate_size) × (lw.ffn_down.n_rows ≡ dim) × (lw.ffn_down.abs_offset + lw.ffn_down.byte_len ≤ file_len))
+             × (elim lw.dense_ffn [ None ↦ Unit | Some d ↦
+                 (d.ffn_gate.n_cols ≡ dim) × (d.ffn_gate.n_rows ≡ intermediate_size) × (d.ffn_gate.abs_offset + d.ffn_gate.byte_len ≤ file_len)
+                 × (d.ffn_up.n_cols ≡ dim) × (d.ffn_up.n_rows ≡ intermediate_size) × (d.ffn_up.abs_offset + d.ffn_up.byte_len ≤ file_len)
+                 × (d.ffn_down.n_cols ≡ intermediate_size) × (d.ffn_down.n_rows ≡ dim) × (d.ffn_down.abs_offset + d.ffn_down.byte_len ≤ file_len) ])
+             × (elim lw.moe_ffn [ None ↦ Unit | Some m ↦
+                 (0 < expert_count) × (0 < expert_used_count) × (expert_used_count ≤ expert_count) × (0 < expert_ffn_dim)
+                 × (m.ffn_gate_inp.n_cols ≡ dim) × (m.ffn_gate_inp.n_rows ≡ expert_count) × (m.ffn_gate_inp.abs_offset + m.ffn_gate_inp.byte_len ≤ file_len)
+                 × (m.ffn_gate_exps.n_cols ≡ dim) × (m.ffn_gate_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_gate_exps.n_slices ≡ expert_count) × (m.ffn_gate_exps.abs_offset + m.ffn_gate_exps.byte_len ≤ file_len)
+                 × (m.ffn_up_exps.n_cols ≡ dim) × (m.ffn_up_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_up_exps.n_slices ≡ expert_count) × (m.ffn_up_exps.abs_offset + m.ffn_up_exps.byte_len ≤ file_len)
+                 × (m.ffn_down_exps.n_cols ≡ expert_ffn_dim) × (m.ffn_down_exps.n_rows ≡ dim) × (m.ffn_down_exps.n_slices ≡ expert_count) × (m.ffn_down_exps.abs_offset + m.ffn_down_exps.byte_len ≤ file_len) ]))
     },
 }
 
@@ -704,6 +827,181 @@ fn bind_tensor_exact(
     }
 }
 
+fn bind_tensor_3d_exact(
+    data: &[u8],
+    gguf: &GgufFile,
+    name: &[u8],
+    expect_cols: usize,
+    expect_rows: usize,
+    expect_slices: usize,
+) -> Result<Tensor3DRef, ModelError>
+    requires { gguf.now.header_len ≤ length data.now }
+    ensures {
+        elim result [
+          | Err _ ↦ Unit
+          | Ok tr ↦
+              (tr.n_cols ≡ expect_cols)
+              × (tr.n_rows ≡ expect_rows)
+              × (tr.n_slices ≡ expect_slices)
+              × (tr.abs_offset + tr.byte_len ≤ gguf.now.file_len)
+        ]
+    }
+{
+    let idx = match gguf.find_tensor(data, name) {
+        Some(i) => i,
+        None => return Err(ModelError::MissingTensor),
+    };
+    let ts = gguf.tensors();
+    let t = ts[idx];
+    if t.n_dims != 3
+        || t.dim0 != (expect_cols as u64)
+        || t.dim1 != (expect_rows as u64)
+        || t.dim2 != (expect_slices as u64)
+    {
+        return Err(ModelError::TensorShapeMismatch);
+    }
+
+    let abs_offset = t.abs_offset;
+    let byte_len = t.byte_len as usize;
+    let ggml_type = t.ggml_type;
+
+    if ggml_type == GGML_TYPE_F32 {
+        let slice_bytes = match expect_rows.checked_mul(expect_cols) {
+            Some(p) => match p.checked_mul(4) {
+                Some(b) => b,
+                None => return Err(ModelError::TensorShapeMismatch),
+            },
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_slices.checked_mul(slice_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(Tensor3DRef {
+            abs_offset,
+            slice_bytes,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+            n_slices: expect_slices,
+        })
+    } else if ggml_type == GGML_TYPE_F16 {
+        let slice_bytes = match expect_rows.checked_mul(expect_cols) {
+            Some(p) => match p.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(ModelError::TensorShapeMismatch),
+            },
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_slices.checked_mul(slice_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(Tensor3DRef {
+            abs_offset,
+            slice_bytes,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+            n_slices: expect_slices,
+        })
+    } else if ggml_type == GGML_TYPE_Q8_0 {
+        if expect_cols % 32 != 0 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        let row_bytes = match (expect_cols / 32).checked_mul(34) {
+            Some(rb) => rb,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let slice_bytes = match expect_rows.checked_mul(row_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_slices.checked_mul(slice_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(Tensor3DRef {
+            abs_offset,
+            slice_bytes,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+            n_slices: expect_slices,
+        })
+    } else if ggml_type == GGML_TYPE_Q4_K {
+        if expect_cols % 256 != 0 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        let row_bytes = match (expect_cols / 256).checked_mul(144) {
+            Some(rb) => rb,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let slice_bytes = match expect_rows.checked_mul(row_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_slices.checked_mul(slice_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(Tensor3DRef {
+            abs_offset,
+            slice_bytes,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+            n_slices: expect_slices,
+        })
+    } else if ggml_type == GGML_TYPE_Q6_K {
+        if expect_cols % 256 != 0 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        let row_bytes = match (expect_cols / 256).checked_mul(210) {
+            Some(rb) => rb,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let slice_bytes = match expect_rows.checked_mul(row_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_slices.checked_mul(slice_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(Tensor3DRef {
+            abs_offset,
+            slice_bytes,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+            n_slices: expect_slices,
+        })
+    } else {
+        Err(ModelError::UnsupportedTensorType)
+    }
+}
+
 fn bind_optional_1d(
     data: &[u8],
     gguf: &GgufFile,
@@ -744,38 +1042,55 @@ fn push_layer_weights(
     head_dim: usize,
     kv_dim: usize,
     intermediate_size: usize,
+    expert_count: usize,
+    expert_used_count: usize,
+    expert_ffn_dim: usize,
 )
     requires {
         ((l : ℕ) → (w : _) → get_elem? layers.old l ≡ Some w
          → (w.attn_norm.n_cols ≡ dim) × (w.attn_norm.n_rows ≡ 1) × (w.attn_norm.abs_offset + w.attn_norm.byte_len ≤ file_len)
            × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ q_dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
            × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-             × (elim w.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (elim w.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
            × (w.attn_k.n_cols ≡ dim) × (w.attn_k.n_rows ≡ kv_dim) × (w.attn_k.abs_offset + w.attn_k.byte_len ≤ file_len)
            × (elim w.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-             × (elim w.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (elim w.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
            × (w.attn_v.n_cols ≡ dim) × (w.attn_v.n_rows ≡ kv_dim) × (w.attn_v.abs_offset + w.attn_v.byte_len ≤ file_len)
            × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
            × (w.attn_output.n_cols ≡ q_dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
            × (w.ffn_norm.n_cols ≡ dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ file_len)
-           × (w.ffn_gate.n_cols ≡ dim) × (w.ffn_gate.n_rows ≡ intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ file_len)
-           × (w.ffn_up.n_cols ≡ dim) × (w.ffn_up.n_rows ≡ intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ file_len)
-           × (w.ffn_down.n_cols ≡ intermediate_size) × (w.ffn_down.n_rows ≡ dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ file_len))
+           × (elim w.dense_ffn [ None ↦ Unit | Some d ↦
+               (d.ffn_gate.n_cols ≡ dim) × (d.ffn_gate.n_rows ≡ intermediate_size) × (d.ffn_gate.abs_offset + d.ffn_gate.byte_len ≤ file_len)
+               × (d.ffn_up.n_cols ≡ dim) × (d.ffn_up.n_rows ≡ intermediate_size) × (d.ffn_up.abs_offset + d.ffn_up.byte_len ≤ file_len)
+               × (d.ffn_down.n_cols ≡ intermediate_size) × (d.ffn_down.n_rows ≡ dim) × (d.ffn_down.abs_offset + d.ffn_down.byte_len ≤ file_len) ])
+           × (elim w.moe_ffn [ None ↦ Unit | Some m ↦
+               (0 < expert_count) × (0 < expert_used_count) × (expert_used_count ≤ expert_count) × (0 < expert_ffn_dim)
+               × (m.ffn_gate_inp.n_cols ≡ dim) × (m.ffn_gate_inp.n_rows ≡ expert_count) × (m.ffn_gate_inp.abs_offset + m.ffn_gate_inp.byte_len ≤ file_len)
+               × (m.ffn_gate_exps.n_cols ≡ dim) × (m.ffn_gate_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_gate_exps.n_slices ≡ expert_count) × (m.ffn_gate_exps.abs_offset + m.ffn_gate_exps.byte_len ≤ file_len)
+               × (m.ffn_up_exps.n_cols ≡ dim) × (m.ffn_up_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_up_exps.n_slices ≡ expert_count) × (m.ffn_up_exps.abs_offset + m.ffn_up_exps.byte_len ≤ file_len)
+               × (m.ffn_down_exps.n_cols ≡ expert_ffn_dim) × (m.ffn_down_exps.n_rows ≡ dim) × (m.ffn_down_exps.n_slices ≡ expert_count) × (m.ffn_down_exps.abs_offset + m.ffn_down_exps.byte_len ≤ file_len) ]))
         × (
-(lw.attn_norm.n_cols ≡ dim) × (lw.attn_norm.n_rows ≡ 1) × (lw.attn_norm.abs_offset + lw.attn_norm.byte_len ≤ file_len)
-        × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ q_dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
-        × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-             × (elim lw.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-        × (lw.attn_k.n_cols ≡ dim) × (lw.attn_k.n_rows ≡ kv_dim) × (lw.attn_k.abs_offset + lw.attn_k.byte_len ≤ file_len)
-        × (elim lw.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-             × (elim lw.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-        × (lw.attn_v.n_cols ≡ dim) × (lw.attn_v.n_rows ≡ kv_dim) × (lw.attn_v.abs_offset + lw.attn_v.byte_len ≤ file_len)
-        × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-        × (lw.attn_output.n_cols ≡ q_dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
-        × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
-        × (lw.ffn_gate.n_cols ≡ dim) × (lw.ffn_gate.n_rows ≡ intermediate_size) × (lw.ffn_gate.abs_offset + lw.ffn_gate.byte_len ≤ file_len)
-        × (lw.ffn_up.n_cols ≡ dim) × (lw.ffn_up.n_rows ≡ intermediate_size) × (lw.ffn_up.abs_offset + lw.ffn_up.byte_len ≤ file_len)
-        × (lw.ffn_down.n_cols ≡ intermediate_size) × (lw.ffn_down.n_rows ≡ dim) × (lw.ffn_down.abs_offset + lw.ffn_down.byte_len ≤ file_len)
+           (lw.attn_norm.n_cols ≡ dim) × (lw.attn_norm.n_rows ≡ 1) × (lw.attn_norm.abs_offset + lw.attn_norm.byte_len ≤ file_len)
+           × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ q_dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
+           × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (elim lw.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (lw.attn_k.n_cols ≡ dim) × (lw.attn_k.n_rows ≡ kv_dim) × (lw.attn_k.abs_offset + lw.attn_k.byte_len ≤ file_len)
+           × (elim lw.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (elim lw.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (lw.attn_v.n_cols ≡ dim) × (lw.attn_v.n_rows ≡ kv_dim) × (lw.attn_v.abs_offset + lw.attn_v.byte_len ≤ file_len)
+           × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (lw.attn_output.n_cols ≡ q_dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
+           × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
+           × (elim lw.dense_ffn [ None ↦ Unit | Some d ↦
+               (d.ffn_gate.n_cols ≡ dim) × (d.ffn_gate.n_rows ≡ intermediate_size) × (d.ffn_gate.abs_offset + d.ffn_gate.byte_len ≤ file_len)
+               × (d.ffn_up.n_cols ≡ dim) × (d.ffn_up.n_rows ≡ intermediate_size) × (d.ffn_up.abs_offset + d.ffn_up.byte_len ≤ file_len)
+               × (d.ffn_down.n_cols ≡ intermediate_size) × (d.ffn_down.n_rows ≡ dim) × (d.ffn_down.abs_offset + d.ffn_down.byte_len ≤ file_len) ])
+           × (elim lw.moe_ffn [ None ↦ Unit | Some m ↦
+               (0 < expert_count) × (0 < expert_used_count) × (expert_used_count ≤ expert_count) × (0 < expert_ffn_dim)
+               × (m.ffn_gate_inp.n_cols ≡ dim) × (m.ffn_gate_inp.n_rows ≡ expert_count) × (m.ffn_gate_inp.abs_offset + m.ffn_gate_inp.byte_len ≤ file_len)
+               × (m.ffn_gate_exps.n_cols ≡ dim) × (m.ffn_gate_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_gate_exps.n_slices ≡ expert_count) × (m.ffn_gate_exps.abs_offset + m.ffn_gate_exps.byte_len ≤ file_len)
+               × (m.ffn_up_exps.n_cols ≡ dim) × (m.ffn_up_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_up_exps.n_slices ≡ expert_count) × (m.ffn_up_exps.abs_offset + m.ffn_up_exps.byte_len ≤ file_len)
+               × (m.ffn_down_exps.n_cols ≡ expert_ffn_dim) × (m.ffn_down_exps.n_rows ≡ dim) × (m.ffn_down_exps.n_slices ≡ expert_count) × (m.ffn_down_exps.abs_offset + m.ffn_down_exps.byte_len ≤ file_len) ])
         )
     }
     ensures {
@@ -792,9 +1107,16 @@ fn push_layer_weights(
              × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
              × (w.attn_output.n_cols ≡ q_dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
              × (w.ffn_norm.n_cols ≡ dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ file_len)
-             × (w.ffn_gate.n_cols ≡ dim) × (w.ffn_gate.n_rows ≡ intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ file_len)
-             × (w.ffn_up.n_cols ≡ dim) × (w.ffn_up.n_rows ≡ intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ file_len)
-             × (w.ffn_down.n_cols ≡ intermediate_size) × (w.ffn_down.n_rows ≡ dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ file_len))
+             × (elim w.dense_ffn [ None ↦ Unit | Some d ↦
+                 (d.ffn_gate.n_cols ≡ dim) × (d.ffn_gate.n_rows ≡ intermediate_size) × (d.ffn_gate.abs_offset + d.ffn_gate.byte_len ≤ file_len)
+                 × (d.ffn_up.n_cols ≡ dim) × (d.ffn_up.n_rows ≡ intermediate_size) × (d.ffn_up.abs_offset + d.ffn_up.byte_len ≤ file_len)
+                 × (d.ffn_down.n_cols ≡ intermediate_size) × (d.ffn_down.n_rows ≡ dim) × (d.ffn_down.abs_offset + d.ffn_down.byte_len ≤ file_len) ])
+             × (elim w.moe_ffn [ None ↦ Unit | Some m ↦
+                 (0 < expert_count) × (0 < expert_used_count) × (expert_used_count ≤ expert_count) × (0 < expert_ffn_dim)
+                 × (m.ffn_gate_inp.n_cols ≡ dim) × (m.ffn_gate_inp.n_rows ≡ expert_count) × (m.ffn_gate_inp.abs_offset + m.ffn_gate_inp.byte_len ≤ file_len)
+                 × (m.ffn_gate_exps.n_cols ≡ dim) × (m.ffn_gate_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_gate_exps.n_slices ≡ expert_count) × (m.ffn_gate_exps.abs_offset + m.ffn_gate_exps.byte_len ≤ file_len)
+                 × (m.ffn_up_exps.n_cols ≡ dim) × (m.ffn_up_exps.n_rows ≡ expert_ffn_dim) × (m.ffn_up_exps.n_slices ≡ expert_count) × (m.ffn_up_exps.abs_offset + m.ffn_up_exps.byte_len ≤ file_len)
+                 × (m.ffn_down_exps.n_cols ≡ expert_ffn_dim) × (m.ffn_down_exps.n_rows ≡ dim) × (m.ffn_down_exps.n_slices ≡ expert_count) × (m.ffn_down_exps.abs_offset + m.ffn_down_exps.byte_len ≤ file_len) ]))
     }
 {
     layers.push(lw);
@@ -819,6 +1141,9 @@ impl Qwen2Weights {
                   × (w.kv_dim ≡ cfg.now.kv_dim)
                   × (w.vocab_size ≡ cfg.now.vocab_size)
                   × (w.n_layers ≡ cfg.now.n_layers)
+                  × (w.expert_count ≡ cfg.now.expert_count)
+                  × (w.expert_used_count ≡ cfg.now.expert_used_count)
+                  × (w.expert_ffn_dim ≡ cfg.now.expert_ffn_dim)
             ]
         }
     {
@@ -828,6 +1153,12 @@ impl Qwen2Weights {
             Some(_) => bind_tensor_exact(data, gguf, b"output.weight", cfg.dim, cfg.vocab_size, false)?,
             None => token_embd,
         };
+
+        let is_qwen3_attn = cfg.arch_kind == ArchKind::Qwen3 || cfg.arch_kind == ArchKind::Qwen3MoE;
+        let is_moe = cfg.arch_kind == ArchKind::Qwen3MoE;
+        if is_moe && (cfg.expert_count == 0 || cfg.expert_used_count == 0 || cfg.expert_used_count > cfg.expert_count || cfg.expert_ffn_dim == 0) {
+            return Err(ModelError::InvalidConfig);
+        }
 
         let mut layers: Vec<LayerWeights> = Vec::with_capacity(cfg.n_layers);
         let mut l: usize = 0;
@@ -843,21 +1174,18 @@ impl Qwen2Weights {
             let n_vb = format_layer_name(l, b".attn_v.bias");
             let n_o = format_layer_name(l, b".attn_output.weight");
             let n_fn = format_layer_name(l, b".ffn_norm.weight");
-            let n_fg = format_layer_name(l, b".ffn_gate.weight");
-            let n_fu = format_layer_name(l, b".ffn_up.weight");
-            let n_fd = format_layer_name(l, b".ffn_down.weight");
 
             let attn_norm = bind_tensor_exact(data, gguf, n_an.as_slice(), cfg.dim, 1, true)?;
             let attn_q = bind_tensor_exact(data, gguf, n_q.as_slice(), cfg.dim, cfg.q_dim, false)?;
             let attn_q_bias = bind_optional_1d(data, gguf, n_qb.as_slice(), cfg.q_dim)?;
-            let attn_q_norm = if cfg.arch_kind == ArchKind::Qwen3 {
+            let attn_q_norm = if is_qwen3_attn {
                 Some(bind_tensor_exact(data, gguf, n_qn.as_slice(), cfg.head_dim, 1, true)?)
             } else {
                 bind_optional_1d(data, gguf, n_qn.as_slice(), cfg.head_dim)?
             };
             let attn_k = bind_tensor_exact(data, gguf, n_k.as_slice(), cfg.dim, cfg.kv_dim, false)?;
             let attn_k_bias = bind_optional_1d(data, gguf, n_kb.as_slice(), cfg.kv_dim)?;
-            let attn_k_norm = if cfg.arch_kind == ArchKind::Qwen3 {
+            let attn_k_norm = if is_qwen3_attn {
                 Some(bind_tensor_exact(data, gguf, n_kn.as_slice(), cfg.head_dim, 1, true)?)
             } else {
                 bind_optional_1d(data, gguf, n_kn.as_slice(), cfg.head_dim)?
@@ -866,9 +1194,41 @@ impl Qwen2Weights {
             let attn_v_bias = bind_optional_1d(data, gguf, n_vb.as_slice(), cfg.kv_dim)?;
             let attn_output = bind_tensor_exact(data, gguf, n_o.as_slice(), cfg.q_dim, cfg.dim, false)?;
             let ffn_norm = bind_tensor_exact(data, gguf, n_fn.as_slice(), cfg.dim, 1, true)?;
-            let ffn_gate = bind_tensor_exact(data, gguf, n_fg.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
-            let ffn_up = bind_tensor_exact(data, gguf, n_fu.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
-            let ffn_down = bind_tensor_exact(data, gguf, n_fd.as_slice(), cfg.intermediate_size, cfg.dim, false)?;
+
+            let (dense_ffn, moe_ffn) = if is_moe {
+                let n_gi = format_layer_name(l, b".ffn_gate_inp.weight");
+                let n_ge = format_layer_name(l, b".ffn_gate_exps.weight");
+                let n_ue = format_layer_name(l, b".ffn_up_exps.weight");
+                let n_de = format_layer_name(l, b".ffn_down_exps.weight");
+                let ffn_gate_inp = bind_tensor_exact(data, gguf, n_gi.as_slice(), cfg.dim, cfg.expert_count, false)?;
+                let ffn_gate_exps = bind_tensor_3d_exact(data, gguf, n_ge.as_slice(), cfg.dim, cfg.expert_ffn_dim, cfg.expert_count)?;
+                let ffn_up_exps = bind_tensor_3d_exact(data, gguf, n_ue.as_slice(), cfg.dim, cfg.expert_ffn_dim, cfg.expert_count)?;
+                let ffn_down_exps = bind_tensor_3d_exact(data, gguf, n_de.as_slice(), cfg.expert_ffn_dim, cfg.dim, cfg.expert_count)?;
+                (
+                    None,
+                    Some(MoeFfnWeights {
+                        ffn_gate_inp,
+                        ffn_gate_exps,
+                        ffn_up_exps,
+                        ffn_down_exps,
+                    }),
+                )
+            } else {
+                let n_fg = format_layer_name(l, b".ffn_gate.weight");
+                let n_fu = format_layer_name(l, b".ffn_up.weight");
+                let n_fd = format_layer_name(l, b".ffn_down.weight");
+                let ffn_gate = bind_tensor_exact(data, gguf, n_fg.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
+                let ffn_up = bind_tensor_exact(data, gguf, n_fu.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
+                let ffn_down = bind_tensor_exact(data, gguf, n_fd.as_slice(), cfg.intermediate_size, cfg.dim, false)?;
+                (
+                    Some(DenseFfnWeights {
+                        ffn_gate,
+                        ffn_up,
+                        ffn_down,
+                    }),
+                    None,
+                )
+            };
 
             let lw = LayerWeights {
                 attn_norm,
@@ -882,11 +1242,22 @@ impl Qwen2Weights {
                 attn_v_bias,
                 attn_output,
                 ffn_norm,
-                ffn_gate,
-                ffn_up,
-                ffn_down,
+                dense_ffn,
+                moe_ffn,
             };
-            push_layer_weights(&mut layers, lw, gguf.file_len, cfg.dim, cfg.q_dim, cfg.head_dim, cfg.kv_dim, cfg.intermediate_size);
+            push_layer_weights(
+                &mut layers,
+                lw,
+                gguf.file_len,
+                cfg.dim,
+                cfg.q_dim,
+                cfg.head_dim,
+                cfg.kv_dim,
+                cfg.intermediate_size,
+                cfg.expert_count,
+                cfg.expert_used_count,
+                cfg.expert_ffn_dim,
+            );
             l += 1;
         }
 
@@ -899,6 +1270,9 @@ impl Qwen2Weights {
             kv_dim: cfg.kv_dim,
             vocab_size: cfg.vocab_size,
             n_layers: cfg.n_layers,
+            expert_count: cfg.expert_count,
+            expert_used_count: cfg.expert_used_count,
+            expert_ffn_dim: cfg.expert_ffn_dim,
             token_embd,
             output_norm,
             output,

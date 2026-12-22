@@ -9,7 +9,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.rattle_llm.crate.needs use
     gguf-parse_gguf_header-parse_tensors-preserved-goal,
     gguf-parse_gguf_header-validate_spans-preserved-goal
-from Rattle.rattle_llm.specs.LlmSpec use ValidTensorSpan
+from Rattle.rattle_llm.specs.V3Spec use ValidTensorSpanV3
 from native.Decide use dec_lt
 from native.List use get_elem?, length, length-append
 from native.Nat use sub-zero
@@ -96,16 +96,16 @@ gguf-parse_gguf_header-validate_spans-preserved known =
         known.parse_tensors.invariant.3 known.validate_spans.vi known.element-value.value
           (ap (λ xs. get_elem? xs known.validate_spans.vi) (sym known.deref-t.ensures.value)
            ∙ known.element-value.is) in
-    let hspan : ValidTensorSpan known.data_offset.result known.args.total_file_len known.parse_kv.alignment
+    let hspan : ValidTensorSpanV3 known.data_offset.result known.args.total_file_len known.parse_kv.alignment
                   known.element-value.value.rel_offset known.element-value.value.byte_len =
         (known.parse_kv.invariant.2,
          hraw.0,
          omega (known.if-data_offset_u64-file_len.is, known.data_offset.is),
          omega (known.avail.is, known.if-rel_offset-avail.is, known.if-byte_len-avail.is,
                 known.if-data_offset_u64-file_len.is, known.data_offset.is),
-         omega (known.if-file_len-gt17179869184.is)) in
+         omega (known.if-file_len-gt68719476736.is)) in
     let hnew_elem :
-        ValidTensorSpan known.data_offset.result known.args.total_file_len known.parse_kv.alignment
+        ValidTensorSpanV3 known.data_offset.result known.args.total_file_len known.parse_kv.alignment
           known.element-value.value.rel_offset known.element-value.value.byte_len
         × (known.data_offset.result + known.element-value.value.rel_offset
            ≡ known.data_offset.result + known.element-value.value.rel_offset)

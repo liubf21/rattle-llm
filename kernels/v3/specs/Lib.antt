@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Pure AnTT specifications for portable x86-64-v3 (AVX2) integer dot-product micro-kernels.
+
+mod specs where
+pub mod Labels
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from native.Bool use eqb
+from native.List use get_or
+from std.List use List
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+-- Signed byte value in [-128..127] from unsigned byte in [0..255]
+unfoldable pub u8_to_z8 : (b : ℕ) → ℤ
+u8_to_z8 b = cond (eqb (b / 128) 0) (pos b) (pos b -ℤ pos 256)
+
+-- ---- Q4_K sub-block integer dot specs ----
+
+unfoldable pub q4k_dot_lo : (row : List ℕ) (xq : List ℤ) (qs_base x_base n : ℕ) → ℤ
+q4k_dot_lo _ _ _ _ zero = pos 0
+q4k_dot_lo row xq qs_base x_base (suc n) =
+    q4k_dot_lo row xq qs_base x_base n
+    +ℤ pos (get_or row (qs_base + n) 0 % 16) *ℤ get_or xq (x_base + n) (pos 0)
+
+unfoldable pub q4k_dot_hi : (row : List ℕ) (xq : List ℤ) (qs_base x_base n : ℕ) → ℤ
+q4k_dot_hi _ _ _ _ zero = pos 0
+q4k_dot_hi row xq qs_base x_base (suc n) =
+    q4k_dot_hi row xq qs_base x_base n
+    +ℤ pos (get_or row (qs_base + n) 0 / 16) *ℤ get_or xq (x_base + n) (pos 0)
+
+unfoldable pub q4k_subblock_dot : (row : List ℕ) (xq : List ℤ) (s : ℕ) → ℤ
+q4k_subblock_dot row xq s =
+    let b = s / 8 in
+    let g = (s % 8) / 2 in
+    let qs_base = 144 * b + 16 + 32 * g in
+    let x_base = 256 * b + 64 * g in
+    cond (eqb (s % 2) 0)
+      (q4k_dot_lo row xq qs_base x_base 32)
+      (q4k_dot_hi row xq qs_base (x_base + 32) 32)
+
+unfoldable pub Q4kSubblockDotsMatch : (row : List ℕ) (xq : List ℤ) (out : List ℤ) (limit : ℕ) → Type 0
+Q4kSubblockDotsMatch row xq out limit =
+    (s : ℕ) → s < limit → get_or out s (pos 0) ≡ q4k_subblock_dot row xq s
+
+unfoldable pub q4k_subblock_dot_4tok : (row : List ℕ) (xq4 : List ℤ) (dim idx : ℕ) → ℤ
+q4k_subblock_dot_4tok row xq4 dim idx =
+    let s = idx / 4 in
+    let t = idx % 4 in
+    let b = s / 8 in
+    let g = (s % 8) / 2 in
+    let qs_base = 144 * b + 16 + 32 * g in
+    let x_base = t * dim + 256 * b + 64 * g in
+    cond (eqb (s % 2) 0)
+      (q4k_dot_lo row xq4 qs_base x_base 32)
+      (q4k_dot_hi row xq4 qs_base (x_base + 32) 32)
+
+unfoldable pub Q4k4TokDotsMatch : (row : List ℕ) (xq4 : List ℤ) (dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q4k4TokDotsMatch row xq4 dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q4k_subblock_dot_4tok row xq4 dim idx
+
+unfoldable pub q4k_subblock_dot_4row : (w4 : List ℕ) (xq : List ℤ) (row_stride idx : ℕ) → ℤ
+q4k_subblock_dot_4row w4 xq row_stride idx =
+    let s = idx / 4 in
+    let r = idx % 4 in
+    let b = s / 8 in
+    let g = (s % 8) / 2 in
+    let qs_base = r * row_stride + 144 * b + 16 + 32 * g in
+    let x_base = 256 * b + 64 * g in
+    cond (eqb (s % 2) 0)
+      (q4k_dot_lo w4 xq qs_base x_base 32)
+      (q4k_dot_hi w4 xq qs_base (x_base + 32) 32)
+
+unfoldable pub Q4k4RowDotsMatch : (w4 : List ℕ) (xq : List ℤ) (row_stride : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q4k4RowDotsMatch w4 xq row_stride out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q4k_subblock_dot_4row w4 xq row_stride idx
+
+-- ---- Q6_K 16-element sub-block integer dot specs ----
+
+unfoldable pub q6k_u6 : (row : List ℕ) (ql_base qh_base q l : ℕ) → ℕ
+q6k_u6 row ql_base qh_base q l =
+    let ql0 = get_or row (ql_base + l) 0 in
+    let ql1 = get_or row (ql_base + 32 + l) 0 in
+    let qhv = get_or row (qh_base + l) 0 in
+    cond (eqb q 0) ((ql0 % 16) + ((qhv % 4) * 16))
+      (cond (eqb q 1) ((ql1 % 16) + (((qhv / 4) % 4) * 16))
+        (cond (eqb q 2) ((ql0 / 16) + (((qhv / 16) % 4) * 16))
+          ((ql1 / 16) + ((qhv / 64) * 16))))
+
+unfoldable pub q6k_dot16 : (row : List ℕ) (xq : List ℤ) (ql_base qh_base q l_off x_base n : ℕ) → ℤ
+q6k_dot16 _ _ _ _ _ _ _ zero = pos 0
+q6k_dot16 row xq ql_base qh_base q l_off x_base (suc n) =
+    q6k_dot16 row xq ql_base qh_base q l_off x_base n
+    +ℤ (pos (q6k_u6 row ql_base qh_base q (l_off + n)) -ℤ pos 32) *ℤ get_or xq (x_base + n) (pos 0)
+
+unfoldable pub q6k_sub16_dot : (row : List ℕ) (xq : List ℤ) (idx : ℕ) → ℤ
+q6k_sub16_dot row xq idx =
+    let b = idx / 16 in
+    let rem = idx % 16 in
+    let h = rem / 8 in
+    let rem2 = rem % 8 in
+    let q = rem2 / 2 in
+    let p = rem2 % 2 in
+    let ql_base = b * 210 + h * 64 in
+    let qh_base = b * 210 + 128 + h * 32 in
+    let x_base = b * 256 + h * 128 + q * 32 + p * 16 in
+    q6k_dot16 row xq ql_base qh_base q (p * 16) x_base 16
+
+unfoldable pub Q6kSub16DotsMatch : (row : List ℕ) (xq : List ℤ) (out : List ℤ) (limit : ℕ) → Type 0
+Q6kSub16DotsMatch row xq out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q6k_sub16_dot row xq idx
+
+-- ---- Q8_0 direct signed (w_i8 * x_i8) block integer dot specs (NO bias!) ----
+
+unfoldable pub q8_signed_dot : (w : List ℕ) (xq : List ℤ) (w_base x_base n : ℕ) → ℤ
+q8_signed_dot _ _ _ _ zero = pos 0
+q8_signed_dot w xq w_base x_base (suc n) =
+    q8_signed_dot w xq w_base x_base n
+    +ℤ u8_to_z8 (get_or w (w_base + n) 0) *ℤ get_or xq (x_base + n) (pos 0)
+
+unfoldable pub q8_4row_signed_dot : (w4 : List ℕ) (xq : List ℤ) (row_stride idx : ℕ) → ℤ
+q8_4row_signed_dot w4 xq row_stride idx =
+    let b = idx / 4 in
+    let r = idx % 4 in
+    q8_signed_dot w4 xq (r * row_stride + b * 34 + 2) (b * 32) 32
+
+unfoldable pub Q84RowSignedDotsMatch : (w4 : List ℕ) (xq : List ℤ) (row_stride : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q84RowSignedDotsMatch w4 xq row_stride out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q8_4row_signed_dot w4 xq row_stride idx
+
+unfoldable pub q8_4tok_signed_dot : (row : List ℕ) (xq4 : List ℤ) (dim idx : ℕ) → ℤ
+q8_4tok_signed_dot row xq4 dim idx =
+    let b = idx / 4 in
+    let t = idx % 4 in
+    q8_signed_dot row xq4 (b * 34 + 2) (t * dim + b * 32) 32
+
+unfoldable pub Q84TokSignedDotsMatch : (row : List ℕ) (xq4 : List ℤ) (dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q84TokSignedDotsMatch row xq4 dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q8_4tok_signed_dot row xq4 dim idx
+
+-- 4-token Q6_K output layout: out[s * 4 + t] for 16-elem sub-block s (0..16*n_blocks), token t (0..4)
+unfoldable pub q6k_sub16_dot_4tok : (row : List ℕ) (xq4 : List ℤ) (dim idx : ℕ) → ℤ
+q6k_sub16_dot_4tok row xq4 dim idx =
+    let s = idx / 4 in
+    let t = idx % 4 in
+    let b = s / 16 in
+    let rem = s % 16 in
+    let h = rem / 8 in
+    let rem2 = rem % 8 in
+    let q = rem2 / 2 in
+    let p = rem2 % 2 in
+    let ql_base = b * 210 + h * 64 in
+    let qh_base = b * 210 + 128 + h * 32 in
+    let x_base = t * dim + b * 256 + h * 128 + q * 32 + p * 16 in
+    q6k_dot16 row xq4 ql_base qh_base q (p * 16) x_base 16
+
+unfoldable pub Q6k4TokDotsMatch : (row : List ℕ) (xq4 : List ℤ) (dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q6k4TokDotsMatch row xq4 dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q6k_sub16_dot_4tok row xq4 dim idx

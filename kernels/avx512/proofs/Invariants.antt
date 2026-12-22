@@ -1,0 +1,253 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.rattle_kernels_avx512.crate.given {𝓁} use
+    q4k_row_dots_1x_vnni-given, q4k_row_dots_4row_vnni-given, q4k_row_dots_4tok_vnni-given,
+    q6k_row_dots_1x_vnni-given, q8_0_row_dots_4row_vnni-given, q8_0_row_dots_4tok_vnni-given,
+    scale_q4k_1x_total-given, scale_q4k_4row_total-given, scale_q4k_4tok_total-given,
+    scale_q6k_1x_total-given, scale_q8_0_4row_total-given, scale_q8_0_4tok_total-given,
+    vnni_q4k_matvec_rows-given, vnni_q4k_batch_rows-given,
+    vnni_q6k_matvec_rows-given, vnni_q6k_batch_rows-given,
+    vnni_q8_0_matvec_rows4-given, vnni_q8_0_batch_rows4-given
+from Rattle.rattle_kernels_avx512.specs use
+    q4k_dot_hi, q4k_dot_lo, q4k_subblock_dot, q4k_subblock_dot_4row, q4k_subblock_dot_4tok,
+    q6k_dot16, q6k_sub16_dot, q8_4row_dot, q8_4tok_dot, q8_shifted_dot
+from RattleIntegers.Integer use negative, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌≤ℤ◌
+from native.List use get_or, length
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
+
+abbrev pub q4k_row_dots_1x_vnni : q4k_row_dots_1x_vnni-given
+q4k_row_dots_1x_vnni = record {
+  q4k_ref_blocks = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.out.old ≡ now.n_blocks * 8)
+      × ((s : ℕ) → s < now.b * 8 → get_or now.out.old s (pos 0) ≡ q4k_subblock_dot now.row_bytes.now now.xq.now s);
+  q4k_ref_blocks-measure = λ now. now.n_blocks - now.b;
+  q4k_ref_groups = λ now.
+      (now.g ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 8)
+      × ((s : ℕ) → s < now.b * 8 + now.g * 2 → get_or now.out.old s (pos 0) ≡ q4k_subblock_dot now.row_bytes.now now.xq.now s);
+  q4k_ref_groups-measure = λ now. 4 - now.g;
+  q4k_ref_k = λ now.
+      (now.k ≤ 32)
+      × (now.sum_lo ≡ q4k_dot_lo now.row_bytes.now now.xq.now now.qs_base now.x_base now.k)
+      × (now.sum_hi ≡ q4k_dot_hi now.row_bytes.now now.xq.now now.qs_base (now.x_base + 32) now.k)
+      × (negative (15 * 128 * now.k) ≤ℤ now.sum_lo) × (now.sum_lo ≤ℤ pos (15 * 128 * now.k))
+      × (negative (15 * 128 * now.k) ≤ℤ now.sum_hi) × (now.sum_hi ≤ℤ pos (15 * 128 * now.k));
+  q4k_ref_k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub q4k_row_dots_4tok_vnni : q4k_row_dots_4tok_vnni-given
+q4k_row_dots_4tok_vnni = record {
+  q4k4_ref_blocks = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.out.old ≡ now.n_blocks * 32)
+      × ((idx : ℕ) → idx < now.b * 32 → get_or now.out.old idx (pos 0) ≡ q4k_subblock_dot_4tok now.row_bytes.now now.xq_4tok.now now.dim idx);
+  q4k4_ref_blocks-measure = λ now. now.n_blocks - now.b;
+  q4k4_ref_groups = λ now.
+      (now.g ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 32)
+      × ((idx : ℕ) → idx < now.b * 32 + now.g * 8 → get_or now.out.old idx (pos 0) ≡ q4k_subblock_dot_4tok now.row_bytes.now now.xq_4tok.now now.dim idx);
+  q4k4_ref_groups-measure = λ now. 4 - now.g;
+  q4k4_ref_t = λ now.
+      (now.t ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 32)
+      × ((idx : ℕ) → idx < now.b * 32 + now.g * 8 → get_or now.out.old idx (pos 0) ≡ q4k_subblock_dot_4tok now.row_bytes.now now.xq_4tok.now now.dim idx)
+      × ((j : ℕ) → j < now.t → get_or now.out.old (now.b * 32 + now.g * 8 + j) (pos 0) ≡ q4k_subblock_dot_4tok now.row_bytes.now now.xq_4tok.now now.dim (now.b * 32 + now.g * 8 + j))
+      × ((j : ℕ) → j < now.t → get_or now.out.old (now.b * 32 + now.g * 8 + 4 + j) (pos 0) ≡ q4k_subblock_dot_4tok now.row_bytes.now now.xq_4tok.now now.dim (now.b * 32 + now.g * 8 + 4 + j));
+  q4k4_ref_t-measure = λ now. 4 - now.t;
+  q4k4_ref_k = λ now.
+      (now.k ≤ 32)
+      × (now.sum_lo ≡ q4k_dot_lo now.row_bytes.now now.xq_4tok.now now.qs_base now.x_base now.k)
+      × (now.sum_hi ≡ q4k_dot_hi now.row_bytes.now now.xq_4tok.now now.qs_base (now.x_base + 32) now.k)
+      × (negative (15 * 128 * now.k) ≤ℤ now.sum_lo) × (now.sum_lo ≤ℤ pos (15 * 128 * now.k))
+      × (negative (15 * 128 * now.k) ≤ℤ now.sum_hi) × (now.sum_hi ≤ℤ pos (15 * 128 * now.k));
+  q4k4_ref_k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub q8_0_row_dots_4row_vnni : q8_0_row_dots_4row_vnni-given
+q8_0_row_dots_4row_vnni = record {
+  q84r_ref_b = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.out.old ≡ now.n_blocks * 4)
+      × ((idx : ℕ) → idx < now.b * 4 → get_or now.out.old idx (pos 0) ≡ q8_4row_dot now.w_4rows.now now.xq.now now.row_stride idx);
+  q84r_ref_b-measure = λ now. now.n_blocks - now.b;
+  q84r_ref_r = λ now.
+      (now.r ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 4)
+      × ((idx : ℕ) → idx < now.b * 4 + now.r → get_or now.out.old idx (pos 0) ≡ q8_4row_dot now.w_4rows.now now.xq.now now.row_stride idx);
+  q84r_ref_r-measure = λ now. 4 - now.r;
+  q84r_ref_k = λ now.
+      (now.k ≤ 32)
+      × (now.sum ≡ q8_shifted_dot now.w_4rows.now now.xq.now now.w_base now.x_base now.k)
+      × (negative (255 * 128 * now.k) ≤ℤ now.sum) × (now.sum ≤ℤ pos (255 * 128 * now.k));
+  q84r_ref_k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub q8_0_row_dots_4tok_vnni : q8_0_row_dots_4tok_vnni-given
+q8_0_row_dots_4tok_vnni = record {
+  q84t_ref_b = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.out.old ≡ now.n_blocks * 4)
+      × ((idx : ℕ) → idx < now.b * 4 → get_or now.out.old idx (pos 0) ≡ q8_4tok_dot now.row_bytes.now now.xq_4tok.now now.dim idx);
+  q84t_ref_b-measure = λ now. now.n_blocks - now.b;
+  q84t_ref_t = λ now.
+      (now.t ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 4)
+      × ((idx : ℕ) → idx < now.b * 4 + now.t → get_or now.out.old idx (pos 0) ≡ q8_4tok_dot now.row_bytes.now now.xq_4tok.now now.dim idx);
+  q84t_ref_t-measure = λ now. 4 - now.t;
+  q84t_ref_k = λ now.
+      (now.k ≤ 32)
+      × (now.sum ≡ q8_shifted_dot now.row_bytes.now now.xq_4tok.now now.w_base now.x_base now.k)
+      × (negative (255 * 128 * now.k) ≤ℤ now.sum) × (now.sum ≤ℤ pos (255 * 128 * now.k));
+  q84t_ref_k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub q4k_row_dots_4row_vnni : q4k_row_dots_4row_vnni-given
+q4k_row_dots_4row_vnni = record {
+  q4k4r_ref_blocks = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.out.old ≡ now.n_blocks * 32)
+      × ((idx : ℕ) → idx < now.b * 32 → get_or now.out.old idx (pos 0) ≡ q4k_subblock_dot_4row now.w_4rows.now now.xq.now now.row_stride idx);
+  q4k4r_ref_blocks-measure = λ now. now.n_blocks - now.b;
+  q4k4r_ref_groups = λ now.
+      (now.g ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 32)
+      × ((idx : ℕ) → idx < now.b * 32 + now.g * 8 → get_or now.out.old idx (pos 0) ≡ q4k_subblock_dot_4row now.w_4rows.now now.xq.now now.row_stride idx);
+  q4k4r_ref_groups-measure = λ now. 4 - now.g;
+  q4k4r_ref_r = λ now.
+      (now.r ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 32)
+      × ((idx : ℕ) → idx < now.b * 32 + now.g * 8 → get_or now.out.old idx (pos 0) ≡ q4k_subblock_dot_4row now.w_4rows.now now.xq.now now.row_stride idx)
+      × ((j : ℕ) → j < now.r → get_or now.out.old (now.b * 32 + now.g * 8 + j) (pos 0) ≡ q4k_subblock_dot_4row now.w_4rows.now now.xq.now now.row_stride (now.b * 32 + now.g * 8 + j))
+      × ((j : ℕ) → j < now.r → get_or now.out.old (now.b * 32 + now.g * 8 + 4 + j) (pos 0) ≡ q4k_subblock_dot_4row now.w_4rows.now now.xq.now now.row_stride (now.b * 32 + now.g * 8 + 4 + j));
+  q4k4r_ref_r-measure = λ now. 4 - now.r;
+  q4k4r_ref_k = λ now.
+      (now.k ≤ 32)
+      × (now.sum_lo ≡ q4k_dot_lo now.w_4rows.now now.xq.now now.qs_base now.x_base now.k)
+      × (now.sum_hi ≡ q4k_dot_hi now.w_4rows.now now.xq.now now.qs_base (now.x_base + 32) now.k)
+      × (negative (15 * 128 * now.k) ≤ℤ now.sum_lo) × (now.sum_lo ≤ℤ pos (15 * 128 * now.k))
+      × (negative (15 * 128 * now.k) ≤ℤ now.sum_hi) × (now.sum_hi ≤ℤ pos (15 * 128 * now.k));
+  q4k4r_ref_k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub q6k_row_dots_1x_vnni : q6k_row_dots_1x_vnni-given
+q6k_row_dots_1x_vnni = record {
+  q6k_ref_blocks = λ now.
+      (now.b ≤ now.n_blocks)
+      × (length now.out.old ≡ now.n_blocks * 16)
+      × ((idx : ℕ) → idx < now.b * 16 → get_or now.out.old idx (pos 0) ≡ q6k_sub16_dot now.row_bytes.now now.xq.now idx);
+  q6k_ref_blocks-measure = λ now. now.n_blocks - now.b;
+  q6k_ref_halves = λ now.
+      (now.h ≤ 2)
+      × (length now.out.old ≡ now.n_blocks * 16)
+      × ((idx : ℕ) → idx < now.b * 16 + now.h * 8 → get_or now.out.old idx (pos 0) ≡ q6k_sub16_dot now.row_bytes.now now.xq.now idx);
+  q6k_ref_halves-measure = λ now. 2 - now.h;
+  q6k_ref_q = λ now.
+      (now.q ≤ 4)
+      × (length now.out.old ≡ now.n_blocks * 16)
+      × ((idx : ℕ) → idx < now.b * 16 + now.h * 8 + now.q * 2 → get_or now.out.old idx (pos 0) ≡ q6k_sub16_dot now.row_bytes.now now.xq.now idx);
+  q6k_ref_q-measure = λ now. 4 - now.q;
+  q6k_ref_p = λ now.
+      (now.p ≤ 2)
+      × (length now.out.old ≡ now.n_blocks * 16)
+      × ((idx : ℕ) → idx < now.b * 16 + now.h * 8 + now.q * 2 + now.p → get_or now.out.old idx (pos 0) ≡ q6k_sub16_dot now.row_bytes.now now.xq.now idx);
+  q6k_ref_p-measure = λ now. 2 - now.p;
+  q6k_ref_k = λ now.
+      (now.k ≤ 16)
+      × (now.sum ≡ q6k_dot16 now.row_bytes.now now.xq.now now.ql_base now.qh_base now.q now.l_off now.x_base now.k)
+      × (negative (4096 * now.k) ≤ℤ now.sum) × (now.sum ≤ℤ pos (4096 * now.k));
+  q6k_ref_k-measure = λ now. 16 - now.k;
+}
+
+abbrev pub scale_q4k_1x_total : scale_q4k_1x_total-given
+scale_q4k_1x_total = record {
+  lb = λ now. now.b ≤ now.n_blocks;
+  lb-measure = λ now. now.n_blocks - now.b;
+  lg = λ now. now.g ≤ 4;
+  lg-measure = λ now. 4 - now.g;
+}
+
+abbrev pub scale_q4k_4row_total : scale_q4k_4row_total-given
+scale_q4k_4row_total = record {
+  lb = λ now. now.b ≤ now.n_blocks;
+  lb-measure = λ now. now.n_blocks - now.b;
+  lg = λ now. now.g ≤ 4;
+  lg-measure = λ now. 4 - now.g;
+}
+
+abbrev pub scale_q4k_4tok_total : scale_q4k_4tok_total-given
+scale_q4k_4tok_total = record {
+  lb = λ now. now.b ≤ now.n_blocks;
+  lb-measure = λ now. now.n_blocks - now.b;
+  lg = λ now. now.g ≤ 4;
+  lg-measure = λ now. 4 - now.g;
+}
+
+abbrev pub scale_q6k_1x_total : scale_q6k_1x_total-given
+scale_q6k_1x_total = record {
+  lb = λ now. now.b ≤ now.n_blocks;
+  lb-measure = λ now. now.n_blocks - now.b;
+  lh = λ now. now.h ≤ 2;
+  lh-measure = λ now. 2 - now.h;
+  lp = λ now. now.p ≤ 2;
+  lp-measure = λ now. 2 - now.p;
+}
+
+abbrev pub scale_q8_0_4row_total : scale_q8_0_4row_total-given
+scale_q8_0_4row_total = record {
+  lb = λ now. now.b ≤ now.n_blocks;
+  lb-measure = λ now. now.n_blocks - now.b;
+}
+
+abbrev pub scale_q8_0_4tok_total : scale_q8_0_4tok_total-given
+scale_q8_0_4tok_total = record {
+  lb = λ now. now.b ≤ now.n_blocks;
+  lb-measure = λ now. now.n_blocks - now.b;
+}
+
+abbrev pub vnni_q4k_matvec_rows : vnni_q4k_matvec_rows-given
+vnni_q4k_matvec_rows = record {
+  r4 = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (length now.out.old ≡ now.rows) × (now.nb * 32 ≤ length now.dots.old);
+  r4-measure = λ now. now.rows - now.i;
+  r1 = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (length now.out.old ≡ now.rows) × (now.nb * 32 ≤ length now.dots.old);
+  r1-measure = λ now. now.rows - now.i;
+}
+
+abbrev pub vnni_q4k_batch_rows : vnni_q4k_batch_rows-given
+vnni_q4k_batch_rows = record {
+  li = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (now.out_row ≤ length now.out.old) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 32 ≤ length now.dots.old);
+  li-measure = λ now. now.rows - now.i;
+  t4 = λ now. (now.tok ≤ now.batch_len) × (now.xq_off ≤ length now.x_quants.now) × (now.xs_off ≤ length now.x_scales.now) × (now.xs_off ≤ length now.x_bsums.now) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 32 ≤ length now.dots.old);
+  t4-measure = λ now. now.batch_len - now.tok;
+  t1 = λ now. (now.tok ≤ now.batch_len) × (now.xq_off ≤ length now.x_quants.now) × (now.xs_off ≤ length now.x_scales.now) × (now.xs_off ≤ length now.x_bsums.now) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 32 ≤ length now.dots.old);
+  t1-measure = λ now. now.batch_len - now.tok;
+}
+
+abbrev pub vnni_q6k_matvec_rows : vnni_q6k_matvec_rows-given
+vnni_q6k_matvec_rows = record {
+  li = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (length now.out.old ≡ now.rows) × (now.nb * 16 ≤ length now.dots.old);
+  li-measure = λ now. now.rows - now.i;
+}
+
+abbrev pub vnni_q6k_batch_rows : vnni_q6k_batch_rows-given
+vnni_q6k_batch_rows = record {
+  li = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (now.out_row ≤ length now.out.old) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 16 ≤ length now.dots.old);
+  li-measure = λ now. now.rows - now.i;
+  lt = λ now. (now.tok ≤ now.batch_len) × (now.xq_off ≤ length now.x_quants.now) × (now.xs_off ≤ length now.x_scales.now) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 16 ≤ length now.dots.old);
+  lt-measure = λ now. now.batch_len - now.tok;
+}
+
+abbrev pub vnni_q8_0_matvec_rows4 : vnni_q8_0_matvec_rows4-given
+vnni_q8_0_matvec_rows4 = record {
+  r4 = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (length now.out.old ≡ now.rows) × (now.nb * 4 ≤ length now.dots.old);
+  r4-measure = λ now. now.rows - now.i;
+}
+
+abbrev pub vnni_q8_0_batch_rows4 : vnni_q8_0_batch_rows4-given
+vnni_q8_0_batch_rows4 = record {
+  li = λ now. (now.i ≤ now.rows) × (now.w_off ≤ length now.tensor_bytes.now) × (now.out_row ≤ length now.out.old) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 4 ≤ length now.dots.old);
+  li-measure = λ now. now.rows - now.i;
+  t4 = λ now. (now.tok ≤ now.batch_len) × (now.xq_off ≤ length now.x_quants.now) × (now.xs_off ≤ length now.x_scales.now) × (now.xs_off ≤ length now.x_bsums.now) × (length now.out.old ≡ now.rows * now.batch_len) × (now.nb * 4 ≤ length now.dots.old);
+  t4-measure = λ now. now.batch_len - now.tok;
+}

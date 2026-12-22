@@ -7,6 +7,7 @@ rattle_library(
     srcs = ["src/lib.rt"],
     deps = [
         "//:rattle_llm",
+        "//kernels/v3:rattle_kernels_v3",
         "@rattle//library/std",
     ],
 )
@@ -35,4 +36,33 @@ cli_py_test(
     cli = "//:rattle_llm_cli",
     script = "verify_cli_regressions.py",
     size = "small",
+)
+
+rattle_library(
+    name = "conformance_avx512",
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    root = "src/avx512_test.rt",
+    srcs = ["src/avx512_test.rt"],
+    specs = [],
+    proofs = ["proofs/Lib.antt"],
+    deps = [
+        "//:rattle_llm",
+        "//kernels/avx512:rattle_kernels_avx512",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "conformance_avx512_test",
+    crate = ":conformance_avx512",
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    tags = ["manual"],
+)
+
+cli_py_test(
+    name = "cli_regression_test_avx512",
+    cli = "//:rattle_llm_cli_avx512",
+    script = "verify_cli_regressions.py",
+    size = "small",
+    tags = ["manual"],
 )

@@ -30,11 +30,11 @@ jobs:
           python3 - << 'EOF'
           import os, re, sys
           pat = re.compile(
-              r'\b(unsafe|admit|sorry|axioms?|unproved|trust_me|unchecked)\b'
+              r'\b(unsafe|assume|admit|sorry|axioms?|unproved|trust_me|unchecked)\b'
               r'|#\[partial\]'
               r'|\bproved\s*=\s*False\b'
           )
-          roots = ["src", "specs", "proofs", "smoke", "tests", "BUILD.bazel", "MODULE.bazel"]
+          roots = ["src", "kernels", "specs", "proofs", "smoke", "tests", "BUILD.bazel", "MODULE.bazel"]
           hits = []
           def strip_comment(path, line):
               if path.endswith(".rt"):
@@ -118,8 +118,24 @@ jobs:
             exit 1
           fi
 
-      - name: Run all test targets
+      - name: Run default portable x86-64-v3 test targets
         run: bazel test //... --nocache_test_results --test_output=errors
+
+      - name: Run opt-in AVX-512 VNNI test targets (manual; when host CPU supports x86-64-v4+vbmi2+vnni+vpopcntdq)
+        run: |
+          FLAGS="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+          ok=1
+          for f in avx512f avx512cd avx512bw avx512dq avx512vl avx512vbmi avx512_vbmi2 avx512_vnni avx512_vpopcntdq; do
+            case " $FLAGS " in
+              *" $f "*) ;;
+              *) ok=0 ;;
+            esac
+          done
+          if [ "$ok" -eq 1 ]; then
+            bazel test //tests:conformance_avx512_test //tests:cli_regression_test_avx512 --nocache_test_results --test_output=errors
+          else
+            echo "Skipping manual AVX-512 VNNI test targets: host CPU lacks x86-64-v4+vbmi2+vnni+vpopcntdq"
+          fi
 
       - name: Smoke-test static-PIE CLI malformed GGUF bomb rejection under 320 MiB RLIMIT_AS
         run: |

@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Opt-in AVX-512 VNNI micro-kernel parity tests (for hosts with avx512_vnni).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+#[test]
+fn test_avx512_vnni_microkernels_parity_non_multiples() {
+    use rattle_kernels_avx512::{
+        vnni_q4k_batch_rows, vnni_q4k_matvec_rows, vnni_q6k_batch_rows, vnni_q6k_matvec_rows,
+        vnni_q8_0_batch_rows4, vnni_q8_0_matvec_rows4,
+    };
+    use rattle_llm::model::TensorRef;
+    use rattle_llm::ops_fast::{
+        batch_matmul_tensor_slice_rows_preq, build_f16_lut, checked_quantize_q8_bsums, matmul_tensor_slice_rows_preq,
+    };
+    use rattle_llm::{GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
+
+    let f16_lut = build_f16_lut();
+    let n_rows: usize = 7;
+    let n_cols: usize = 512;
+    let nb256 = n_cols / 256;
+    let nb32 = n_cols / 32;
+
+    let mut w_q4k = vec![0u8; n_rows * nb256 * 144];
+    for r in 0..n_rows {
+        for b in 0..nb256 {
+            let base = (r * nb256 + b) * 144;
+            let d_bits: u16 = if (r + b) % 2 == 0 { 0x3400 } else { 0x3800 };
+            let dm_bits: u16 = if (r + b) % 3 == 0 { 0x3000 } else { 0x2C00 };
+            w_q4k[base] = (d_bits & 0xFF) as u8;
+            w_q4k[base + 1] = (d_bits >> 8) as u8;
+            w_q4k[base + 2] = (dm_bits & 0xFF) as u8;
+            w_q4k[base + 3] = (dm_bits >> 8) as u8;
+            for k in 4..144 {
+                w_q4k[base + k] = (((r * 37 + b * 19 + k * 53 + 11) % 251) as u8);
+            }
+        }
+    }
+
+    let mut w_q6k = vec![0u8; n_rows * nb256 * 210];
+    for r in 0..n_rows {
+        for b in 0..nb256 {
+            let base = (r * nb256 + b) * 210;
+            for k in 0..208 {
+                w_q6k[base + k] = (((r * 41 + b * 23 + k * 29 + 7) % 251) as u8);
+            }
+            let d_bits: u16 = if (r + b) % 2 == 0 { 0x3400 } else { 0x3000 };
+            w_q6k[base + 208] = (d_bits & 0xFF) as u8;
+            w_q6k[base + 209] = (d_bits >> 8) as u8;
+        }
+    }
+
+    let mut w_q8 = vec![0u8; n_rows * nb32 * 34];
+    for r in 0..n_rows {
+        for b in 0..nb32 {
+            let base = (r * nb32 + b) * 34;
+            let d_bits: u16 = if (r + b) % 2 == 0 { 0x3000 } else { 0x2C00 };
+            w_q8[base] = (d_bits & 0xFF) as u8;
+            w_q8[base + 1] = (d_bits >> 8) as u8;
+            for k in 2..34 {
+                w_q8[base + k] = (((r * 31 + b * 17 + k * 71 + 5) % 256) as u8);
+            }
+        }
+    }
+
+    let max_b: usize = 13;
+    let mut x_f32_all = vec![0.0f32; max_b * n_cols];
+    let mut x_scales_all = vec![0.0f32; max_b * nb32];
+    let mut x_quants_all = vec![0i8; max_b * n_cols];
+    let mut x_bsums_all = vec![0i32; max_b * nb32];
+    for t in 0..max_b {
+        for c in 0..n_cols {
+            let v = ((((t * 97 + c * 13 + 3) % 199) as i32) - 99) as f32 * 0.015;
+            x_f32_all[t * n_cols + c] = v;
+        }
+        assert!(checked_quantize_q8_bsums(
+            &x_f32_all[t * n_cols..(t + 1) * n_cols],
+            &mut x_scales_all[t * nb32..(t + 1) * nb32],
+            &mut x_quants_all[t * n_cols..(t + 1) * n_cols],
+            &mut x_bsums_all[t * nb32..(t + 1) * nb32],
+        ));
+    }
+
+    let t_q4 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 144, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q4_K };
+    let t_q6 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 210, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q6_K };
+    let t_q8 = TensorRef { abs_offset: 0, byte_len: 7 * 16 * 34, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q8_0 };
+    let mut dots = vec![0i32; nb256 * 64 + nb32 * 4];
+
+    let row_ranges: [(usize, usize); 4] = [(0, 1), (1, 4), (2, 7), (0, 7)];
+    for &(rs, re) in row_ranges.iter() {
+        let rows = re - rs;
+        let mut out_a = vec![0.0f32; rows];
+        let mut out_ref = vec![0.0f32; rows];
+
+        assert!(vnni_q4k_matvec_rows(
+            &w_q4k, rs, re, n_cols,
+            &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut dots, &mut out_a,
+        ));
+        assert!(matmul_tensor_slice_rows_preq(
+            &w_q4k, t_q4, rs, re,
+            &x_f32_all[..n_cols], &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows {
+            assert!((out_a[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "vnni q4k matvec mismatch row {}", i);
+        }
+
+        assert!(vnni_q6k_matvec_rows(
+            &w_q6k, rs, re, n_cols,
+            &x_scales_all[..nb32], &x_quants_all[..n_cols],
+            &f16_lut, &mut dots, &mut out_a,
+        ));
+        assert!(matmul_tensor_slice_rows_preq(
+            &w_q6k, t_q6, rs, re,
+            &x_f32_all[..n_cols], &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows {
+            assert!((out_a[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "vnni q6k matvec mismatch row {}", i);
+        }
+
+        let done_q8 = vnni_q8_0_matvec_rows4(
+            &w_q8, rs, re, n_cols,
+            &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut dots, &mut out_a,
+        );
+        assert_eq!(done_q8, (rows / 4) * 4);
+        assert!(matmul_tensor_slice_rows_preq(
+            &w_q8, t_q8, rs, re,
+            &x_f32_all[..n_cols], &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..done_q8 {
+            assert!((out_a[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "vnni q8 matvec mismatch row {}", i);
+        }
+    }
+
+    let batch_sizes: [usize; 5] = [1, 3, 5, 9, 13];
+    for &bl in batch_sizes.iter() {
+        let rs: usize = 1;
+        let re: usize = 6;
+        let rows = re - rs;
+        let mut out_a = vec![0.0f32; rows * bl];
+        let mut out_ref = vec![0.0f32; rows * bl];
+
+        assert!(vnni_q4k_batch_rows(
+            &w_q4k, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut dots, &mut out_a,
+        ));
+        assert!(batch_matmul_tensor_slice_rows_preq(
+            &w_q4k, t_q4, rs, re, bl,
+            &x_f32_all[..bl * n_cols], &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows * bl {
+            assert!((out_a[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "vnni q4k batch({}) mismatch idx {}", bl, i);
+        }
+
+        assert!(vnni_q6k_batch_rows(
+            &w_q6k, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols],
+            &f16_lut, &mut dots, &mut out_a,
+        ));
+        assert!(batch_matmul_tensor_slice_rows_preq(
+            &w_q6k, t_q6, rs, re, bl,
+            &x_f32_all[..bl * n_cols], &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows * bl {
+            assert!((out_a[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "vnni q6k batch({}) mismatch idx {}", bl, i);
+        }
+
+        let tok_done = vnni_q8_0_batch_rows4(
+            &w_q8, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut dots, &mut out_a,
+        );
+        assert_eq!(tok_done, (bl / 4) * 4);
+        assert!(batch_matmul_tensor_slice_rows_preq(
+            &w_q8, t_q8, rs, re, bl,
+            &x_f32_all[..bl * n_cols], &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for r in 0..rows {
+            for t in 0..tok_done {
+                let idx = r * bl + t;
+                assert!((out_a[idx] - out_ref[idx]).abs() <= 1e-4 + 1e-5 * out_ref[idx].abs(), "vnni q8 batch({}) mismatch r={} t={}", bl, r, t);
+            }
+        }
+    }
+}

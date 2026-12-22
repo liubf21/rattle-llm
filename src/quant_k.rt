@@ -229,19 +229,13 @@ fn dot_nibble_pair_i16_simd(qs32: &[u8], x_lo: &[i8], x_hi: &[i8]) -> (i32, i32)
     let lo1 = q1 & mask;
     let xl0 = Simd::<i8, 16>::from_slice(&x_lo[0..16]).cast::<i16>();
     let xl1 = Simd::<i8, 16>::from_slice(&x_lo[16..32]).cast::<i16>();
-    let plo = (lo0 * xl0 + lo1 * xl1).to_array();
-    let d_lo = (Simd::<i16, 8>::from_slice(&plo[0..8]).cast::<i32>()
-        + Simd::<i16, 8>::from_slice(&plo[8..16]).cast::<i32>())
-    .reduce_sum();
+    let d_lo = (lo0 * xl0 + lo1 * xl1).cast::<i32>().reduce_sum();
 
     let hi0 = q0 >> sh4;
     let hi1 = q1 >> sh4;
     let xh0 = Simd::<i8, 16>::from_slice(&x_hi[0..16]).cast::<i16>();
     let xh1 = Simd::<i8, 16>::from_slice(&x_hi[16..32]).cast::<i16>();
-    let phi = (hi0 * xh0 + hi1 * xh1).to_array();
-    let d_hi = (Simd::<i16, 8>::from_slice(&phi[0..8]).cast::<i32>()
-        + Simd::<i16, 8>::from_slice(&phi[8..16]).cast::<i32>())
-    .reduce_sum();
+    let d_hi = (hi0 * xh0 + hi1 * xh1).cast::<i32>().reduce_sum();
 
     (d_lo, d_hi)
 }
@@ -422,10 +416,7 @@ pub fn q6_k_matvec_ref(
 
 #[inline]
 fn dot_16_i16_to_i32(a: Simd<i16, 16>, b: Simd<i16, 16>) -> i32 {
-    let p = (a * b).to_array();
-    (Simd::<i16, 8>::from_slice(&p[0..8]).cast::<i32>()
-        + Simd::<i16, 8>::from_slice(&p[8..16]).cast::<i32>())
-    .reduce_sum()
+    (a * b).cast::<i32>().reduce_sum()
 }
 
 /// Fast Q6_K x Q8_0 SIMD dot product.
@@ -516,8 +507,689 @@ pub fn dot_q6_k_q8_0_simd(
 }
 
 // ============================================================================
-// 3. Proved Row-Range & Batched Prefill Kernels (Pool & GEMM Building Blocks)
+// 3. Register-Blocked Multi-Row Decode & 8-Token / 4-Token Batched Micro-Kernels
 // ============================================================================
+
+/// Proved batch matrix slice addressing tied directly to `specs.batch_slice_start`.
+#[inline]
+pub fn batch_slice_index(t: usize, batch_len: usize, width: usize, total_len: usize) -> usize
+    requires {
+        (t < batch_len)
+        × (total_len ≡ specs.batch_slice_start batch_len width)
+    }
+    ensures {
+        (result ≡ specs.batch_slice_start t width)
+        × (result + width ≤ total_len)
+    }
+{
+    t * width
+}
+
+#[inline]
+pub fn slice_matrix_row<'a>(data: &'a [u8], row: usize, n_rows: usize, row_stride: usize) -> &'a [u8]
+    requires { (row < n_rows) × (length data.now ≡ n_rows * row_stride) }
+    ensures { length result.now ≡ row_stride }
+{
+    let off = batch_slice_index(row, n_rows, row_stride, data.len());
+    &data[off..off + row_stride]
+}
+
+#[inline]
+fn slice_batch_i8<'a>(data: &'a [i8], tok: usize, batch_len: usize, width: usize) -> &'a [i8]
+    requires { (tok < batch_len) × (length data.now ≡ specs.batch_slice_start batch_len width) }
+    ensures { length result.now ≡ width }
+{
+    let off = batch_slice_index(tok, batch_len, width, data.len());
+    &data[off..off + width]
+}
+
+#[inline]
+fn slice_batch_f32<'a>(data: &'a [f32], tok: usize, batch_len: usize, width: usize) -> &'a [f32]
+    requires { (tok < batch_len) × (length data.now ≡ specs.batch_slice_start batch_len width) }
+    ensures { length result.now ≡ width }
+{
+    let off = batch_slice_index(tok, batch_len, width, data.len());
+    &data[off..off + width]
+}
+
+#[inline]
+fn slice_batch_i32<'a>(data: &'a [i32], tok: usize, batch_len: usize, width: usize) -> &'a [i32]
+    requires { (tok < batch_len) × (length data.now ≡ specs.batch_slice_start batch_len width) }
+    ensures { length result.now ≡ width }
+{
+    let off = batch_slice_index(tok, batch_len, width, data.len());
+    &data[off..off + width]
+}
+
+#[inline]
+fn dot_32_i16_at(a0: Simd<i16, 16>, a1: Simd<i16, 16>, x: &[i8], off: usize) -> i32
+    requires { off + 32 ≤ length x.now }
+{
+    let x0 = Simd::<i8, 16>::from_slice(&x[off..off + 16]).cast::<i16>();
+    let x1 = Simd::<i8, 16>::from_slice(&x[off + 16..off + 32]).cast::<i16>();
+    (a0 * x0 + a1 * x1).cast::<i32>().reduce_sum()
+}
+
+#[inline]
+fn dot_32_i16_4tok(
+    a0: Simd<i16, 16>,
+    a1: Simd<i16, 16>,
+    x0: &[i8],
+    x1: &[i8],
+    x2: &[i8],
+    x3: &[i8],
+    off: usize,
+) -> Simd<f32, 4>
+    requires {
+        (off + 32 ≤ length x0.now)
+        × (off + 32 ≤ length x1.now)
+        × (off + 32 ≤ length x2.now)
+        × (off + 32 ≤ length x3.now)
+    }
+{
+    Simd::<i32, 4>::from_array([
+        dot_32_i16_at(a0, a1, x0, off),
+        dot_32_i16_at(a0, a1, x1, off),
+        dot_32_i16_at(a0, a1, x2, off),
+        dot_32_i16_at(a0, a1, x3, off),
+    ]).cast::<f32>()
+}
+
+#[inline]
+fn dot_16_i16_at(a: Simd<i16, 16>, x: &[i8], off: usize) -> i32
+    requires { off + 16 ≤ length x.now }
+{
+    let xv = Simd::<i8, 16>::from_slice(&x[off..off + 16]).cast::<i16>();
+    (a * xv).cast::<i32>().reduce_sum()
+}
+
+#[inline]
+fn dot_16_i16_4tok(
+    a: Simd<i16, 16>,
+    x0: &[i8],
+    x1: &[i8],
+    x2: &[i8],
+    x3: &[i8],
+    off: usize,
+) -> Simd<f32, 4>
+    requires {
+        (off + 16 ≤ length x0.now)
+        × (off + 16 ≤ length x1.now)
+        × (off + 16 ≤ length x2.now)
+        × (off + 16 ≤ length x3.now)
+    }
+{
+    Simd::<i32, 4>::from_array([
+        dot_16_i16_at(a, x0, off),
+        dot_16_i16_at(a, x1, off),
+        dot_16_i16_at(a, x2, off),
+        dot_16_i16_at(a, x3, off),
+    ]).cast::<f32>()
+}
+
+#[inline]
+fn q4k_group_row_contrib(
+    row: &[u8],
+    base: usize,
+    g: usize,
+    xl0: Simd<i16, 16>,
+    xl1: Simd<i16, 16>,
+    xh0: Simd<i16, 16>,
+    xh1: Simd<i16, 16>,
+    xs0: MaybeNan<f32>,
+    xs1: MaybeNan<f32>,
+    bs0: i32,
+    bs1: i32,
+) -> (f32, f32)
+    requires { (g < 4) × (base + 144 ≤ length row.now) }
+{
+    let is0 = g * 2;
+    let is1 = is0 + 1;
+    let sc_s = &row[base + 4..base + 16];
+    let (sc0, m0) = decode_q4_k_scale_min(sc_s, is0);
+    let (sc1, m1) = decode_q4_k_scale_min(sc_s, is1);
+    let qs_base = base + 16 + g * 32;
+    let mask = Simd::<i16, 16>::splat(0x0F);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let q0 = Simd::<u8, 16>::from_slice(&row[qs_base..qs_base + 16]).cast::<i16>();
+    let q1 = Simd::<u8, 16>::from_slice(&row[qs_base + 16..qs_base + 32]).cast::<i16>();
+    let d0 = ((q0 & mask) * xl0 + (q1 & mask) * xl1).cast::<i32>().reduce_sum();
+    let d1 = ((q0 >> sh4) * xh0 + (q1 >> sh4) * xh1).cast::<i32>().reduce_sum();
+    let dp = xs0 * i32_to_mn32(sc0) * i32_to_mn32(d0) + xs1 * i32_to_mn32(sc1) * i32_to_mn32(d1);
+    let dm = xs0 * i32_to_mn32(m0) * i32_to_mn32(bs0) + xs1 * i32_to_mn32(m1) * i32_to_mn32(bs1);
+    (to_f32(dp), to_f32(dm))
+}
+
+/// Decode 4-row activation-reuse micro-kernel for Q4_K x Q8_0.
+/// Loads each 64-element quantized activation group ONCE into SIMD registers and
+/// dots against 4 adjacent Q4_K weight rows simultaneously.
+#[inline]
+pub fn dot_q4_k_q8_0_4row_simd(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+) -> [f32; 4]
+    requires {
+        (length x_quants.now % 256 ≡ 0)
+        × (length x_scales.now ≡ length x_quants.now / 32)
+        × (length x_bsums.now ≡ length x_quants.now / 32)
+        × (length r0.now ≡ specs.q4_k_row_bytes (length x_quants.now))
+        × (length r1.now ≡ specs.q4_k_row_bytes (length x_quants.now))
+        × (length r2.now ≡ specs.q4_k_row_bytes (length x_quants.now))
+        × (length r3.now ≡ specs.q4_k_row_bytes (length x_quants.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = x_quants.len() / 256;
+    let mut total = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'q4k_4r_blocks: while b < n_blocks {
+        let base = b * 144;
+        let d_v = Simd::<f32, 4>::from_array([
+            f16_lut[(r0[base] as usize) | ((r0[base + 1] as usize) << 8)],
+            f16_lut[(r1[base] as usize) | ((r1[base + 1] as usize) << 8)],
+            f16_lut[(r2[base] as usize) | ((r2[base + 1] as usize) << 8)],
+            f16_lut[(r3[base] as usize) | ((r3[base + 1] as usize) << 8)],
+        ]);
+        let dmin_v = Simd::<f32, 4>::from_array([
+            f16_lut[(r0[base + 2] as usize) | ((r0[base + 3] as usize) << 8)],
+            f16_lut[(r1[base + 2] as usize) | ((r1[base + 3] as usize) << 8)],
+            f16_lut[(r2[base + 2] as usize) | ((r2[base + 3] as usize) << 8)],
+            f16_lut[(r3[base + 2] as usize) | ((r3[base + 3] as usize) << 8)],
+        ]);
+        let mut sum_pos = Simd::<f32, 4>::splat(0.0f32);
+        let mut sum_min = Simd::<f32, 4>::splat(0.0f32);
+        let mut g: usize = 0;
+        'q4k_4r_groups: while g < 4 {
+            let x_base = b * 256 + g * 64;
+            let xl0 = Simd::<i8, 16>::from_slice(&x_quants[x_base..x_base + 16]).cast::<i16>();
+            let xl1 = Simd::<i8, 16>::from_slice(&x_quants[x_base + 16..x_base + 32]).cast::<i16>();
+            let xh0 = Simd::<i8, 16>::from_slice(&x_quants[x_base + 32..x_base + 48]).cast::<i16>();
+            let xh1 = Simd::<i8, 16>::from_slice(&x_quants[x_base + 48..x_base + 64]).cast::<i16>();
+            let sb0 = b * 8 + g * 2;
+            let sb1 = sb0 + 1;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb0]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb1]);
+            let bs0 = x_bsums[sb0];
+            let bs1 = x_bsums[sb1];
+            let (p0, m0) = q4k_group_row_contrib(r0, base, g, xl0, xl1, xh0, xh1, xs0, xs1, bs0, bs1);
+            let (p1, m1) = q4k_group_row_contrib(r1, base, g, xl0, xl1, xh0, xh1, xs0, xs1, bs0, bs1);
+            let (p2, m2) = q4k_group_row_contrib(r2, base, g, xl0, xl1, xh0, xh1, xs0, xs1, bs0, bs1);
+            let (p3, m3) = q4k_group_row_contrib(r3, base, g, xl0, xl1, xh0, xh1, xs0, xs1, bs0, bs1);
+            sum_pos = sum_pos + Simd::<f32, 4>::from_array([p0, p1, p2, p3]);
+            sum_min = sum_min + Simd::<f32, 4>::from_array([m0, m1, m2, m3]);
+            g += 1;
+        }
+        total = total + d_v * sum_pos - dmin_v * sum_min;
+        b += 1;
+    }
+    total.to_array()
+}
+
+/// Batched Prefill 4-token weight-reuse micro-kernel for Q4_K x Q8_0.
+/// Unpacks each 256-element Q4_K super-block ONCE and dots against 4 tokens simultaneously.
+#[inline]
+pub fn dot_q4_k_q8_0_4tok_simd(
+    row_bytes: &[u8],
+    xs0: &[f32], xs1: &[f32], xs2: &[f32], xs3: &[f32],
+    xq0: &[i8], xq1: &[i8], xq2: &[i8], xq3: &[i8],
+    xb0: &[i32], xb1: &[i32], xb2: &[i32], xb3: &[i32],
+    f16_lut: &[f32],
+) -> [f32; 4]
+    requires {
+        (length xq0.now % 256 ≡ 0)
+        × (length xq1.now ≡ length xq0.now)
+        × (length xq2.now ≡ length xq0.now)
+        × (length xq3.now ≡ length xq0.now)
+        × (length xs0.now ≡ length xq0.now / 32)
+        × (length xs1.now ≡ length xq0.now / 32)
+        × (length xs2.now ≡ length xq0.now / 32)
+        × (length xs3.now ≡ length xq0.now / 32)
+        × (length xb0.now ≡ length xq0.now / 32)
+        × (length xb1.now ≡ length xq0.now / 32)
+        × (length xb2.now ≡ length xq0.now / 32)
+        × (length xb3.now ≡ length xq0.now / 32)
+        × (length row_bytes.now ≡ specs.q4_k_row_bytes (length xq0.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = xq0.len() / 256;
+    let mask = Simd::<i16, 16>::splat(0x0F);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let mut total = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'q4k_4t_blocks: while b < n_blocks {
+        let base = b * 144;
+        let d_v = Simd::<f32, 4>::splat(f16_lut[(row_bytes[base] as usize) | ((row_bytes[base + 1] as usize) << 8)]);
+        let dmin_v = Simd::<f32, 4>::splat(f16_lut[(row_bytes[base + 2] as usize) | ((row_bytes[base + 3] as usize) << 8)]);
+        let sc_slice = &row_bytes[base + 4..base + 16];
+        let mut sum_pos = Simd::<f32, 4>::splat(0.0f32);
+        let mut sum_min = Simd::<f32, 4>::splat(0.0f32);
+        let mut g: usize = 0;
+        'q4k_4t_groups: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let (sc0, m0) = decode_q4_k_scale_min(sc_slice, is0);
+            let (sc1, m1) = decode_q4_k_scale_min(sc_slice, is1);
+            let qs_base = base + 16 + g * 32;
+            let w0 = Simd::<u8, 16>::from_slice(&row_bytes[qs_base..qs_base + 16]).cast::<i16>();
+            let w1 = Simd::<u8, 16>::from_slice(&row_bytes[qs_base + 16..qs_base + 32]).cast::<i16>();
+            let xb_lo = b * 256 + g * 64;
+            let dot0_v = dot_32_i16_4tok(w0 & mask, w1 & mask, xq0, xq1, xq2, xq3, xb_lo);
+            let dot1_v = dot_32_i16_4tok(w0 >> sh4, w1 >> sh4, xq0, xq1, xq2, xq3, xb_lo + 32);
+
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let xs0_v = Simd::<f32, 4>::from_array([xs0[sb0], xs1[sb0], xs2[sb0], xs3[sb0]]);
+            let xs1_v = Simd::<f32, 4>::from_array([xs0[sb1], xs1[sb1], xs2[sb1], xs3[sb1]]);
+            let bs0_v = Simd::<i32, 4>::from_array([xb0[sb0], xb1[sb0], xb2[sb0], xb3[sb0]]).cast::<f32>();
+            let bs1_v = Simd::<i32, 4>::from_array([xb0[sb1], xb1[sb1], xb2[sb1], xb3[sb1]]).cast::<f32>();
+
+            let sc0_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(sc0)));
+            let sc1_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(sc1)));
+            let m0_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(m0)));
+            let m1_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(m1)));
+
+            sum_pos = sum_pos + xs0_v * sc0_v * dot0_v + xs1_v * sc1_v * dot1_v;
+            sum_min = sum_min + xs0_v * m0_v * bs0_v + xs1_v * m1_v * bs1_v;
+            g += 1;
+        }
+        total = total + d_v * sum_pos - dmin_v * sum_min;
+        b += 1;
+    }
+    total.to_array()
+}
+
+/// Batched Prefill 8-token weight-reuse micro-kernel for Q4_K x Q8_0.
+/// Unpacks each 256-element Q4_K super-block ONCE and dots against 8 prompt tokens simultaneously.
+#[inline]
+pub fn dot_q4_k_q8_0_8tok_simd(
+    row_bytes: &[u8],
+    xs0: &[f32], xs1: &[f32], xs2: &[f32], xs3: &[f32],
+    xs4: &[f32], xs5: &[f32], xs6: &[f32], xs7: &[f32],
+    xq0: &[i8], xq1: &[i8], xq2: &[i8], xq3: &[i8],
+    xq4: &[i8], xq5: &[i8], xq6: &[i8], xq7: &[i8],
+    xb0: &[i32], xb1: &[i32], xb2: &[i32], xb3: &[i32],
+    xb4: &[i32], xb5: &[i32], xb6: &[i32], xb7: &[i32],
+    f16_lut: &[f32],
+) -> [f32; 8]
+    requires {
+        (length xq0.now % 256 ≡ 0)
+        × (length xq1.now ≡ length xq0.now) × (length xq2.now ≡ length xq0.now) × (length xq3.now ≡ length xq0.now)
+        × (length xq4.now ≡ length xq0.now) × (length xq5.now ≡ length xq0.now) × (length xq6.now ≡ length xq0.now) × (length xq7.now ≡ length xq0.now)
+        × (length xs0.now ≡ length xq0.now / 32) × (length xs1.now ≡ length xq0.now / 32) × (length xs2.now ≡ length xq0.now / 32) × (length xs3.now ≡ length xq0.now / 32)
+        × (length xs4.now ≡ length xq0.now / 32) × (length xs5.now ≡ length xq0.now / 32) × (length xs6.now ≡ length xq0.now / 32) × (length xs7.now ≡ length xq0.now / 32)
+        × (length xb0.now ≡ length xq0.now / 32) × (length xb1.now ≡ length xq0.now / 32) × (length xb2.now ≡ length xq0.now / 32) × (length xb3.now ≡ length xq0.now / 32)
+        × (length xb4.now ≡ length xq0.now / 32) × (length xb5.now ≡ length xq0.now / 32) × (length xb6.now ≡ length xq0.now / 32) × (length xb7.now ≡ length xq0.now / 32)
+        × (length row_bytes.now ≡ specs.q4_k_row_bytes (length xq0.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = xq0.len() / 256;
+    let mask = Simd::<i16, 16>::splat(0x0F);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let mut tot_a = Simd::<f32, 4>::splat(0.0f32);
+    let mut tot_b = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'q4k_8t_blocks: while b < n_blocks {
+        let base = b * 144;
+        let d_v = Simd::<f32, 4>::splat(f16_lut[(row_bytes[base] as usize) | ((row_bytes[base + 1] as usize) << 8)]);
+        let dmin_v = Simd::<f32, 4>::splat(f16_lut[(row_bytes[base + 2] as usize) | ((row_bytes[base + 3] as usize) << 8)]);
+        let sc_slice = &row_bytes[base + 4..base + 16];
+        let mut sp_a = Simd::<f32, 4>::splat(0.0f32);
+        let mut sm_a = Simd::<f32, 4>::splat(0.0f32);
+        let mut sp_b = Simd::<f32, 4>::splat(0.0f32);
+        let mut sm_b = Simd::<f32, 4>::splat(0.0f32);
+        let mut g: usize = 0;
+        'q4k_8t_groups: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let (sc0, m0) = decode_q4_k_scale_min(sc_slice, is0);
+            let (sc1, m1) = decode_q4_k_scale_min(sc_slice, is1);
+            let qs_base = base + 16 + g * 32;
+            let w0 = Simd::<u8, 16>::from_slice(&row_bytes[qs_base..qs_base + 16]).cast::<i16>();
+            let w1 = Simd::<u8, 16>::from_slice(&row_bytes[qs_base + 16..qs_base + 32]).cast::<i16>();
+            let lo0 = w0 & mask;
+            let lo1 = w1 & mask;
+            let hi0 = w0 >> sh4;
+            let hi1 = w1 >> sh4;
+            let xb_lo = b * 256 + g * 64;
+            let xb_hi = xb_lo + 32;
+
+            let d0_a = dot_32_i16_4tok(lo0, lo1, xq0, xq1, xq2, xq3, xb_lo);
+            let d0_b = dot_32_i16_4tok(lo0, lo1, xq4, xq5, xq6, xq7, xb_lo);
+            let d1_a = dot_32_i16_4tok(hi0, hi1, xq0, xq1, xq2, xq3, xb_hi);
+            let d1_b = dot_32_i16_4tok(hi0, hi1, xq4, xq5, xq6, xq7, xb_hi);
+
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let sc0_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(sc0)));
+            let sc1_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(sc1)));
+            let m0_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(m0)));
+            let m1_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(m1)));
+
+            let xs0_a = Simd::<f32, 4>::from_array([xs0[sb0], xs1[sb0], xs2[sb0], xs3[sb0]]);
+            let xs1_a = Simd::<f32, 4>::from_array([xs0[sb1], xs1[sb1], xs2[sb1], xs3[sb1]]);
+            let bs0_a = Simd::<i32, 4>::from_array([xb0[sb0], xb1[sb0], xb2[sb0], xb3[sb0]]).cast::<f32>();
+            let bs1_a = Simd::<i32, 4>::from_array([xb0[sb1], xb1[sb1], xb2[sb1], xb3[sb1]]).cast::<f32>();
+            sp_a = sp_a + xs0_a * sc0_v * d0_a + xs1_a * sc1_v * d1_a;
+            sm_a = sm_a + xs0_a * m0_v * bs0_a + xs1_a * m1_v * bs1_a;
+
+            let xs0_b = Simd::<f32, 4>::from_array([xs4[sb0], xs5[sb0], xs6[sb0], xs7[sb0]]);
+            let xs1_b = Simd::<f32, 4>::from_array([xs4[sb1], xs5[sb1], xs6[sb1], xs7[sb1]]);
+            let bs0_b = Simd::<i32, 4>::from_array([xb4[sb0], xb5[sb0], xb6[sb0], xb7[sb0]]).cast::<f32>();
+            let bs1_b = Simd::<i32, 4>::from_array([xb4[sb1], xb5[sb1], xb6[sb1], xb7[sb1]]).cast::<f32>();
+            sp_b = sp_b + xs0_b * sc0_v * d0_b + xs1_b * sc1_v * d1_b;
+            sm_b = sm_b + xs0_b * m0_v * bs0_b + xs1_b * m1_v * bs1_b;
+            g += 1;
+        }
+        tot_a = tot_a + d_v * sp_a - dmin_v * sm_a;
+        tot_b = tot_b + d_v * sp_b - dmin_v * sm_b;
+        b += 1;
+    }
+    let a = tot_a.to_array();
+    let c = tot_b.to_array();
+    [a[0], a[1], a[2], a[3], c[0], c[1], c[2], c[3]]
+}
+
+#[inline]
+fn q6k_sub_row_contrib(
+    row: &[u8],
+    ql_off: usize,
+    qh_off: usize,
+    sc_off: usize,
+    is: usize,
+    x1: Simd<i16, 16>,
+    x2: Simd<i16, 16>,
+    x3: Simd<i16, 16>,
+    x4: Simd<i16, 16>,
+    xs0: MaybeNan<f32>,
+    xs1: MaybeNan<f32>,
+    xs2: MaybeNan<f32>,
+    xs3: MaybeNan<f32>,
+) -> f32
+    requires {
+        (is < 2)
+        × (ql_off + 64 ≤ length row.now)
+        × (qh_off + 32 ≤ length row.now)
+        × (sc_off + 8 ≤ length row.now)
+    }
+{
+    let l0 = is * 16;
+    let m0f = Simd::<i16, 16>::splat(0x0F);
+    let m03 = Simd::<i16, 16>::splat(0x03);
+    let sh2 = Simd::<i16, 16>::splat(2);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let sh6 = Simd::<i16, 16>::splat(6);
+    let bias32 = Simd::<i16, 16>::splat(32);
+
+    let ql0 = Simd::<u8, 16>::from_slice(&row[ql_off + l0..ql_off + l0 + 16]).cast::<i16>();
+    let ql1 = Simd::<u8, 16>::from_slice(&row[ql_off + 32 + l0..ql_off + 32 + l0 + 16]).cast::<i16>();
+    let qhv = Simd::<u8, 16>::from_slice(&row[qh_off + l0..qh_off + l0 + 16]).cast::<i16>();
+
+    let d1 = dot_16_i16_to_i32(((ql0 & m0f) | ((qhv & m03) << sh4)) - bias32, x1);
+    let d2 = dot_16_i16_to_i32(((ql1 & m0f) | (((qhv >> sh2) & m03) << sh4)) - bias32, x2);
+    let d3 = dot_16_i16_to_i32(((ql0 >> sh4) | (((qhv >> sh4) & m03) << sh4)) - bias32, x3);
+    let d4 = dot_16_i16_to_i32(((ql1 >> sh4) | (((qhv >> sh6) & m03) << sh4)) - bias32, x4);
+
+    let s1 = u8_to_i8_twos(row[sc_off + is]) as i32;
+    let s2 = u8_to_i8_twos(row[sc_off + is + 2]) as i32;
+    let s3 = u8_to_i8_twos(row[sc_off + is + 4]) as i32;
+    let s4 = u8_to_i8_twos(row[sc_off + is + 6]) as i32;
+
+    to_f32(
+        xs0 * i32_to_mn32(s1) * i32_to_mn32(d1)
+        + xs1 * i32_to_mn32(s2) * i32_to_mn32(d2)
+        + xs2 * i32_to_mn32(s3) * i32_to_mn32(d3)
+        + xs3 * i32_to_mn32(s4) * i32_to_mn32(d4)
+    )
+}
+
+/// Decode 2-row activation-reuse micro-kernel for Q6_K x Q8_0.
+#[inline]
+pub fn dot_q6_k_q8_0_2row_simd(
+    r0: &[u8],
+    r1: &[u8],
+    x_scales: &[f32],
+    x_quants: &[i8],
+    f16_lut: &[f32],
+) -> [f32; 2]
+    requires {
+        (length x_quants.now % 256 ≡ 0)
+        × (length x_scales.now ≡ length x_quants.now / 32)
+        × (length r0.now ≡ specs.q6_k_row_bytes (length x_quants.now))
+        × (length r1.now ≡ specs.q6_k_row_bytes (length x_quants.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = x_quants.len() / 256;
+    let mut tot0 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot1 = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'q6k_2r_blocks: while b < n_blocks {
+        let base = b * 210;
+        let d0 = MaybeNan::<f32>::new(f16_lut[(r0[base + 208] as usize) | ((r0[base + 209] as usize) << 8)]);
+        let d1 = MaybeNan::<f32>::new(f16_lut[(r1[base + 208] as usize) | ((r1[base + 209] as usize) << 8)]);
+        let mut acc0 = MaybeNan::<f32>::new(0.0f32);
+        let mut acc1 = MaybeNan::<f32>::new(0.0f32);
+        let mut h: usize = 0;
+        'q6k_2r_halves: while h < 2 {
+            let ql_off = base + h * 64;
+            let qh_off = base + 128 + h * 32;
+            let sc_off = base + 192 + h * 8;
+            let y_off = b * 256 + h * 128;
+            let sb_base = b * 8 + h * 4;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb_base]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb_base + 1]);
+            let xs2 = MaybeNan::<f32>::new(x_scales[sb_base + 2]);
+            let xs3 = MaybeNan::<f32>::new(x_scales[sb_base + 3]);
+
+            let mut is: usize = 0;
+            'q6k_2r_sub: while is < 2 {
+                let l0 = is * 16;
+                let x1 = Simd::<i8, 16>::from_slice(&x_quants[y_off + l0..y_off + l0 + 16]).cast::<i16>();
+                let x2 = Simd::<i8, 16>::from_slice(&x_quants[y_off + 32 + l0..y_off + 32 + l0 + 16]).cast::<i16>();
+                let x3 = Simd::<i8, 16>::from_slice(&x_quants[y_off + 64 + l0..y_off + 64 + l0 + 16]).cast::<i16>();
+                let x4 = Simd::<i8, 16>::from_slice(&x_quants[y_off + 96 + l0..y_off + 96 + l0 + 16]).cast::<i16>();
+                acc0 = acc0 + MaybeNan::<f32>::new(q6k_sub_row_contrib(r0, ql_off, qh_off, sc_off, is, x1, x2, x3, x4, xs0, xs1, xs2, xs3));
+                acc1 = acc1 + MaybeNan::<f32>::new(q6k_sub_row_contrib(r1, ql_off, qh_off, sc_off, is, x1, x2, x3, x4, xs0, xs1, xs2, xs3));
+                is += 1;
+            }
+            h += 1;
+        }
+        tot0 = tot0 + d0 * acc0;
+        tot1 = tot1 + d1 * acc1;
+        b += 1;
+    }
+    [to_f32(tot0), to_f32(tot1)]
+}
+
+/// Batched Prefill 4-token weight-reuse micro-kernel for Q6_K x Q8_0.
+#[inline]
+pub fn dot_q6_k_q8_0_4tok_simd(
+    row_bytes: &[u8],
+    xs0: &[f32], xs1: &[f32], xs2: &[f32], xs3: &[f32],
+    xq0: &[i8], xq1: &[i8], xq2: &[i8], xq3: &[i8],
+    f16_lut: &[f32],
+) -> [f32; 4]
+    requires {
+        (length xq0.now % 256 ≡ 0)
+        × (length xq1.now ≡ length xq0.now)
+        × (length xq2.now ≡ length xq0.now)
+        × (length xq3.now ≡ length xq0.now)
+        × (length xs0.now ≡ length xq0.now / 32)
+        × (length xs1.now ≡ length xq0.now / 32)
+        × (length xs2.now ≡ length xq0.now / 32)
+        × (length xs3.now ≡ length xq0.now / 32)
+        × (length row_bytes.now ≡ specs.q6_k_row_bytes (length xq0.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = xq0.len() / 256;
+    let m0f = Simd::<i16, 16>::splat(0x0F);
+    let m03 = Simd::<i16, 16>::splat(0x03);
+    let sh2 = Simd::<i16, 16>::splat(2);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let sh6 = Simd::<i16, 16>::splat(6);
+    let bias32 = Simd::<i16, 16>::splat(32);
+
+    let mut total = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'q6k_4t_blocks: while b < n_blocks {
+        let base = b * 210;
+        let d_v = Simd::<f32, 4>::splat(f16_lut[(row_bytes[base + 208] as usize) | ((row_bytes[base + 209] as usize) << 8)]);
+        let mut block_acc = Simd::<f32, 4>::splat(0.0f32);
+        let mut h: usize = 0;
+        'q6k_4t_halves: while h < 2 {
+            let ql_off = base + h * 64;
+            let qh_off = base + 128 + h * 32;
+            let sc_off = base + 192 + h * 8;
+            let y_off = b * 256 + h * 128;
+            let sb = b * 8 + h * 4;
+            let s_x0 = Simd::<f32, 4>::from_array([xs0[sb], xs1[sb], xs2[sb], xs3[sb]]);
+            let s_x1 = Simd::<f32, 4>::from_array([xs0[sb + 1], xs1[sb + 1], xs2[sb + 1], xs3[sb + 1]]);
+            let s_x2 = Simd::<f32, 4>::from_array([xs0[sb + 2], xs1[sb + 2], xs2[sb + 2], xs3[sb + 2]]);
+            let s_x3 = Simd::<f32, 4>::from_array([xs0[sb + 3], xs1[sb + 3], xs2[sb + 3], xs3[sb + 3]]);
+
+            let mut is: usize = 0;
+            'q6k_4t_sub: while is < 2 {
+                let l0 = is * 16;
+                let ql0 = Simd::<u8, 16>::from_slice(&row_bytes[ql_off + l0..ql_off + l0 + 16]).cast::<i16>();
+                let ql1 = Simd::<u8, 16>::from_slice(&row_bytes[ql_off + 32 + l0..ql_off + 32 + l0 + 16]).cast::<i16>();
+                let qhv = Simd::<u8, 16>::from_slice(&row_bytes[qh_off + l0..qh_off + l0 + 16]).cast::<i16>();
+
+                let wq1 = ((ql0 & m0f) | ((qhv & m03) << sh4)) - bias32;
+                let wq2 = ((ql1 & m0f) | (((qhv >> sh2) & m03) << sh4)) - bias32;
+                let wq3 = ((ql0 >> sh4) | (((qhv >> sh4) & m03) << sh4)) - bias32;
+                let wq4 = ((ql1 >> sh4) | (((qhv >> sh6) & m03) << sh4)) - bias32;
+
+                let d1_v = dot_16_i16_4tok(wq1, xq0, xq1, xq2, xq3, y_off + l0);
+                let d2_v = dot_16_i16_4tok(wq2, xq0, xq1, xq2, xq3, y_off + 32 + l0);
+                let d3_v = dot_16_i16_4tok(wq3, xq0, xq1, xq2, xq3, y_off + 64 + l0);
+                let d4_v = dot_16_i16_4tok(wq4, xq0, xq1, xq2, xq3, y_off + 96 + l0);
+
+                let s1_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is]) as i32)));
+                let s2_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is + 2]) as i32)));
+                let s3_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is + 4]) as i32)));
+                let s4_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is + 6]) as i32)));
+
+                block_acc = block_acc + s_x0 * s1_v * d1_v + s_x1 * s2_v * d2_v + s_x2 * s3_v * d3_v + s_x3 * s4_v * d4_v;
+                is += 1;
+            }
+            h += 1;
+        }
+        total = total + d_v * block_acc;
+        b += 1;
+    }
+    total.to_array()
+}
+
+/// Batched Prefill 8-token weight-reuse micro-kernel for Q6_K x Q8_0.
+/// Unpacks each 256-element Q6_K super-block ONCE and dots against 8 prompt tokens simultaneously.
+#[inline]
+#[inline]
+fn load_u8_16_as_i16(bytes: &[u8], off: usize) -> Simd<i16, 16>
+    requires { off + 16 ≤ length bytes.now }
+{
+    Simd::<u8, 16>::from_slice(&bytes[off..off + 16]).cast::<i16>()
+}
+
+pub fn dot_q6_k_q8_0_8tok_simd(
+    row_bytes: &[u8],
+    xs0: &[f32], xs1: &[f32], xs2: &[f32], xs3: &[f32],
+    xs4: &[f32], xs5: &[f32], xs6: &[f32], xs7: &[f32],
+    xq0: &[i8], xq1: &[i8], xq2: &[i8], xq3: &[i8],
+    xq4: &[i8], xq5: &[i8], xq6: &[i8], xq7: &[i8],
+    f16_lut: &[f32],
+) -> [f32; 8]
+    requires {
+        (length xq0.now % 256 ≡ 0)
+        × (length xq1.now ≡ length xq0.now) × (length xq2.now ≡ length xq0.now) × (length xq3.now ≡ length xq0.now)
+        × (length xq4.now ≡ length xq0.now) × (length xq5.now ≡ length xq0.now) × (length xq6.now ≡ length xq0.now) × (length xq7.now ≡ length xq0.now)
+        × (length xs0.now ≡ length xq0.now / 32) × (length xs1.now ≡ length xq0.now / 32) × (length xs2.now ≡ length xq0.now / 32) × (length xs3.now ≡ length xq0.now / 32)
+        × (length xs4.now ≡ length xq0.now / 32) × (length xs5.now ≡ length xq0.now / 32) × (length xs6.now ≡ length xq0.now / 32) × (length xs7.now ≡ length xq0.now / 32)
+        × (length row_bytes.now ≡ specs.q6_k_row_bytes (length xq0.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = xq0.len() / 256;
+    let m0f = Simd::<i16, 16>::splat(0x0F);
+    let m03 = Simd::<i16, 16>::splat(0x03);
+    let sh2 = Simd::<i16, 16>::splat(2);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let sh6 = Simd::<i16, 16>::splat(6);
+    let bias32 = Simd::<i16, 16>::splat(32);
+
+    let mut tot_a = Simd::<f32, 4>::splat(0.0f32);
+    let mut tot_b = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'q6k_8t_blocks: while b < n_blocks {
+        let base = b * 210;
+        let d_v = Simd::<f32, 4>::splat(f16_lut[(row_bytes[base + 208] as usize) | ((row_bytes[base + 209] as usize) << 8)]);
+        let mut acc_a = Simd::<f32, 4>::splat(0.0f32);
+        let mut acc_b = Simd::<f32, 4>::splat(0.0f32);
+        let mut h: usize = 0;
+        'q6k_8t_halves: while h < 2 {
+            let ql_off = base + h * 64;
+            let qh_off = base + 128 + h * 32;
+            let sc_off = base + 192 + h * 8;
+            let y_off = b * 256 + h * 128;
+            let sb = b * 8 + h * 4;
+            let sx0_a = Simd::<f32, 4>::from_array([xs0[sb], xs1[sb], xs2[sb], xs3[sb]]);
+            let sx1_a = Simd::<f32, 4>::from_array([xs0[sb + 1], xs1[sb + 1], xs2[sb + 1], xs3[sb + 1]]);
+            let sx2_a = Simd::<f32, 4>::from_array([xs0[sb + 2], xs1[sb + 2], xs2[sb + 2], xs3[sb + 2]]);
+            let sx3_a = Simd::<f32, 4>::from_array([xs0[sb + 3], xs1[sb + 3], xs2[sb + 3], xs3[sb + 3]]);
+
+            let sx0_b = Simd::<f32, 4>::from_array([xs4[sb], xs5[sb], xs6[sb], xs7[sb]]);
+            let sx1_b = Simd::<f32, 4>::from_array([xs4[sb + 1], xs5[sb + 1], xs6[sb + 1], xs7[sb + 1]]);
+            let sx2_b = Simd::<f32, 4>::from_array([xs4[sb + 2], xs5[sb + 2], xs6[sb + 2], xs7[sb + 2]]);
+            let sx3_b = Simd::<f32, 4>::from_array([xs4[sb + 3], xs5[sb + 3], xs6[sb + 3], xs7[sb + 3]]);
+
+            let mut is: usize = 0;
+            'q6k_8t_sub: while is < 2 {
+                let l0 = is * 16;
+                let ql0 = load_u8_16_as_i16(row_bytes, ql_off + l0);
+                let ql1 = load_u8_16_as_i16(row_bytes, ql_off + 32 + l0);
+                let qhv = load_u8_16_as_i16(row_bytes, qh_off + l0);
+
+                let wq1 = ((ql0 & m0f) | ((qhv & m03) << sh4)) - bias32;
+                let wq2 = ((ql1 & m0f) | (((qhv >> sh2) & m03) << sh4)) - bias32;
+                let wq3 = ((ql0 >> sh4) | (((qhv >> sh4) & m03) << sh4)) - bias32;
+                let wq4 = ((ql1 >> sh4) | (((qhv >> sh6) & m03) << sh4)) - bias32;
+
+                let s1_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is]) as i32)));
+                let s2_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is + 2]) as i32)));
+                let s3_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is + 4]) as i32)));
+                let s4_v = Simd::<f32, 4>::splat(to_f32(i32_to_mn32(u8_to_i8_twos(row_bytes[sc_off + is + 6]) as i32)));
+
+                let d1_a = dot_16_i16_4tok(wq1, xq0, xq1, xq2, xq3, y_off + l0);
+                let d2_a = dot_16_i16_4tok(wq2, xq0, xq1, xq2, xq3, y_off + 32 + l0);
+                let d3_a = dot_16_i16_4tok(wq3, xq0, xq1, xq2, xq3, y_off + 64 + l0);
+                let d4_a = dot_16_i16_4tok(wq4, xq0, xq1, xq2, xq3, y_off + 96 + l0);
+                acc_a = acc_a + sx0_a * s1_v * d1_a + sx1_a * s2_v * d2_a + sx2_a * s3_v * d3_a + sx3_a * s4_v * d4_a;
+
+                let d1_b = dot_16_i16_4tok(wq1, xq4, xq5, xq6, xq7, y_off + l0);
+                let d2_b = dot_16_i16_4tok(wq2, xq4, xq5, xq6, xq7, y_off + 32 + l0);
+                let d3_b = dot_16_i16_4tok(wq3, xq4, xq5, xq6, xq7, y_off + 64 + l0);
+                let d4_b = dot_16_i16_4tok(wq4, xq4, xq5, xq6, xq7, y_off + 96 + l0);
+                acc_b = acc_b + sx0_b * s1_v * d1_b + sx1_b * s2_v * d2_b + sx2_b * s3_v * d3_b + sx3_b * s4_v * d4_b;
+                is += 1;
+            }
+            h += 1;
+        }
+        tot_a = tot_a + d_v * acc_a;
+        tot_b = tot_b + d_v * acc_b;
+        b += 1;
+    }
+    let a = tot_a.to_array();
+    let c = tot_b.to_array();
+    [a[0], a[1], a[2], a[3], c[0], c[1], c[2], c[3]]
+}
 
 pub fn q4_k_matvec_q8_rows(
     weight_bytes: &[u8],
@@ -547,10 +1219,21 @@ pub fn q4_k_matvec_q8_rows(
     let row_stride = (n_cols / 256) * 144;
     let count = row_end - row_start;
     let mut i: usize = 0;
+    'q4k_rows_q8_4: while i + 4 <= count {
+        let r0 = slice_matrix_row(weight_bytes, row_start + i, n_rows, row_stride);
+        let r1 = slice_matrix_row(weight_bytes, row_start + i + 1, n_rows, row_stride);
+        let r2 = slice_matrix_row(weight_bytes, row_start + i + 2, n_rows, row_stride);
+        let r3 = slice_matrix_row(weight_bytes, row_start + i + 3, n_rows, row_stride);
+        let res = dot_q4_k_q8_0_4row_simd(r0, r1, r2, r3, x_scales, x_quants, x_bsums, f16_lut);
+        out[i] = res[0];
+        out[i + 1] = res[1];
+        out[i + 2] = res[2];
+        out[i + 3] = res[3];
+        i += 4;
+    }
     'q4k_rows_q8: while i < count {
-        let r = row_start + i;
-        let off = r * row_stride;
-        out[i] = dot_q4_k_q8_0_simd(&weight_bytes[off..off + row_stride], x_scales, x_quants, x_bsums, f16_lut);
+        let rw = slice_matrix_row(weight_bytes, row_start + i, n_rows, row_stride);
+        out[i] = dot_q4_k_q8_0_simd(rw, x_scales, x_quants, x_bsums, f16_lut);
         i += 1;
     }
 }
@@ -581,31 +1264,22 @@ pub fn q6_k_matvec_q8_rows(
     let row_stride = (n_cols / 256) * 210;
     let count = row_end - row_start;
     let mut i: usize = 0;
+    'q6k_rows_q8_2: while i + 2 <= count {
+        let r0 = slice_matrix_row(weight_bytes, row_start + i, n_rows, row_stride);
+        let r1 = slice_matrix_row(weight_bytes, row_start + i + 1, n_rows, row_stride);
+        let res = dot_q6_k_q8_0_2row_simd(r0, r1, x_scales, x_quants, f16_lut);
+        out[i] = res[0];
+        out[i + 1] = res[1];
+        i += 2;
+    }
     'q6k_rows_q8: while i < count {
-        let r = row_start + i;
-        let off = r * row_stride;
-        out[i] = dot_q6_k_q8_0_simd(&weight_bytes[off..off + row_stride], x_scales, x_quants, f16_lut);
+        let rw = slice_matrix_row(weight_bytes, row_start + i, n_rows, row_stride);
+        out[i] = dot_q6_k_q8_0_simd(rw, x_scales, x_quants, f16_lut);
         i += 1;
     }
 }
 
-/// Batched Q4_K x Q8_0 GEMM over weight rows `[row_start, row_end)` and `batch_len` tokens.
-/// Loops over weight rows on the outside so each quantized weight row stays hot in L1 across
-/// all `batch_len` tokens; writes sequentially to `out[(r - row_start) * batch_len + t]`.
-/// Proved batch matrix slice addressing tied directly to `specs.batch_slice_start`.
-pub fn batch_slice_index(t: usize, batch_len: usize, width: usize, total_len: usize) -> usize
-    requires {
-        (t < batch_len)
-        × (total_len ≡ specs.batch_slice_start batch_len width)
-    }
-    ensures {
-        (result ≡ specs.batch_slice_start t width)
-        × (result + width ≤ total_len)
-    }
-{
-    t * width
-}
-
+/// Batched Q4_K x Q8_0 GEMM with 8-token / 4-token weight-reuse register-blocked micro-kernels.
 pub fn q4_k_batch_rows_q8(
     weight_bytes: &[u8],
     row_start: usize,
@@ -637,19 +1311,77 @@ pub fn q4_k_batch_rows_q8(
     let count = row_end - row_start;
     let mut i: usize = 0;
     'q4k_batch_r: while i < count {
-        let r = row_start + i;
-        let w_off = r * row_stride;
-        let w_row = &weight_bytes[w_off..w_off + row_stride];
+        let w_row = slice_matrix_row(weight_bytes, row_start + i, n_rows, row_stride);
         let out_row_base = batch_slice_index(i, count, batch_len, out.len());
         let mut t: usize = 0;
+        'q4k_batch_t8: while t + 8 <= batch_len {
+            let res = dot_q4_k_q8_0_8tok_simd(
+                w_row,
+                slice_batch_f32(x_scales_batch, t, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 1, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 2, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 3, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 4, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 5, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 6, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 7, batch_len, n_q8_blocks),
+                slice_batch_i8(x_quants_batch, t, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 1, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 2, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 3, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 4, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 5, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 6, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 7, batch_len, n_cols),
+                slice_batch_i32(x_bsums_batch, t, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 1, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 2, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 3, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 4, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 5, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 6, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 7, batch_len, n_q8_blocks),
+                f16_lut,
+            );
+            out[out_row_base + t] = res[0];
+            out[out_row_base + t + 1] = res[1];
+            out[out_row_base + t + 2] = res[2];
+            out[out_row_base + t + 3] = res[3];
+            out[out_row_base + t + 4] = res[4];
+            out[out_row_base + t + 5] = res[5];
+            out[out_row_base + t + 6] = res[6];
+            out[out_row_base + t + 7] = res[7];
+            t += 8;
+        }
+        'q4k_batch_t4: while t + 4 <= batch_len {
+            let res = dot_q4_k_q8_0_4tok_simd(
+                w_row,
+                slice_batch_f32(x_scales_batch, t, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 1, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 2, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 3, batch_len, n_q8_blocks),
+                slice_batch_i8(x_quants_batch, t, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 1, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 2, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 3, batch_len, n_cols),
+                slice_batch_i32(x_bsums_batch, t, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 1, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 2, batch_len, n_q8_blocks),
+                slice_batch_i32(x_bsums_batch, t + 3, batch_len, n_q8_blocks),
+                f16_lut,
+            );
+            out[out_row_base + t] = res[0];
+            out[out_row_base + t + 1] = res[1];
+            out[out_row_base + t + 2] = res[2];
+            out[out_row_base + t + 3] = res[3];
+            t += 4;
+        }
         'q4k_batch_t: while t < batch_len {
-            let s_off = batch_slice_index(t, batch_len, n_q8_blocks, x_scales_batch.len());
-            let q_off = batch_slice_index(t, batch_len, n_cols, x_quants_batch.len());
             out[out_row_base + t] = dot_q4_k_q8_0_simd(
                 w_row,
-                &x_scales_batch[s_off..s_off + n_q8_blocks],
-                &x_quants_batch[q_off..q_off + n_cols],
-                &x_bsums_batch[s_off..s_off + n_q8_blocks],
+                slice_batch_f32(x_scales_batch, t, batch_len, n_q8_blocks),
+                slice_batch_i8(x_quants_batch, t, batch_len, n_cols),
+                slice_batch_i32(x_bsums_batch, t, batch_len, n_q8_blocks),
                 f16_lut,
             );
             t += 1;
@@ -658,7 +1390,7 @@ pub fn q4_k_batch_rows_q8(
     }
 }
 
-/// Batched Q6_K x Q8_0 GEMM over weight rows `[row_start, row_end)` and `batch_len` tokens.
+/// Batched Q6_K x Q8_0 GEMM with 8-token / 4-token weight-reuse register-blocked micro-kernels.
 pub fn q6_k_batch_rows_q8(
     weight_bytes: &[u8],
     row_start: usize,
@@ -688,18 +1420,64 @@ pub fn q6_k_batch_rows_q8(
     let count = row_end - row_start;
     let mut i: usize = 0;
     'q6k_batch_r: while i < count {
-        let r = row_start + i;
-        let w_off = r * row_stride;
-        let w_row = &weight_bytes[w_off..w_off + row_stride];
+        let w_row = slice_matrix_row(weight_bytes, row_start + i, n_rows, row_stride);
         let out_row_base = batch_slice_index(i, count, batch_len, out.len());
         let mut t: usize = 0;
+        'q6k_batch_t8: while t + 8 <= batch_len {
+            let res = dot_q6_k_q8_0_8tok_simd(
+                w_row,
+                slice_batch_f32(x_scales_batch, t, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 1, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 2, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 3, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 4, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 5, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 6, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 7, batch_len, n_q8_blocks),
+                slice_batch_i8(x_quants_batch, t, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 1, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 2, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 3, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 4, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 5, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 6, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 7, batch_len, n_cols),
+                f16_lut,
+            );
+            out[out_row_base + t] = res[0];
+            out[out_row_base + t + 1] = res[1];
+            out[out_row_base + t + 2] = res[2];
+            out[out_row_base + t + 3] = res[3];
+            out[out_row_base + t + 4] = res[4];
+            out[out_row_base + t + 5] = res[5];
+            out[out_row_base + t + 6] = res[6];
+            out[out_row_base + t + 7] = res[7];
+            t += 8;
+        }
+        'q6k_batch_t4: while t + 4 <= batch_len {
+            let res = dot_q6_k_q8_0_4tok_simd(
+                w_row,
+                slice_batch_f32(x_scales_batch, t, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 1, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 2, batch_len, n_q8_blocks),
+                slice_batch_f32(x_scales_batch, t + 3, batch_len, n_q8_blocks),
+                slice_batch_i8(x_quants_batch, t, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 1, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 2, batch_len, n_cols),
+                slice_batch_i8(x_quants_batch, t + 3, batch_len, n_cols),
+                f16_lut,
+            );
+            out[out_row_base + t] = res[0];
+            out[out_row_base + t + 1] = res[1];
+            out[out_row_base + t + 2] = res[2];
+            out[out_row_base + t + 3] = res[3];
+            t += 4;
+        }
         'q6k_batch_t: while t < batch_len {
-            let s_off = batch_slice_index(t, batch_len, n_q8_blocks, x_scales_batch.len());
-            let q_off = batch_slice_index(t, batch_len, n_cols, x_quants_batch.len());
             out[out_row_base + t] = dot_q6_k_q8_0_simd(
                 w_row,
-                &x_scales_batch[s_off..s_off + n_q8_blocks],
-                &x_quants_batch[q_off..q_off + n_cols],
+                slice_batch_f32(x_scales_batch, t, batch_len, n_q8_blocks),
+                slice_batch_i8(x_quants_batch, t, batch_len, n_cols),
                 f16_lut,
             );
             t += 1;

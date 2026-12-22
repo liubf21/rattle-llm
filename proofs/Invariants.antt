@@ -24,6 +24,7 @@ from Rattle.rattle_llm.crate.given use
     ops_fast-rmsnorm_fast-given,
     ops_fast-swiglu_fast-given,
     ops_fast-vec_add_fast-given,
+    ops_fast-vec_add_scaled_fast-given,
     forward-forward_layers-given,
     forward-zero_vec-given,
     gguf-impl-GgufFile-find_tensor-given,
@@ -42,7 +43,11 @@ from Rattle.rattle_llm.crate.given use
     ops-rope_neox-given,
     ops-softmax_in_place-given,
     ops-swiglu_in_place-given,
+    ops-alloc_false_bool_ops-given,
+    ops-alloc_zeros_f32_ops-given,
+    ops-moe_router_topk_softmax-given,
     ops-vec_add_in_place-given,
+    ops-vec_add_scaled_in_place-given,
     quant-dequantize_q8_0_row-given,
     quant-dot_q8_0_ref-given,
     quant-q8_0_matvec_ref-given,
@@ -70,7 +75,9 @@ from Rattle.rattle_llm.crate.given use
     tokenizer-slice_eq_concat-given
 from Rattle.core.specs.Numbers.Bits use to_f32
 from Rattle.rattle_llm.specs.LlmSpec use
-    DEFAULT_MAX_ARRAY_LEN, DEFAULT_MAX_FILE_BYTES, ValidTensorSpan, ValidTokenSeq, f16_to_f32_bits
+    DEFAULT_MAX_ARRAY_LEN, ValidTokenSeq, f16_to_f32_bits
+from Rattle.rattle_llm.specs.V3Spec use
+    V3_MAX_FILE_BYTES, ValidTensorSpanV3
 from native.List use get_elem?, length
 from std.Option use none as None, some as Some
 from std.Path use ◌≡◌
@@ -133,14 +140,14 @@ gguf-parse_gguf_header = record {
   parse_dims = λ now.
       (now.d_i ≤ now.n_dims)
       × (now.p_d ≤ now.header_len)
-      × (now.n_elems ≤ DEFAULT_MAX_FILE_BYTES);
+      × (now.n_elems ≤ V3_MAX_FILE_BYTES);
   parse_dims-measure = λ now. now.n_dims - now.d_i;
 
   validate_spans = λ now.
       (now.vi ≤ length now.raw_tensors)
       × (length now.tensors ≡ now.vi)
       × ((k : ℕ) → (t : _) → get_elem? now.tensors k ≡ Some t
-         → ValidTensorSpan now.data_offset now.file_len now.alignment t.rel_offset t.byte_len
+         → ValidTensorSpanV3 now.data_offset now.file_len now.alignment t.rel_offset t.byte_len
            × (t.abs_offset ≡ now.data_offset + t.rel_offset)
            × (t.name_start + t.name_len ≤ now.header_len));
   validate_spans-measure = λ now. length now.raw_tensors - now.vi;
@@ -469,9 +476,16 @@ model-impl-Qwen2Weights-bind_from_gguf = record {
            × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ now.cfg.now.kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ now.gguf.now.file_len) ])
            × (w.attn_output.n_cols ≡ now.cfg.now.q_dim) × (w.attn_output.n_rows ≡ now.cfg.now.dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ now.gguf.now.file_len)
            × (w.ffn_norm.n_cols ≡ now.cfg.now.dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ now.gguf.now.file_len)
-           × (w.ffn_gate.n_cols ≡ now.cfg.now.dim) × (w.ffn_gate.n_rows ≡ now.cfg.now.intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ now.gguf.now.file_len)
-           × (w.ffn_up.n_cols ≡ now.cfg.now.dim) × (w.ffn_up.n_rows ≡ now.cfg.now.intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ now.gguf.now.file_len)
-           × (w.ffn_down.n_cols ≡ now.cfg.now.intermediate_size) × (w.ffn_down.n_rows ≡ now.cfg.now.dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ now.gguf.now.file_len));
+           × (elim w.dense_ffn [ None ↦ Unit | Some d ↦
+               (d.ffn_gate.n_cols ≡ now.cfg.now.dim) × (d.ffn_gate.n_rows ≡ now.cfg.now.intermediate_size) × (d.ffn_gate.abs_offset + d.ffn_gate.byte_len ≤ now.gguf.now.file_len)
+               × (d.ffn_up.n_cols ≡ now.cfg.now.dim) × (d.ffn_up.n_rows ≡ now.cfg.now.intermediate_size) × (d.ffn_up.abs_offset + d.ffn_up.byte_len ≤ now.gguf.now.file_len)
+               × (d.ffn_down.n_cols ≡ now.cfg.now.intermediate_size) × (d.ffn_down.n_rows ≡ now.cfg.now.dim) × (d.ffn_down.abs_offset + d.ffn_down.byte_len ≤ now.gguf.now.file_len) ])
+           × (elim w.moe_ffn [ None ↦ Unit | Some m ↦
+               (0 < now.cfg.now.expert_count) × (0 < now.cfg.now.expert_used_count) × (now.cfg.now.expert_used_count ≤ now.cfg.now.expert_count) × (0 < now.cfg.now.expert_ffn_dim)
+               × (m.ffn_gate_inp.n_cols ≡ now.cfg.now.dim) × (m.ffn_gate_inp.n_rows ≡ now.cfg.now.expert_count) × (m.ffn_gate_inp.abs_offset + m.ffn_gate_inp.byte_len ≤ now.gguf.now.file_len)
+               × (m.ffn_gate_exps.n_cols ≡ now.cfg.now.dim) × (m.ffn_gate_exps.n_rows ≡ now.cfg.now.expert_ffn_dim) × (m.ffn_gate_exps.n_slices ≡ now.cfg.now.expert_count) × (m.ffn_gate_exps.abs_offset + m.ffn_gate_exps.byte_len ≤ now.gguf.now.file_len)
+               × (m.ffn_up_exps.n_cols ≡ now.cfg.now.dim) × (m.ffn_up_exps.n_rows ≡ now.cfg.now.expert_ffn_dim) × (m.ffn_up_exps.n_slices ≡ now.cfg.now.expert_count) × (m.ffn_up_exps.abs_offset + m.ffn_up_exps.byte_len ≤ now.gguf.now.file_len)
+               × (m.ffn_down_exps.n_cols ≡ now.cfg.now.expert_ffn_dim) × (m.ffn_down_exps.n_rows ≡ now.cfg.now.dim) × (m.ffn_down_exps.n_slices ≡ now.cfg.now.expert_count) × (m.ffn_down_exps.abs_offset + m.ffn_down_exps.byte_len ≤ now.gguf.now.file_len) ]));
   bind_layers-measure = λ now. now.cfg.n_layers - now.l;
 }
 
@@ -602,9 +616,79 @@ forward-forward_layers = record {
       × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
       × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
       × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.expert_count ≡ now.cfg.now.expert_count)
+      × (now.scratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
       × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
-      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size);
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.router_logits ≡ now.cfg.now.expert_count)
+      × (length now.scratch.old.expert_hb ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.expert_hb2 ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.moe_acc ≡ now.cfg.now.dim);
   fwd_layers-measure = λ now. now.cfg.n_layers - now.layer;
+
+  moe_zero_ref = λ now.
+      (now.z ≤ now.cfg.now.dim)
+      × (now.scratch.old.dim ≡ now.cfg.now.dim)
+      × (now.scratch.old.q_dim ≡ now.cfg.now.q_dim)
+      × (now.scratch.old.head_dim ≡ now.cfg.now.head_dim)
+      × (now.scratch.old.kv_dim ≡ now.cfg.now.kv_dim)
+      × (now.scratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.scratch.old.vocab_size ≡ now.cfg.now.vocab_size)
+      × (now.scratch.old.expert_count ≡ now.cfg.now.expert_count)
+      × (now.scratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.x ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb2 ≡ now.cfg.now.dim)
+      × (length now.scratch.old.norm_buf ≡ now.cfg.now.dim)
+      × (length now.scratch.old.q_bias_buf ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.head_norm_buf ≡ now.cfg.now.head_dim)
+      × (length now.scratch.old.kv_bias_buf ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.q ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.att_out ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.k ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.router_logits ≡ now.cfg.now.expert_count)
+      × (length now.scratch.old.expert_hb ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.expert_hb2 ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.moe_acc ≡ now.cfg.now.dim);
+  moe_zero_ref-measure = λ now. now.cfg.dim - now.z;
+
+  moe_exp_ref = λ now.
+      (now.ej ≤ now.cfg.now.expert_used_count)
+      × (now.scratch.old.dim ≡ now.cfg.now.dim)
+      × (now.scratch.old.q_dim ≡ now.cfg.now.q_dim)
+      × (now.scratch.old.head_dim ≡ now.cfg.now.head_dim)
+      × (now.scratch.old.kv_dim ≡ now.cfg.now.kv_dim)
+      × (now.scratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.scratch.old.vocab_size ≡ now.cfg.now.vocab_size)
+      × (now.scratch.old.expert_count ≡ now.cfg.now.expert_count)
+      × (now.scratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.x ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb2 ≡ now.cfg.now.dim)
+      × (length now.scratch.old.norm_buf ≡ now.cfg.now.dim)
+      × (length now.scratch.old.q_bias_buf ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.head_norm_buf ≡ now.cfg.now.head_dim)
+      × (length now.scratch.old.kv_bias_buf ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.q ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.att_out ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.k ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.router_logits ≡ now.cfg.now.expert_count)
+      × (length now.scratch.old.expert_hb ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.expert_hb2 ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.moe_acc ≡ now.cfg.now.dim);
+  moe_exp_ref-measure = λ now. now.cfg.expert_used_count - now.ej;
 
   store_kv_h = λ now.
       (now.kvh ≤ now.cfg.now.n_kv_heads)
@@ -810,8 +894,116 @@ ops_fast-forward_layers_fast = record {
       × (length now.qscratch.old.q_dim_bsums ≡ now.cfg.now.q_dim / 32)
       × (length now.qscratch.old.inter_scales ≡ now.cfg.now.intermediate_size / 32)
       × (length now.qscratch.old.inter_quants ≡ now.cfg.now.intermediate_size)
-      × (length now.qscratch.old.inter_bsums ≡ now.cfg.now.intermediate_size / 32);
+      × (now.scratch.old.expert_count ≡ now.cfg.now.expert_count)
+      × (now.scratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.router_logits ≡ now.cfg.now.expert_count)
+      × (length now.scratch.old.expert_hb ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.expert_hb2 ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.moe_acc ≡ now.cfg.now.dim)
+      × (now.qscratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.qscratch.old.inter_bsums ≡ now.cfg.now.intermediate_size / 32)
+      × (length now.qscratch.old.expert_scales ≡ now.cfg.now.expert_ffn_dim / 32)
+      × (length now.qscratch.old.expert_quants ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.qscratch.old.expert_bsums ≡ now.cfg.now.expert_ffn_dim / 32);
   fwd_fast_layers-measure = λ now. now.cfg.n_layers - now.layer;
+
+  moe_zero_fast = λ now.
+      (now.z ≤ now.cfg.now.dim)
+      × (now.scratch.old.dim ≡ now.cfg.now.dim)
+      × (now.scratch.old.q_dim ≡ now.cfg.now.q_dim)
+      × (now.scratch.old.head_dim ≡ now.cfg.now.head_dim)
+      × (now.scratch.old.kv_dim ≡ now.cfg.now.kv_dim)
+      × (now.scratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.scratch.old.vocab_size ≡ now.cfg.now.vocab_size)
+      × (now.scratch.old.expert_count ≡ now.cfg.now.expert_count)
+      × (now.scratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.x ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb2 ≡ now.cfg.now.dim)
+      × (length now.scratch.old.norm_buf ≡ now.cfg.now.dim)
+      × (length now.scratch.old.q_bias_buf ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.head_norm_buf ≡ now.cfg.now.head_dim)
+      × (length now.scratch.old.kv_bias_buf ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.q ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.att_out ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.k ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.router_logits ≡ now.cfg.now.expert_count)
+      × (length now.scratch.old.expert_hb ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.expert_hb2 ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.moe_acc ≡ now.cfg.now.dim)
+      × (now.qscratch.old.dim ≡ now.cfg.now.dim)
+      × (now.qscratch.old.q_dim ≡ now.cfg.now.q_dim)
+      × (length now.qscratch.old.f16_lut ≡ 65536)
+      × (now.qscratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.qscratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.qscratch.old.dim_scales ≡ now.cfg.now.dim / 32)
+      × (length now.qscratch.old.dim_quants ≡ now.cfg.now.dim)
+      × (length now.qscratch.old.dim_bsums ≡ now.cfg.now.dim / 32)
+      × (length now.qscratch.old.q_dim_scales ≡ now.cfg.now.q_dim / 32)
+      × (length now.qscratch.old.q_dim_quants ≡ now.cfg.now.q_dim)
+      × (length now.qscratch.old.q_dim_bsums ≡ now.cfg.now.q_dim / 32)
+      × (length now.qscratch.old.inter_scales ≡ now.cfg.now.intermediate_size / 32)
+      × (length now.qscratch.old.inter_quants ≡ now.cfg.now.intermediate_size)
+      × (length now.qscratch.old.inter_bsums ≡ now.cfg.now.intermediate_size / 32)
+      × (length now.qscratch.old.expert_scales ≡ now.cfg.now.expert_ffn_dim / 32)
+      × (length now.qscratch.old.expert_quants ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.qscratch.old.expert_bsums ≡ now.cfg.now.expert_ffn_dim / 32);
+  moe_zero_fast-measure = λ now. now.cfg.dim - now.z;
+
+  moe_exp_fast = λ now.
+      (now.ej ≤ now.cfg.now.expert_used_count)
+      × (now.scratch.old.dim ≡ now.cfg.now.dim)
+      × (now.scratch.old.q_dim ≡ now.cfg.now.q_dim)
+      × (now.scratch.old.head_dim ≡ now.cfg.now.head_dim)
+      × (now.scratch.old.kv_dim ≡ now.cfg.now.kv_dim)
+      × (now.scratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.scratch.old.max_seq_len ≡ now.cfg.now.max_seq_len)
+      × (now.scratch.old.vocab_size ≡ now.cfg.now.vocab_size)
+      × (now.scratch.old.expert_count ≡ now.cfg.now.expert_count)
+      × (now.scratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.x ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb ≡ now.cfg.now.dim)
+      × (length now.scratch.old.xb2 ≡ now.cfg.now.dim)
+      × (length now.scratch.old.norm_buf ≡ now.cfg.now.dim)
+      × (length now.scratch.old.q_bias_buf ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.head_norm_buf ≡ now.cfg.now.head_dim)
+      × (length now.scratch.old.kv_bias_buf ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.q ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.att_out ≡ now.cfg.now.q_dim)
+      × (length now.scratch.old.k ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.v ≡ now.cfg.now.kv_dim)
+      × (length now.scratch.old.hb ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.hb2 ≡ now.cfg.now.intermediate_size)
+      × (length now.scratch.old.att ≡ now.cfg.now.max_seq_len)
+      × (length now.scratch.old.logits ≡ now.cfg.now.vocab_size)
+      × (length now.scratch.old.router_logits ≡ now.cfg.now.expert_count)
+      × (length now.scratch.old.expert_hb ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.expert_hb2 ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.scratch.old.moe_acc ≡ now.cfg.now.dim)
+      × (now.qscratch.old.dim ≡ now.cfg.now.dim)
+      × (now.qscratch.old.q_dim ≡ now.cfg.now.q_dim)
+      × (length now.qscratch.old.f16_lut ≡ 65536)
+      × (now.qscratch.old.intermediate_size ≡ now.cfg.now.intermediate_size)
+      × (now.qscratch.old.expert_ffn_dim ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.qscratch.old.dim_scales ≡ now.cfg.now.dim / 32)
+      × (length now.qscratch.old.dim_quants ≡ now.cfg.now.dim)
+      × (length now.qscratch.old.dim_bsums ≡ now.cfg.now.dim / 32)
+      × (length now.qscratch.old.q_dim_scales ≡ now.cfg.now.q_dim / 32)
+      × (length now.qscratch.old.q_dim_quants ≡ now.cfg.now.q_dim)
+      × (length now.qscratch.old.q_dim_bsums ≡ now.cfg.now.q_dim / 32)
+      × (length now.qscratch.old.inter_scales ≡ now.cfg.now.intermediate_size / 32)
+      × (length now.qscratch.old.inter_quants ≡ now.cfg.now.intermediate_size)
+      × (length now.qscratch.old.inter_bsums ≡ now.cfg.now.intermediate_size / 32)
+      × (length now.qscratch.old.expert_scales ≡ now.cfg.now.expert_ffn_dim / 32)
+      × (length now.qscratch.old.expert_quants ≡ now.cfg.now.expert_ffn_dim)
+      × (length now.qscratch.old.expert_bsums ≡ now.cfg.now.expert_ffn_dim / 32);
+  moe_exp_fast-measure = λ now. now.cfg.expert_used_count - now.ej;
 
   store_kv_fast_h = λ now.
       (now.kvh ≤ now.cfg.now.n_kv_heads)
@@ -927,12 +1119,16 @@ quant_k-dot_q6_k_q8_0_simd = record {
 
 abbrev pub quant_k-q4_k_matvec_q8_rows {𝓁} : given.quant_k-q4_k_matvec_q8_rows-given {𝓁, _}
 quant_k-q4_k_matvec_q8_rows = record {
+  q4k_rows_q8_4 = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count);
+  q4k_rows_q8_4-measure = λ now. now.count - now.i;
   q4k_rows_q8 = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count);
   q4k_rows_q8-measure = λ now. now.count - now.i;
 }
 
 abbrev pub quant_k-q6_k_matvec_q8_rows {𝓁} : given.quant_k-q6_k_matvec_q8_rows-given {𝓁, _}
 quant_k-q6_k_matvec_q8_rows = record {
+  q6k_rows_q8_2 = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count);
+  q6k_rows_q8_2-measure = λ now. now.count - now.i;
   q6k_rows_q8 = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count);
   q6k_rows_q8-measure = λ now. now.count - now.i;
 }
@@ -941,6 +1137,10 @@ abbrev pub quant_k-q4_k_batch_rows_q8 {𝓁} : given.quant_k-q4_k_batch_rows_q8-
 quant_k-q4_k_batch_rows_q8 = record {
   q4k_batch_r = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count * now.batch_len);
   q4k_batch_r-measure = λ now. now.count - now.i;
+  q4k_batch_t8 = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
+  q4k_batch_t8-measure = λ now. now.batch_len - now.t;
+  q4k_batch_t4 = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
+  q4k_batch_t4-measure = λ now. now.batch_len - now.t;
   q4k_batch_t = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
   q4k_batch_t-measure = λ now. now.batch_len - now.t;
 }
@@ -949,6 +1149,10 @@ abbrev pub quant_k-q6_k_batch_rows_q8 {𝓁} : given.quant_k-q6_k_batch_rows_q8-
 quant_k-q6_k_batch_rows_q8 = record {
   q6k_batch_r = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count * now.batch_len);
   q6k_batch_r-measure = λ now. now.count - now.i;
+  q6k_batch_t8 = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
+  q6k_batch_t8-measure = λ now. now.batch_len - now.t;
+  q6k_batch_t4 = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
+  q6k_batch_t4-measure = λ now. now.batch_len - now.t;
   q6k_batch_t = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
   q6k_batch_t-measure = λ now. now.batch_len - now.t;
 }
@@ -975,6 +1179,8 @@ ops_fast-alloc_zeros_i32 = record {
 
 abbrev pub ops_fast-q8_0_matvec_q8_rows {𝓁} : given.ops_fast-q8_0_matvec_q8_rows-given {𝓁, _}
 ops_fast-q8_0_matvec_q8_rows = record {
+  q8_rows_q8_4 = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count);
+  q8_rows_q8_4-measure = λ now. now.count - now.i;
   q8_rows_q8 = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count);
   q8_rows_q8-measure = λ now. now.count - now.i;
 }
@@ -999,6 +1205,10 @@ abbrev pub ops_fast-q8_0_batch_rows_q8 {𝓁} : given.ops_fast-q8_0_batch_rows_q
 ops_fast-q8_0_batch_rows_q8 = record {
   q8_batch_r = λ now. (now.i ≤ now.count) × (length now.out.old ≡ now.count * now.batch_len);
   q8_batch_r-measure = λ now. now.count - now.i;
+  q8_batch_t8 = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
+  q8_batch_t8-measure = λ now. now.batch_len - now.t;
+  q8_batch_t4 = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
+  q8_batch_t4-measure = λ now. now.batch_len - now.t;
   q8_batch_t = λ now. (now.t ≤ now.batch_len) × (length now.out.old ≡ now.count * now.batch_len) × (length now.w_row.now ≡ now.row_stride);
   q8_batch_t-measure = λ now. now.batch_len - now.t;
 }
@@ -1061,4 +1271,220 @@ ops_fast-impl-Qwen2Engine-store_kv = record {
       × (now.self.old.kv.head_dim ≡ now.args.self.old.kv.head_dim)
       × (now.idx ≤ length now.k.now);
   eng_skv_d-measure = λ now. now.self.kv.head_dim - now.d;
+}
+
+-- ============================================================================
+-- v0.3 MoE Router & Scaled Residual Invariants
+-- ============================================================================
+
+abbrev pub ops-vec_add_scaled_in_place {𝓁} : ops-vec_add_scaled_in_place-given {𝓁, _}
+ops-vec_add_scaled_in_place = record {
+  vadds_loop = λ now. (now.i ≤ now.n) × (length now.acc.old ≡ now.n);
+  vadds_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops-alloc_zeros_f32_ops {𝓁} : ops-alloc_zeros_f32_ops-given {𝓁, _}
+ops-alloc_zeros_f32_ops = record {
+  ops_az_f32 = λ now. (now.i ≤ now.n) × (length now.v ≡ now.i);
+  ops_az_f32-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops-alloc_false_bool_ops {𝓁} : ops-alloc_false_bool_ops-given {𝓁, _}
+ops-alloc_false_bool_ops = record {
+  ops_af_bool = λ now. (now.i ≤ now.n) × (length now.v ≡ now.i);
+  ops_af_bool-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ops-moe_router_topk_softmax {𝓁} : ops-moe_router_topk_softmax-given {𝓁, _}
+ops-moe_router_topk_softmax = record {
+  moe_rmax = λ now. now.i ≤ now.n;
+  moe_rmax-measure = λ now. now.n - now.i;
+  moe_rexp = λ now. (now.j ≤ now.n) × (length now.probs ≡ now.n);
+  moe_rexp-measure = λ now. now.n - now.j;
+  moe_rnorm = λ now. (now.p_i ≤ now.n) × (length now.probs ≡ now.n);
+  moe_rnorm-measure = λ now. now.n - now.p_i;
+  moe_topk_outer = λ now.
+      (now.step ≤ now.k)
+      × (length now.indices ≡ now.step)
+      × (length now.weights ≡ now.step)
+      × (length now.used ≡ now.n)
+      × (length now.probs ≡ now.n)
+      × ((j : ℕ) → (idx : ℕ) → get_elem? now.indices j ≡ Some idx → idx < now.n);
+  moe_topk_outer-measure = λ now. now.k - now.step;
+  moe_topk_inner = λ now.
+      (now.e_i ≤ now.n)
+      × (now.best_idx < now.n);
+  moe_topk_inner-measure = λ now. now.n - now.e_i;
+  moe_wsum = λ now. (now.s_i ≤ now.k) × (length now.weights ≡ now.k);
+  moe_wsum-measure = λ now. now.k - now.s_i;
+  moe_wnorm = λ now. (now.n_i ≤ now.k) × (length now.weights ≡ now.k);
+  moe_wnorm-measure = λ now. now.k - now.n_i;
+}
+
+abbrev pub ops_fast-vec_add_scaled_fast {𝓁} : ops_fast-vec_add_scaled_fast-given {𝓁, _}
+ops_fast-vec_add_scaled_fast = record {
+  vadds_fast_vec = λ now. (now.c ≤ now.chunks) × (length now.acc.old ≡ now.n);
+  vadds_fast_vec-measure = λ now. now.chunks - now.c;
+  vadds_fast_tail = λ now. (now.i ≤ now.n) × (length now.acc.old ≡ now.n);
+  vadds_fast_tail-measure = λ now. now.n - now.i;
+}
+
+-- ============================================================================
+-- v0.3 Register-Blocked Multi-Row Decode & 8-Token / 4-Token Batched Micro-Kernels
+-- ============================================================================
+
+abbrev pub quant_k-dot_q4_k_q8_0_4row_simd {𝓁} : given.quant_k-dot_q4_k_q8_0_4row_simd-given {𝓁, _}
+quant_k-dot_q4_k_q8_0_4row_simd = record {
+  q4k_4r_blocks = λ now. now.b ≤ now.n_blocks;
+  q4k_4r_blocks-measure = λ now. now.n_blocks - now.b;
+  q4k_4r_groups = λ now. now.g ≤ 4;
+  q4k_4r_groups-measure = λ now. 4 - now.g;
+}
+
+abbrev pub quant_k-dot_q4_k_q8_0_8tok_simd {𝓁} : given.quant_k-dot_q4_k_q8_0_8tok_simd-given {𝓁, _}
+quant_k-dot_q4_k_q8_0_8tok_simd = record {
+  q4k_8t_blocks = λ now. now.b ≤ now.n_blocks;
+  q4k_8t_blocks-measure = λ now. now.n_blocks - now.b;
+  q4k_8t_groups = λ now. now.g ≤ 4;
+  q4k_8t_groups-measure = λ now. 4 - now.g;
+}
+
+abbrev pub quant_k-dot_q4_k_q8_0_4tok_simd {𝓁} : given.quant_k-dot_q4_k_q8_0_4tok_simd-given {𝓁, _}
+quant_k-dot_q4_k_q8_0_4tok_simd = record {
+  q4k_4t_blocks = λ now. now.b ≤ now.n_blocks;
+  q4k_4t_blocks-measure = λ now. now.n_blocks - now.b;
+  q4k_4t_groups = λ now. now.g ≤ 4;
+  q4k_4t_groups-measure = λ now. 4 - now.g;
+}
+
+abbrev pub quant_k-dot_q6_k_q8_0_2row_simd {𝓁} : given.quant_k-dot_q6_k_q8_0_2row_simd-given {𝓁, _}
+quant_k-dot_q6_k_q8_0_2row_simd = record {
+  q6k_2r_blocks = λ now. now.b ≤ now.n_blocks;
+  q6k_2r_blocks-measure = λ now. now.n_blocks - now.b;
+  q6k_2r_halves = λ now. now.h ≤ 2;
+  q6k_2r_halves-measure = λ now. 2 - now.h;
+  q6k_2r_sub = λ now. now.is ≤ 2;
+  q6k_2r_sub-measure = λ now. 2 - now.is;
+}
+
+abbrev pub quant_k-dot_q6_k_q8_0_8tok_simd {𝓁} : given.quant_k-dot_q6_k_q8_0_8tok_simd-given {𝓁, _}
+quant_k-dot_q6_k_q8_0_8tok_simd = record {
+  q6k_8t_blocks = λ now. now.b ≤ now.n_blocks;
+  q6k_8t_blocks-measure = λ now. now.n_blocks - now.b;
+  q6k_8t_halves = λ now. now.h ≤ 2;
+  q6k_8t_halves-measure = λ now. 2 - now.h;
+  q6k_8t_sub = λ now. now.is ≤ 2;
+  q6k_8t_sub-measure = λ now. 2 - now.is;
+}
+
+abbrev pub quant_k-dot_q6_k_q8_0_4tok_simd {𝓁} : given.quant_k-dot_q6_k_q8_0_4tok_simd-given {𝓁, _}
+quant_k-dot_q6_k_q8_0_4tok_simd = record {
+  q6k_4t_blocks = λ now. now.b ≤ now.n_blocks;
+  q6k_4t_blocks-measure = λ now. now.n_blocks - now.b;
+  q6k_4t_halves = λ now. now.h ≤ 2;
+  q6k_4t_halves-measure = λ now. 2 - now.h;
+  q6k_4t_sub = λ now. now.is ≤ 2;
+  q6k_4t_sub-measure = λ now. 2 - now.is;
+}
+
+abbrev pub ops_fast-dot_q8_0_q8_0_4row_simd {𝓁} : given.ops_fast-dot_q8_0_q8_0_4row_simd-given {𝓁, _}
+ops_fast-dot_q8_0_q8_0_4row_simd = record {
+  q8_4r_blocks = λ now. now.b ≤ now.n_blocks;
+  q8_4r_blocks-measure = λ now. now.n_blocks - now.b;
+}
+
+abbrev pub ops_fast-dot_q8_0_q8_0_8tok_simd {𝓁} : given.ops_fast-dot_q8_0_q8_0_8tok_simd-given {𝓁, _}
+ops_fast-dot_q8_0_q8_0_8tok_simd = record {
+  q8_8t_blocks = λ now. now.b ≤ now.n_blocks;
+  q8_8t_blocks-measure = λ now. now.n_blocks - now.b;
+}
+
+abbrev pub ops_fast-dot_q8_0_q8_0_4tok_simd {𝓁} : given.ops_fast-dot_q8_0_q8_0_4tok_simd-given {𝓁, _}
+ops_fast-dot_q8_0_q8_0_4tok_simd = record {
+  q8_4t_blocks = λ now. now.b ≤ now.n_blocks;
+  q8_4t_blocks-measure = λ now. now.n_blocks - now.b;
+}
+
+-- ============================================================================
+-- v0.3 Proved-Bounds Deterministic Sampler & Incremental UTF-8 Decoder (M7.3)
+-- ============================================================================
+
+abbrev pub sample-alloc_false_sample {𝓁} : given.sample-alloc_false_sample-given {𝓁, _}
+sample-alloc_false_sample = record {
+  smp_af_bool = λ now. (now.i ≤ now.args.n) × (length now.v ≡ now.i);
+  smp_af_bool-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub sample-alloc_zeros_f32_sample {𝓁} : given.sample-alloc_zeros_f32_sample-given {𝓁, _}
+sample-alloc_zeros_f32_sample = record {
+  smp_af_f32 = λ now. (now.i ≤ now.args.n) × (length now.v ≡ now.i);
+  smp_af_f32-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub sample-sift_down_min {𝓁} : given.sample-sift_down_min-given {𝓁, _}
+sample-sift_down_min = record {
+  smp_sift = λ now. (now.root ≤ now.args.end)
+    × (length now.vals.old ≡ length now.args.vals.old)
+    × (length now.idxs.old ≡ length now.args.idxs.old);
+  smp_sift-measure = λ now. now.args.end - now.root;
+}
+
+abbrev pub sample-heapsort_desc {𝓁} : given.sample-heapsort_desc-given {𝓁, _}
+sample-heapsort_desc = record {
+  smp_heapify = λ now. (now.start ≤ now.n)
+    × (length now.vals.old ≡ now.n)
+    × (length now.idxs.old ≡ now.n);
+  smp_heapify-measure = λ now. now.start;
+  smp_pop = λ now. (now.end ≤ now.n)
+    × (length now.vals.old ≡ now.n)
+    × (length now.idxs.old ≡ now.n);
+  smp_pop-measure = λ now. now.end;
+}
+
+abbrev pub sample-sample_token_verified {𝓁} : given.sample-sample_token_verified-given {𝓁, _}
+sample-sample_token_verified = record {
+  smp_copy = λ now. (now.i ≤ now.n) × (length now.scores ≡ now.i);
+  smp_copy-measure = λ now. now.n - now.i;
+  smp_rep = λ now. (now.h ≤ now.hlen) × (length now.seen ≡ now.n) × (length now.scores ≡ now.n);
+  smp_rep-measure = λ now. now.hlen - now.h;
+  smp_topk_scan = λ now. (now.j ≤ now.n)
+    × (length now.cand_vals ≡ length now.cand_idxs)
+    × (length now.cand_vals ≤ now.eff_k);
+  smp_topk_scan-measure = λ now. now.n - now.j;
+  smp_ins_grow = λ now. (now.p ≤ now.cur_len)
+    × (length now.cand_vals ≡ now.cur_len + 1)
+    × (length now.cand_idxs ≡ now.cur_len + 1);
+  smp_ins_grow-measure = λ now. now.p;
+  smp_ins_repl = λ now. (now.p ≤ now.last)
+    × (length now.cand_vals ≡ now.eff_k)
+    × (length now.cand_idxs ≡ now.eff_k);
+  smp_ins_repl-measure = λ now. now.p;
+  smp_fill_id = λ now. (now.j ≤ now.n) × (length now.cand_idxs ≡ now.j);
+  smp_fill_id-measure = λ now. now.n - now.j;
+  smp_fill_sort = λ now. (now.j ≤ now.n) × (length now.cand_idxs ≡ now.j);
+  smp_fill_sort-measure = λ now. now.n - now.j;
+  smp_trunc = λ now. (now.t ≤ now.eff_k) × (length now.tv ≡ now.t) × (length now.ti ≡ now.t);
+  smp_trunc-measure = λ now. now.eff_k - now.t;
+  smp_max = λ now. now.k_i ≤ now.m;
+  smp_max-measure = λ now. now.m - now.k_i;
+  smp_exp = λ now. (now.e_i ≤ now.m) × (length now.probs ≡ now.m);
+  smp_exp-measure = λ now. now.m - now.e_i;
+  smp_norm = λ now. (now.p_i ≤ now.m) × (length now.probs ≡ now.m);
+  smp_norm-measure = λ now. now.m - now.p_i;
+  smp_topp = λ now. (now.c_i ≤ now.m) × (now.keep ≤ now.m);
+  smp_topp-measure = λ now. now.m - now.c_i;
+  smp_cdf = λ now. (now.d_i ≤ now.keep) × (now.chosen_pos < now.keep);
+  smp_cdf-measure = λ now. now.keep - now.d_i;
+}
+
+abbrev pub sample-impl-Utf8StreamDecoder-push_bytes {𝓁} : given.sample-impl-Utf8StreamDecoder-push_bytes-given {𝓁, _}
+sample-impl-Utf8StreamDecoder-push_bytes = record {
+  utf8_append = λ now. now.bi ≤ length now.args.bytes.now;
+  utf8_append-measure = λ now. length now.args.bytes - now.bi;
+  utf8_scan = λ now. (now.pos ≤ now.total) × (length now.self.old.pending ≡ now.total);
+  utf8_scan-measure = λ now. now.total - now.pos;
+  utf8_emit = λ now. now.k ≤ now.need;
+  utf8_emit-measure = λ now. now.need - now.k;
+  utf8_tail = λ now. (now.r ≤ now.total) × (length now.self.old.pending ≡ now.total);
+  utf8_tail-measure = λ now. now.total - now.r;
 }

@@ -5,3 +5,5 @@ pub mod LlmSpec
 pub from LlmSpec use *
 pub mod V2Spec
 pub from V2Spec use *
+pub mod V3Spec
+pub from V3Spec use *

@@ -530,3 +530,161 @@ pub fn rmsnorm_heads_in_place(
         h += 1;
     }
 }
+
+/// Computes `acc[i] += scale * y[i]` in place.
+pub fn vec_add_scaled_in_place(acc: &mut [f32], y: &[f32], scale: f32)
+    requires { length acc.old ≡ length y.now }
+    ensures { length acc.new ≡ length acc.old }
+{
+    let n = acc.len();
+    let s_mn = MaybeNan::<f32>::new(scale);
+    let mut i: usize = 0;
+    'vadds_loop: while i < n {
+        let v = MaybeNan::<f32>::new(acc[i]) + s_mn * MaybeNan::<f32>::new(y[i]);
+        acc[i] = to_f32(v);
+        i += 1;
+    }
+}
+
+fn alloc_zeros_f32_ops(n: usize) -> Vec<f32>
+    ensures { length result ≡ n }
+{
+    let mut v: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'ops_az_f32: while i < n {
+        v.push(0.0f32);
+        i += 1;
+    }
+    v
+}
+
+fn alloc_false_bool_ops(n: usize) -> Vec<bool>
+    ensures { length result ≡ n }
+{
+    let mut v: Vec<bool> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'ops_af_bool: while i < n {
+        v.push(false);
+        i += 1;
+    }
+    v
+}
+
+/// Machine-proved Qwen3-MoE Top-K softmax router (`#![total]`, zero `unsafe`).
+///
+/// 1. Fails closed (`None`) if `k == 0`, `k > logits.len()`, or any router logit is non-finite.
+/// 2. Computes numerically stable max-shifted softmax over all `n_experts = logits.len()` logits.
+/// 3. Selects top-`k` distinct experts with deterministic lowest-index tie-breaking.
+/// 4. Normalizes selected top-`k` probabilities (`norm_topk_prob = true`, matching Qwen3-MoE /
+///    llama.cpp `llm_build_qwen3moe`), failing closed if the weight sum is non-finite or `<= 0`.
+pub fn moe_router_topk_softmax(logits: &[f32], k: usize) -> Option<(Vec<usize>, Vec<f32>)>
+    ensures {
+        elim result [
+          | None ↦ Unit
+          | Some pair ↦
+              specs.ValidTopKSelection pair.0 (length logits.now) k
+              × (length pair.1 ≡ k)
+        ]
+    }
+{
+    let n = logits.len();
+    if k == 0 || k > n {
+        return None;
+    }
+
+    let first = logits[0];
+    if !is_finite_f32(first) {
+        return None;
+    }
+    let mut max_v = first;
+    let mut i: usize = 1;
+    'moe_rmax: while i < n {
+        let v = logits[i];
+        if !is_finite_f32(v) {
+            return None;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        i += 1;
+    }
+
+    let mut probs = alloc_zeros_f32_ops(n);
+    let max_mn = MaybeNan::<f32>::new(max_v);
+    let mut sum = MaybeNan::<f32>::new(0.0f32);
+    let mut j: usize = 0;
+    'moe_rexp: while j < n {
+        let shifted = to_f32(MaybeNan::<f32>::new(logits[j]) - max_mn);
+        let e = shifted.exp();
+        if !is_finite_f32(e) {
+            return None;
+        }
+        probs[j] = e;
+        sum = sum + MaybeNan::<f32>::new(e);
+        j += 1;
+    }
+    let sum_f = to_f32(sum);
+    if !is_finite_f32(sum_f) || !(sum_f > 0.0f32) {
+        return None;
+    }
+    let mut p_i: usize = 0;
+    'moe_rnorm: while p_i < n {
+        let pr = to_f32(MaybeNan::<f32>::new(probs[p_i]) / sum);
+        if !is_finite_f32(pr) {
+            return None;
+        }
+        probs[p_i] = pr;
+        p_i += 1;
+    }
+
+    let mut used = alloc_false_bool_ops(n);
+    let mut indices: Vec<usize> = Vec::with_capacity(k);
+    let mut weights: Vec<f32> = Vec::with_capacity(k);
+    let mut step: usize = 0;
+    'moe_topk_outer: while step < k {
+        let mut have_best = false;
+        let mut best_idx: usize = 0;
+        let mut best_val: f32 = 0.0f32;
+        let mut e_i: usize = 0;
+        'moe_topk_inner: while e_i < n {
+            if !used[e_i] {
+                let v = probs[e_i];
+                if !have_best || v > best_val {
+                    have_best = true;
+                    best_idx = e_i;
+                    best_val = v;
+                }
+            }
+            e_i += 1;
+        }
+        if !have_best || used[best_idx] {
+            return None;
+        }
+        used[best_idx] = true;
+        indices.push(best_idx);
+        weights.push(best_val);
+        step += 1;
+    }
+
+    let mut w_sum = MaybeNan::<f32>::new(0.0f32);
+    let mut s_i: usize = 0;
+    'moe_wsum: while s_i < k {
+        w_sum = w_sum + MaybeNan::<f32>::new(weights[s_i]);
+        s_i += 1;
+    }
+    let w_sum_f = to_f32(w_sum);
+    if !is_finite_f32(w_sum_f) || !(w_sum_f > 0.0f32) {
+        return None;
+    }
+    let mut n_i: usize = 0;
+    'moe_wnorm: while n_i < k {
+        let wn = to_f32(MaybeNan::<f32>::new(weights[n_i]) / w_sum);
+        if !is_finite_f32(wn) {
+            return None;
+        }
+        weights[n_i] = wn;
+        n_i += 1;
+    }
+
+    Some((indices, weights))
+}

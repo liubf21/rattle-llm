@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Proved-Bounds Deterministic Sampler & Incremental UTF-8 Stream Decoder
+// (`#![total]`, zero `unsafe`).
+//
+// Features:
+//   * `SamplingParams` + strict fail-closed validation (`is_valid`)
+//   * `SamplerRng` (deterministic SplitMix64 PRNG, wrapping arithmetic)
+//   * `sample_token_verified`: machine-proved postcondition `idx < logits.len()`,
+//     fail-closed on ANY non-finite logit (NaN / ±Inf) or invalid sampling parameter,
+//     pure greedy fast path delegating directly to `argmax_finite`,
+//     repetition penalty (llama.cpp rule, unique tokens in last `repeat_last_n`),
+//     temperature scaling, Top-K truncation, numerically stable max-shifted Softmax,
+//     Top-P nucleus filtering (always retaining >= 1 token), and deterministic CDF draw.
+//   * `Utf8StreamDecoder`: buffers incomplete multi-byte UTF-8 sequences across BPE tokens
+//     so 3-byte CJK / 4-byte emoji characters are never corrupted mid-character.
+
+use core::num::casts::FloatCast;
+use core::num::MaybeNan;
+
+use crate::ops::argmax_finite;
+
+const MAX_SAMPLER_VOCAB: usize = 1_073_741_824;
+
+#[inline]
+fn is_finite_f32(v: f32) -> bool {
+    (v.to_bits() & 0x7F80_0000) != 0x7F80_0000
+}
+
+#[inline]
+fn to_f32(v: MaybeNan<f32>) -> f32 {
+    f32::from_bits(v.to_bits())
+}
+
+#[inline]
+fn u32_to_mn32(v: u32) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(v)
+}
+
+/// Sampling configuration for `sample_token_verified`.
+#[derive(Clone, Copy)]
+pub struct SamplingParams {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
+    pub seed: u64,
+}
+
+impl SamplingParams {
+    pub fn greedy() -> Self {
+        SamplingParams {
+            temp: 0.0f32,
+            top_k: 0,
+            top_p: 1.0f32,
+            repeat_penalty: 1.0f32,
+            repeat_last_n: 64,
+            seed: 42,
+        }
+    }
+
+    /// Strict fail-closed validation of all floating-point sampling parameters.
+    pub fn is_valid(&self) -> bool {
+        if !is_finite_f32(self.temp) || self.temp < 0.0f32 {
+            return false;
+        }
+        if !is_finite_f32(self.top_p) || !(self.top_p > 0.0f32) || self.top_p > 1.0f32 {
+            return false;
+        }
+        if !is_finite_f32(self.repeat_penalty) || !(self.repeat_penalty > 0.0f32) {
+            return false;
+        }
+        true
+    }
+
+    /// True iff sampling is exact greedy with no repetition penalty (delegates to `argmax_finite`).
+    pub fn is_pure_greedy(&self) -> bool {
+        self.temp == 0.0f32 && (self.repeat_penalty == 1.0f32 || self.repeat_last_n == 0)
+    }
+}
+
+/// Deterministic `#![total]` SplitMix64 PRNG.
+#[derive(Clone, Copy)]
+pub struct SamplerRng {
+    state: u64,
+}
+
+impl SamplerRng {
+    pub fn from_seed(seed: u64) -> Self {
+        SamplerRng { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform deterministic float in `[0.0, 1.0)` derived from the top 24 bits of `next_u64()`.
+    pub fn next_f32_unit(&mut self) -> f32 {
+        let u24: u32 = ((self.next_u64() >> 40) & 0x00FF_FFFFu64) as u32;
+        let inv = MaybeNan::<f32>::new(1.0f32 / 16_777_216.0f32);
+        to_f32(u32_to_mn32(u24) * inv)
+    }
+}
+
+/// Deterministic ordering for descending candidate ranking:
+/// returns `true` iff `(val_a, idx_a)` ranks strictly higher than `(val_b, idx_b)`
+/// (higher score wins; lower token ID wins ties).
+#[inline]
+fn ranks_better(val_a: f32, idx_a: usize, val_b: f32, idx_b: usize) -> bool {
+    val_a > val_b || (val_a == val_b && idx_a < idx_b)
+}
+
+/// Returns `true` iff `(val_a, idx_a)` is strictly worse than `(val_b, idx_b)` (for min-heap).
+#[inline]
+fn ranks_worse(val_a: f32, idx_a: usize, val_b: f32, idx_b: usize) -> bool {
+    val_a < val_b || (val_a == val_b && idx_a > idx_b)
+}
+
+fn alloc_false_sample(n: usize) -> Vec<bool>
+    ensures { length result ≡ n }
+{
+    let mut v: Vec<bool> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'smp_af_bool: while i < n {
+        v.push(false);
+        i += 1;
+    }
+    v
+}
+
+fn alloc_zeros_f32_sample(n: usize) -> Vec<f32>
+    ensures { length result ≡ n }
+{
+    let mut v: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'smp_af_f32: while i < n {
+        v.push(0.0f32);
+        i += 1;
+    }
+    v
+}
+
+/// Sift down in a min-heap (worst element at root) over `0..end`.
+fn sift_down_min(vals: &mut [f32], idxs: &mut [usize], start: usize, end: usize)
+    requires {
+        (length vals.old ≡ length idxs.old)
+        × (end ≤ length vals.old)
+        × (length vals.old < 1073741824)
+        × (start ≤ end)
+    }
+    ensures {
+        (length vals.new ≡ length vals.old)
+        × (length idxs.new ≡ length idxs.old)
+    }
+{
+    let mut root = start;
+    'smp_sift: while root < end / 2 {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut worst = root;
+        if ranks_worse(vals[left], idxs[left], vals[worst], idxs[worst]) {
+            worst = left;
+        }
+        let right = left + 1;
+        if right < end && ranks_worse(vals[right], idxs[right], vals[worst], idxs[worst]) {
+            worst = right;
+        }
+        if worst == root {
+            break;
+        }
+        let tv = vals[root];
+        vals[root] = vals[worst];
+        vals[worst] = tv;
+        let ti = idxs[root];
+        idxs[root] = idxs[worst];
+        idxs[worst] = ti;
+        root = worst;
+    }
+}
+
+/// Iterative in-place `O(n log n)` descending heapsort (best score / lowest index first).
+fn heapsort_desc(vals: &mut [f32], idxs: &mut [usize])
+    requires { (length vals.old ≡ length idxs.old) × (length vals.old < 1073741824) }
+    ensures { (length vals.new ≡ length vals.old) × (length idxs.new ≡ length idxs.old) }
+{
+    let n = vals.len();
+    if n <= 1 {
+        return;
+    }
+    let mut start = n / 2;
+    'smp_heapify: while start > 0 {
+        start -= 1;
+        sift_down_min(vals, idxs, start, n);
+    }
+    let mut end = n;
+    'smp_pop: while end > 1 {
+        end -= 1;
+        let tv = vals[0];
+        vals[0] = vals[end];
+        vals[end] = tv;
+        let ti = idxs[0];
+        idxs[0] = idxs[end];
+        idxs[end] = ti;
+        sift_down_min(vals, idxs, 0, end);
+    }
+}
+
+/// Machine-proved bounded deterministic token sampler (`#![total]`, zero `unsafe`).
+///
+/// Postcondition (`specs.ValidSampledToken`):
+///   every `Some(idx)` satisfies `idx < logits.len()`, and any non-finite logit or invalid
+///   sampling parameter fails closed (`None`).
+pub fn sample_token_verified(
+    logits: &[f32],
+    history: &[u32],
+    params: SamplingParams,
+    rng: &mut SamplerRng,
+) -> Option<usize>
+    ensures { specs.ValidSampledToken result (length logits.now) }
+{
+    let n = logits.len();
+    if n == 0 || n >= MAX_SAMPLER_VOCAB || !params.is_valid() {
+        return None;
+    }
+
+    // 1. Pure greedy fast path: bit-identical to v0.2 `argmax_finite`
+    if params.is_pure_greedy() {
+        return argmax_finite(logits);
+    }
+
+    // 2. Copy logits & fail-closed on ANY non-finite value (NaN / ±Inf)
+    let mut scores: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'smp_copy: while i < n {
+        let v = logits[i];
+        if !is_finite_f32(v) {
+            return None;
+        }
+        scores.push(v);
+        i += 1;
+    }
+
+    // 3. Repetition penalty over unique tokens in the last `repeat_last_n` history entries
+    //    Standard llama.cpp rule: logit > 0 => logit / penalty; logit <= 0 => logit * penalty.
+    if params.repeat_penalty != 1.0f32 && params.repeat_last_n > 0 && !history.is_empty() {
+        let hlen = history.len();
+        let hstart = if hlen > params.repeat_last_n { hlen - params.repeat_last_n } else { 0 };
+        let mut seen = alloc_false_sample(n);
+        let pen = MaybeNan::<f32>::new(params.repeat_penalty);
+        let mut h = hstart;
+        'smp_rep: while h < hlen {
+            let tid = history[h] as usize;
+            if tid < n && !seen[tid] {
+                seen[tid] = true;
+                let v = scores[tid];
+                let adj = if v > 0.0f32 {
+                    to_f32(MaybeNan::<f32>::new(v) / pen)
+                } else {
+                    to_f32(MaybeNan::<f32>::new(v) * pen)
+                };
+                if !is_finite_f32(adj) {
+                    return None;
+                }
+                scores[tid] = adj;
+            }
+            h += 1;
+        }
+    }
+
+    // 4. Greedy with repetition penalty (`temp == 0.0`)
+    if params.temp == 0.0f32 {
+        return argmax_finite(scores.as_slice());
+    }
+
+    // 5. Candidate selection & ordering (descending by score, lowest token ID wins ties)
+    let mut cand_vals: Vec<f32>;
+    let mut cand_idxs: Vec<usize>;
+    let eff_k = if params.top_k > 0 && params.top_k < n { params.top_k } else { n };
+
+    if params.top_k > 0 && eff_k <= 256 && eff_k < n {
+        // O(n) fast path for typical Top-K (e.g. top_k = 40) on large vocabs (151,936)
+        cand_vals = Vec::with_capacity(eff_k);
+        cand_idxs = Vec::with_capacity(eff_k);
+        let mut j: usize = 0;
+        'smp_topk_scan: while j < n {
+            let v = scores[j];
+            let cur_len = cand_vals.len();
+            if cur_len < eff_k {
+                cand_vals.push(v);
+                cand_idxs.push(j);
+                let mut p = cur_len;
+                'smp_ins_grow: while p > 0 {
+                    if ranks_better(cand_vals[p], cand_idxs[p], cand_vals[p - 1], cand_idxs[p - 1]) {
+                        let tv = cand_vals[p - 1];
+                        cand_vals[p - 1] = cand_vals[p];
+                        cand_vals[p] = tv;
+                        let ti = cand_idxs[p - 1];
+                        cand_idxs[p - 1] = cand_idxs[p];
+                        cand_idxs[p] = ti;
+                        p -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let last = eff_k - 1;
+                if ranks_better(v, j, cand_vals[last], cand_idxs[last]) {
+                    cand_vals[last] = v;
+                    cand_idxs[last] = j;
+                    let mut p = last;
+                    'smp_ins_repl: while p > 0 {
+                        if ranks_better(cand_vals[p], cand_idxs[p], cand_vals[p - 1], cand_idxs[p - 1]) {
+                            let tv = cand_vals[p - 1];
+                            cand_vals[p - 1] = cand_vals[p];
+                            cand_vals[p] = tv;
+                            let ti = cand_idxs[p - 1];
+                            cand_idxs[p - 1] = cand_idxs[p];
+                            cand_idxs[p] = ti;
+                            p -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+    } else if eff_k == n && params.top_p >= 1.0f32 {
+        // O(n) unsorted full-vocab temperature sampling (no top-k, no top-p)
+        cand_vals = scores;
+        cand_idxs = Vec::with_capacity(n);
+        let mut j: usize = 0;
+        'smp_fill_id: while j < n {
+            cand_idxs.push(j);
+            j += 1;
+        }
+    } else {
+        // General O(n log n) descending heapsort + optional top-k truncation
+        cand_vals = scores;
+        cand_idxs = Vec::with_capacity(n);
+        let mut j: usize = 0;
+        'smp_fill_sort: while j < n {
+            cand_idxs.push(j);
+            j += 1;
+        }
+        heapsort_desc(cand_vals.as_mut_slice(), cand_idxs.as_mut_slice());
+        if eff_k < n {
+            let mut tv: Vec<f32> = Vec::with_capacity(eff_k);
+            let mut ti: Vec<usize> = Vec::with_capacity(eff_k);
+            let mut t: usize = 0;
+            'smp_trunc: while t < eff_k {
+                tv.push(cand_vals[t]);
+                ti.push(cand_idxs[t]);
+                t += 1;
+            }
+            cand_vals = tv;
+            cand_idxs = ti;
+        }
+    }
+
+    let m = cand_vals.len();
+    if m == 0 || m != cand_idxs.len() {
+        return None;
+    }
+
+    // 6. Numerically stable temperature-scaled max-shifted softmax:
+    //    exp((score - max_score) / temp) lies in [0, 1] and cannot overflow for tiny temp > 0.
+    let mut max_s = cand_vals[0];
+    let mut k_i: usize = 1;
+    'smp_max: while k_i < m {
+        let v = cand_vals[k_i];
+        if v > max_s {
+            max_s = v;
+        }
+        k_i += 1;
+    }
+
+    let max_mn = MaybeNan::<f32>::new(max_s);
+    let temp_mn = MaybeNan::<f32>::new(params.temp);
+    let mut probs = alloc_zeros_f32_sample(m);
+    let mut sum = MaybeNan::<f32>::new(0.0f32);
+    let mut e_i: usize = 0;
+    'smp_exp: while e_i < m {
+        let scaled = to_f32((MaybeNan::<f32>::new(cand_vals[e_i]) - max_mn) / temp_mn);
+        if !is_finite_f32(scaled) {
+            return None;
+        }
+        let e = scaled.exp();
+        if !is_finite_f32(e) {
+            return None;
+        }
+        probs[e_i] = e;
+        sum = sum + MaybeNan::<f32>::new(e);
+        e_i += 1;
+    }
+    let sum_f = to_f32(sum);
+    if !is_finite_f32(sum_f) || !(sum_f > 0.0f32) {
+        return None;
+    }
+
+    let mut p_i: usize = 0;
+    'smp_norm: while p_i < m {
+        let pr = to_f32(MaybeNan::<f32>::new(probs[p_i]) / sum);
+        if !is_finite_f32(pr) {
+            return None;
+        }
+        probs[p_i] = pr;
+        p_i += 1;
+    }
+
+    // 7. Top-P nucleus filtering (always retains at least 1 token)
+    let mut keep = m;
+    let mut keep_sum = MaybeNan::<f32>::new(1.0f32);
+    if params.top_p < 1.0f32 {
+        let mut cum = MaybeNan::<f32>::new(0.0f32);
+        let mut c_i: usize = 0;
+        keep = m;
+        'smp_topp: while c_i < m {
+            cum = cum + MaybeNan::<f32>::new(probs[c_i]);
+            let cum_f = to_f32(cum);
+            if !is_finite_f32(cum_f) {
+                return None;
+            }
+            if cum_f >= params.top_p {
+                keep = c_i + 1;
+                break;
+            }
+            c_i += 1;
+        }
+        keep_sum = cum;
+    }
+    let keep_sum_f = to_f32(keep_sum);
+    if keep == 0 || keep > m || !is_finite_f32(keep_sum_f) || !(keep_sum_f > 0.0f32) {
+        return None;
+    }
+
+    // 8. Deterministic CDF draw
+    let u = rng.next_f32_unit();
+    let target = to_f32(MaybeNan::<f32>::new(u) * keep_sum);
+    if !is_finite_f32(target) {
+        return None;
+    }
+    let mut acc = MaybeNan::<f32>::new(0.0f32);
+    let mut chosen_pos: usize = keep - 1;
+    let mut d_i: usize = 0;
+    'smp_cdf: while d_i < keep {
+        acc = acc + MaybeNan::<f32>::new(probs[d_i]);
+        let acc_f = to_f32(acc);
+        if !is_finite_f32(acc_f) {
+            return None;
+        }
+        if target < acc_f {
+            chosen_pos = d_i;
+            break;
+        }
+        d_i += 1;
+    }
+
+    let chosen = cand_idxs[chosen_pos];
+    if chosen < n {
+        Some(chosen)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Incremental UTF-8 Stream Decoder (`#![total]`, zero `unsafe`)
+// ============================================================================
+
+#[inline]
+fn utf8_second_byte_valid(b0: u8, b1: u8) -> bool {
+    if b0 == 0xE0 {
+        b1 >= 0xA0 && b1 <= 0xBF
+    } else if b0 == 0xED {
+        b1 >= 0x80 && b1 <= 0x9F
+    } else if b0 == 0xF0 {
+        b1 >= 0x90 && b1 <= 0xBF
+    } else if b0 == 0xF4 {
+        b1 >= 0x80 && b1 <= 0x8F
+    } else {
+        b1 >= 0x80 && b1 <= 0xBF
+    }
+}
+
+/// Buffers trailing incomplete multi-byte UTF-8 sequences across BPE token boundaries
+/// so multi-byte characters (e.g. 3-byte Chinese / 4-byte emoji) are emitted cleanly.
+#[derive(Drop)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Utf8StreamDecoder {
+            pending: Vec::with_capacity(8),
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Feeds raw decoded BPE token bytes and returns all newly completed valid UTF-8 bytes.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut bi: usize = 0;
+        'utf8_append: while bi < bytes.len() {
+            self.pending.push(bytes[bi]);
+            bi += 1;
+        }
+
+        let total = self.pending.len();
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        let mut pos: usize = 0;
+
+        'utf8_scan: while pos < total {
+            let b0 = self.pending[pos];
+            if b0 < 0x80 {
+                out.push(b0);
+                pos += 1;
+                continue;
+            }
+            let need: usize = if b0 >= 0xC2 && b0 <= 0xDF {
+                2
+            } else if b0 >= 0xE0 && b0 <= 0xEF {
+                3
+            } else if b0 >= 0xF0 && b0 <= 0xF4 {
+                4
+            } else {
+                // Invalid lead byte -> U+FFFD
+                out.push(0xEF);
+                out.push(0xBF);
+                out.push(0xBD);
+                pos += 1;
+                continue;
+            };
+
+            let rem = total - pos;
+            let avail = if rem < need { rem } else { need };
+            let mut bad_at: usize = 0;
+            if avail >= 2 {
+                if !utf8_second_byte_valid(b0, self.pending[pos + 1]) {
+                    bad_at = 1;
+                }
+            }
+            if bad_at == 0 && avail >= 3 {
+                let b2 = self.pending[pos + 2];
+                if (b2 & 0xC0) != 0x80 {
+                    bad_at = 2;
+                }
+            }
+            if bad_at == 0 && avail >= 4 {
+                let b3 = self.pending[pos + 3];
+                if (b3 & 0xC0) != 0x80 {
+                    bad_at = 3;
+                }
+            }
+
+            if bad_at > 0 {
+                // Ill-formed sequence: emit U+FFFD and advance past maximal valid prefix
+                out.push(0xEF);
+                out.push(0xBF);
+                out.push(0xBD);
+                pos += bad_at;
+            } else if avail < need {
+                // Valid incomplete multi-byte prefix at buffer tail: keep buffered
+                break;
+            } else {
+                let mut k: usize = 0;
+                'utf8_emit: while k < need {
+                    out.push(self.pending[pos + k]);
+                    k += 1;
+                }
+                pos += need;
+            }
+        }
+
+        // Retain only unconsumed tail bytes (at most 3 bytes)
+        let mut next_pending: Vec<u8> = Vec::with_capacity(4);
+        let mut r = pos;
+        'utf8_tail: while r < total {
+            next_pending.push(self.pending[r]);
+            r += 1;
+        }
+        self.pending = next_pending;
+        out
+    }
+
+    /// Flushes any trailing incomplete UTF-8 sequence at EOS as U+FFFD.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        if !self.pending.is_empty() {
+            out.push(0xEF);
+            out.push(0xBF);
+            out.push(0xBD);
+            self.pending = Vec::new();
+        }
+        out
+    }
+}

@@ -21,6 +21,7 @@ pub const DEFAULT_MAX_KV: u64 = 4096;
 pub const DEFAULT_MAX_STRING_BYTES: u64 = 1048576;
 pub const DEFAULT_MAX_ARRAY_LEN: u64 = 1048576;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 17179869184;
+pub const V3_MAX_FILE_BYTES: u64 = 68719476736;
 pub const GGUF_MAX_DIMS: u32 = 4;
 pub const GGUF_MAX_ALIGNMENT: u64 = 1048576;
 pub const GGUF_MAX_NESTING: u32 = 4;
@@ -87,6 +88,12 @@ pub struct GgufModelMeta {
     pub value_length: u32,
     pub has_key_length: bool,
     pub has_value_length: bool,
+    pub expert_count: u32,
+    pub expert_used_count: u32,
+    pub expert_feed_forward_length: u32,
+    pub has_expert_count: bool,
+    pub has_expert_used_count: bool,
+    pub has_expert_feed_forward_length: bool,
     pub rope_freq_base: f32,
     pub rms_norm_eps: f32,
     pub file_type: u32,
@@ -135,6 +142,12 @@ impl GgufModelMeta {
             value_length: 0,
             has_key_length: false,
             has_value_length: false,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_feed_forward_length: 0,
+            has_expert_count: false,
+            has_expert_used_count: false,
+            has_expert_feed_forward_length: false,
             rope_freq_base: 10000.0,
             rms_norm_eps: 1e-6,
             file_type: 0,
@@ -183,7 +196,7 @@ pub struct GgufFile {
     pub meta: GgufModelMeta,
     tensors: Vec<GgufTensorMeta>,
     ghost valid: {
-        specs.ValidGgufLayout specs.GGUF_MAGIC version tensor_count kv_count alignment data_offset file_len
+        specs.ValidGgufLayoutV3 specs.GGUF_MAGIC version tensor_count kv_count alignment data_offset file_len
         × (header_len ≤ file_len)
         × (meta.arch.start + meta.arch.len ≤ header_len)
         × (meta.tok_model.start + meta.tok_model.len ≤ header_len)
@@ -195,7 +208,7 @@ pub struct GgufFile {
         × (meta.merges_array_offset ≤ header_len)
         × (meta.merges_count ≤ specs.DEFAULT_MAX_ARRAY_LEN)
         × ((i : ℕ) → (t : _) → get_elem? tensors i ≡ Some t
-           → specs.ValidTensorSpan data_offset file_len alignment t.rel_offset t.byte_len
+           → specs.ValidTensorSpanV3 data_offset file_len alignment t.rel_offset t.byte_len
              × (t.abs_offset ≡ data_offset + t.rel_offset)
              × (t.name_start + t.name_len ≤ header_len))
     },
@@ -206,7 +219,7 @@ impl GgufFile {
         ensures {
             (length result.now ≡ length self.now.tensors)
             × ((i : ℕ) → (t : _) → get_elem? result.now i ≡ Some t
-               → specs.ValidTensorSpan self.now.data_offset self.now.file_len self.now.alignment t.rel_offset t.byte_len
+               → specs.ValidTensorSpanV3 self.now.data_offset self.now.file_len self.now.alignment t.rel_offset t.byte_len
                  × (t.abs_offset ≡ self.now.data_offset + t.rel_offset)
                  × (t.name_start + t.name_len ≤ self.now.header_len))
         }
@@ -466,7 +479,7 @@ fn skip_kv_value(data: &[u8], pos: usize, vtype: u32, depth: u32) -> Result<usiz
 }
 
 fn compute_tensor_byte_size(ggml_type: u32, n_elems: u64, dim0: u64) -> Result<u64, GgufError>
-    requires { n_elems ≤ specs.DEFAULT_MAX_FILE_BYTES }
+    requires { n_elems ≤ specs.V3_MAX_FILE_BYTES }
     ensures {
         elim result [
           | Ok sz ↦
@@ -501,10 +514,10 @@ fn compute_tensor_byte_size(ggml_type: u32, n_elems: u64, dim0: u64) -> Result<u
 }
 
 fn checked_mul_elems(a: u64, b: u64) -> Result<u64, GgufError>
-    requires { a ≤ specs.DEFAULT_MAX_FILE_BYTES }
+    requires { a ≤ specs.V3_MAX_FILE_BYTES }
     ensures {
         elim result [
-          | Ok p ↦ (p ≡ a * b) × (p ≤ specs.DEFAULT_MAX_FILE_BYTES)
+          | Ok p ↦ (p ≡ a * b) × (p ≤ specs.V3_MAX_FILE_BYTES)
           | Err _ ↦ Unit
         ]
     }
@@ -512,7 +525,7 @@ fn checked_mul_elems(a: u64, b: u64) -> Result<u64, GgufError>
     if a == 0 || b == 0 {
         return Err(GgufError::InvalidDims);
     }
-    if b > DEFAULT_MAX_FILE_BYTES / a {
+    if b > V3_MAX_FILE_BYTES / a {
         return Err(GgufError::TensorOverflow);
     }
     Ok(a * b)
@@ -539,6 +552,17 @@ fn expected_known_kv_type(key: &[u8]) -> Option<u32> {
         || slice_eq(key, b"qwen3.attention.key_length")
         || slice_eq(key, b"qwen2.attention.value_length")
         || slice_eq(key, b"qwen3.attention.value_length")
+        || slice_eq(key, b"qwen3moe.block_count")
+        || slice_eq(key, b"qwen3moe.context_length")
+        || slice_eq(key, b"qwen3moe.embedding_length")
+        || slice_eq(key, b"qwen3moe.feed_forward_length")
+        || slice_eq(key, b"qwen3moe.attention.head_count")
+        || slice_eq(key, b"qwen3moe.attention.head_count_kv")
+        || slice_eq(key, b"qwen3moe.attention.key_length")
+        || slice_eq(key, b"qwen3moe.attention.value_length")
+        || slice_eq(key, b"qwen3moe.expert_count")
+        || slice_eq(key, b"qwen3moe.expert_used_count")
+        || slice_eq(key, b"qwen3moe.expert_feed_forward_length")
         || slice_eq(key, b"general.file_type")
         || slice_eq(key, b"tokenizer.ggml.bos_token_id")
         || slice_eq(key, b"tokenizer.ggml.eos_token_id")
@@ -550,6 +574,8 @@ fn expected_known_kv_type(key: &[u8]) -> Option<u32> {
         || slice_eq(key, b"qwen3.rope.freq_base")
         || slice_eq(key, b"qwen2.attention.layer_norm_rms_epsilon")
         || slice_eq(key, b"qwen3.attention.layer_norm_rms_epsilon")
+        || slice_eq(key, b"qwen3moe.rope.freq_base")
+        || slice_eq(key, b"qwen3moe.attention.layer_norm_rms_epsilon")
     {
         return Some(GGUF_TYPE_FLOAT32);
     }
@@ -579,7 +605,7 @@ pub fn parse_gguf(data: &[u8]) -> Result<GgufFile, GgufError>
           | Ok g ↦
               (g.file_len ≡ length data.now)
               × (g.header_len ≡ length data.now)
-              × specs.ValidGgufLayout specs.GGUF_MAGIC g.version g.tensor_count g.kv_count g.alignment g.data_offset g.file_len
+              × specs.ValidGgufLayoutV3 specs.GGUF_MAGIC g.version g.tensor_count g.kv_count g.alignment g.data_offset g.file_len
           | Err _ ↦ Unit
         ]
     }
@@ -596,14 +622,14 @@ pub fn parse_gguf_header(data: &[u8], total_file_len: usize) -> Result<GgufFile,
           | Ok g ↦
               (g.file_len ≡ total_file_len)
               × (g.header_len ≡ length data.now)
-              × specs.ValidGgufLayout specs.GGUF_MAGIC g.version g.tensor_count g.kv_count g.alignment g.data_offset g.file_len
+              × specs.ValidGgufLayoutV3 specs.GGUF_MAGIC g.version g.tensor_count g.kv_count g.alignment g.data_offset g.file_len
           | Err _ ↦ Unit
         ]
     }
 {
     let header_len = data.len();
     let file_len = total_file_len;
-    if (file_len as u64) > DEFAULT_MAX_FILE_BYTES {
+    if (file_len as u64) > V3_MAX_FILE_BYTES {
         return Err(GgufError::FileTooLarge);
     }
 
@@ -648,24 +674,33 @@ pub fn parse_gguf_header(data: &[u8], total_file_len: usize) -> Result<GgufFile,
                     return Err(GgufError::BadAlignment);
                 }
                 alignment = a;
-            } else if slice_eq(key, b"qwen2.block_count") || slice_eq(key, b"qwen3.block_count") {
+            } else if slice_eq(key, b"qwen2.block_count") || slice_eq(key, b"qwen3.block_count") || slice_eq(key, b"qwen3moe.block_count") {
                 meta.block_count = v;
-            } else if slice_eq(key, b"qwen2.context_length") || slice_eq(key, b"qwen3.context_length") {
+            } else if slice_eq(key, b"qwen2.context_length") || slice_eq(key, b"qwen3.context_length") || slice_eq(key, b"qwen3moe.context_length") {
                 meta.context_length = v;
-            } else if slice_eq(key, b"qwen2.embedding_length") || slice_eq(key, b"qwen3.embedding_length") {
+            } else if slice_eq(key, b"qwen2.embedding_length") || slice_eq(key, b"qwen3.embedding_length") || slice_eq(key, b"qwen3moe.embedding_length") {
                 meta.embedding_length = v;
-            } else if slice_eq(key, b"qwen2.feed_forward_length") || slice_eq(key, b"qwen3.feed_forward_length") {
+            } else if slice_eq(key, b"qwen2.feed_forward_length") || slice_eq(key, b"qwen3.feed_forward_length") || slice_eq(key, b"qwen3moe.feed_forward_length") {
                 meta.feed_forward_length = v;
-            } else if slice_eq(key, b"qwen2.attention.head_count") || slice_eq(key, b"qwen3.attention.head_count") {
+            } else if slice_eq(key, b"qwen2.attention.head_count") || slice_eq(key, b"qwen3.attention.head_count") || slice_eq(key, b"qwen3moe.attention.head_count") {
                 meta.head_count = v;
-            } else if slice_eq(key, b"qwen2.attention.head_count_kv") || slice_eq(key, b"qwen3.attention.head_count_kv") {
+            } else if slice_eq(key, b"qwen2.attention.head_count_kv") || slice_eq(key, b"qwen3.attention.head_count_kv") || slice_eq(key, b"qwen3moe.attention.head_count_kv") {
                 meta.head_count_kv = v;
-            } else if slice_eq(key, b"qwen2.attention.key_length") || slice_eq(key, b"qwen3.attention.key_length") {
+            } else if slice_eq(key, b"qwen2.attention.key_length") || slice_eq(key, b"qwen3.attention.key_length") || slice_eq(key, b"qwen3moe.attention.key_length") {
                 meta.key_length = v;
                 meta.has_key_length = true;
-            } else if slice_eq(key, b"qwen2.attention.value_length") || slice_eq(key, b"qwen3.attention.value_length") {
+            } else if slice_eq(key, b"qwen2.attention.value_length") || slice_eq(key, b"qwen3.attention.value_length") || slice_eq(key, b"qwen3moe.attention.value_length") {
                 meta.value_length = v;
                 meta.has_value_length = true;
+            } else if slice_eq(key, b"qwen3moe.expert_count") {
+                meta.expert_count = v;
+                meta.has_expert_count = true;
+            } else if slice_eq(key, b"qwen3moe.expert_used_count") {
+                meta.expert_used_count = v;
+                meta.has_expert_used_count = true;
+            } else if slice_eq(key, b"qwen3moe.expert_feed_forward_length") {
+                meta.expert_feed_forward_length = v;
+                meta.has_expert_feed_forward_length = true;
             } else if slice_eq(key, b"general.file_type") {
                 meta.file_type = v;
             } else if slice_eq(key, b"tokenizer.ggml.bos_token_id") {
@@ -681,9 +716,9 @@ pub fn parse_gguf_header(data: &[u8], total_file_len: usize) -> Result<GgufFile,
         } else if vtype == GGUF_TYPE_FLOAT32 {
             let (bits, p_next) = read_u32_le(data, p_body)?;
             let fval = f32::from_bits(bits);
-            if slice_eq(key, b"qwen2.rope.freq_base") || slice_eq(key, b"qwen3.rope.freq_base") {
+            if slice_eq(key, b"qwen2.rope.freq_base") || slice_eq(key, b"qwen3.rope.freq_base") || slice_eq(key, b"qwen3moe.rope.freq_base") {
                 meta.rope_freq_base = fval;
-            } else if slice_eq(key, b"qwen2.attention.layer_norm_rms_epsilon") || slice_eq(key, b"qwen3.attention.layer_norm_rms_epsilon") {
+            } else if slice_eq(key, b"qwen2.attention.layer_norm_rms_epsilon") || slice_eq(key, b"qwen3.attention.layer_norm_rms_epsilon") || slice_eq(key, b"qwen3moe.attention.layer_norm_rms_epsilon") {
                 meta.rms_norm_eps = fval;
             }
             pos = p_next;

@@ -1,0 +1,1636 @@
+#![targets("x86_64-linux")]
+#![total]
+
+use core::num::casts::FloatCast;
+use core::num::MaybeNan;
+
+use core::simd::Simd;
+
+ghost { from Rattle.rattle_kernels_avx512.specs.Labels use block, done, group, half, pair };
+ghost {
+  from RattleAssembly.Mnemonics use
+    add, at, cmp, eax, imm, inc, indexed, jae, jb, jmp, label, lea, machine_code, mov, r8, r9, r10, r11,
+    rax, rcx, rdi, rdx, ret, rsi, shr, vextracti128, vextracti64x4, vinserti64x4, vmovdqa64,
+    vmovdqu, vmovdqu64, vmovq, vpaddd, vpandb, vpbroadcastd, vpdpbusd, vpshufd, vpsrlw,
+    vporb, vpslld, vpsllw, vpsubd, vpunpckhdq, vpunpckhqdq, vpunpckldq, vpunpcklqdq, vpxorb, vzeroupper, xmm0, xmm1, xmm2, xmm3,
+    xmm4, xmm5, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15, ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6,
+    ymm8, ymm9, ymm10, ymm11, ymm12, ymm13, ymm14, ymm15, zmm0, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, zmm8, zmm9,
+    zmm10, zmm11, zmm12, zmm13, zmm14, zmm15
+};
+
+/// Computes all `8 * n_blocks` 32-element sub-block integer dot products for one Q4_K row
+/// against one Q8_0 activation vector (`xq`), using AVX-512 VNNI `vpdpbusd`.
+pub asm fn q4k_row_dots_1x_vnni(row_bytes: &[u8], xq: &[i8], out: &mut [i32])
+    requires {
+        (length xq.now % 256 ≡ 0)
+        × (length row_bytes.now ≡ (length xq.now / 256) * 144)
+        × (length out.old ≡ (length xq.now / 256) * 8)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots { specs.Q4kSubblockDotsMatch row_bytes.now xq.now out.new (length out.old) }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            mov rax (imm 0x0f0f_0f0f),
+            vpbroadcastd zmm6 eax,
+            mov rax (imm 0),
+            vpbroadcastd zmm7 eax,
+            mov r10 (imm 16),
+            mov r11 (imm 0),
+
+          label block,
+            cmp rax r9,
+            jae done,
+            mov rcx (imm 0),
+
+          label group,
+            vmovdqu ymm1 (indexed rdi r10 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm3 zmm7,
+            vpdpbusd zmm3 zmm0 (indexed rdx r11 1 0),
+            vextracti64x4 ymm4 zmm3 1,
+            vextracti128 xmm5 ymm3 1,
+            vpaddd xmm3 xmm3 xmm5,
+            vextracti128 xmm5 ymm4 1,
+            vpaddd xmm4 xmm4 xmm5,
+            vpunpckldq xmm5 xmm3 xmm4,
+            vpunpckhdq xmm3 xmm3 xmm4,
+            vpaddd xmm3 xmm3 xmm5,
+            vpshufd xmm5 xmm3 0xee,
+            vpaddd xmm3 xmm3 xmm5,
+            vmovq (indexed r8 rax 4 0) xmm3,
+            add r10 (imm 32),
+            add r11 (imm 64),
+            add rax (imm 2),
+            inc rcx,
+            cmp rcx (imm 4),
+            jb group,
+
+            add r10 (imm 16),
+            jmp block,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let n_blocks = xq.len() / 256;
+    let mut b: usize = 0;
+    'q4k_ref_blocks: while b < n_blocks {
+        let mut g: usize = 0;
+        'q4k_ref_groups: while g < 4 {
+            let qs_base = b * 144 + 16 + g * 32;
+            let x_base = b * 256 + g * 64;
+            let mut sum_lo: i32 = 0;
+            let mut sum_hi: i32 = 0;
+            let mut k: usize = 0;
+            'q4k_ref_k: while k < 32 {
+                let q = row_bytes[qs_base + k];
+                let ql = (q % 16) as i32;
+                let qh = (q / 16) as i32;
+                sum_lo += ql * (xq[x_base + k] as i32);
+                sum_hi += qh * (xq[x_base + 32 + k] as i32);
+                k += 1;
+            }
+            out[b * 8 + g * 2] = sum_lo;
+            out[b * 8 + g * 2 + 1] = sum_hi;
+            g += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Computes all `32 * n_blocks` 32-element sub-block integer dot products for one Q4_K row
+/// against 4 contiguous Q8_0 activation vectors (`xq_4tok` of length `4 * dim`), unpacking
+/// the 64 nibbles ONCE per group and executing 4 AVX-512 VNNI `vpdpbusd` instructions.
+/// Output layout: `out[s * 4 + t]` for sub-block `s in 0..8*n_blocks`, token `t in 0..4`.
+pub asm fn q4k_row_dots_4tok_vnni(row_bytes: &[u8], xq_4tok: &[i8], out: &mut [i32])
+    requires {
+        (length xq_4tok.now % 1024 ≡ 0)
+        × (length row_bytes.now ≡ (length xq_4tok.now / 1024) * 144)
+        × (length out.old ≡ (length xq_4tok.now / 1024) * 32)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots {
+        specs.Q4k4TokDotsMatch row_bytes.now xq_4tok.now (length xq_4tok.now / 4) out.new (length out.old)
+    }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            -- rdi = row_bytes.ptr, rdx = xq_4tok.ptr, rcx = 4 * dim, r8 = out.ptr, r9 = 32 * n_blocks
+            mov rsi rcx,
+            shr rsi 2,
+            mov rax (imm 0x0f0f_0f0f),
+            vpbroadcastd zmm6 eax,
+            mov rax (imm 0),
+            vpbroadcastd zmm7 eax,
+            mov r10 (imm 16),
+
+          label block,
+            cmp rax r9,
+            jae done,
+            mov rcx (imm 0),
+
+          label group,
+            -- Unpack 32 packed bytes -> 64 unsigned nibbles in zmm0 ONCE for all 4 tokens!
+            vmovdqu ymm1 (indexed rdi r10 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            -- 4 tokens x 64 MACs in 4 vpdpbusd instructions (xq_off = rax * 8 via SIB!)
+            vmovdqa64 zmm8 zmm7,
+            vpdpbusd zmm8 zmm0 (indexed rdx rax 8 0),
+            lea r11 (indexed rsi rax 8 0),
+            vmovdqa64 zmm9 zmm7,
+            vpdpbusd zmm9 zmm0 (indexed rdx r11 1 0),
+            add r11 rsi,
+            vmovdqa64 zmm10 zmm7,
+            vpdpbusd zmm10 zmm0 (indexed rdx r11 1 0),
+            add r11 rsi,
+            vmovdqa64 zmm11 zmm7,
+            vpdpbusd zmm11 zmm0 (indexed rdx r11 1 0),
+            -- Extract high 256-bit halves -> ymm12..ymm15, then fold 8->4 lanes for all 8 ymms
+            vextracti64x4 ymm12 zmm8 1,
+            vextracti64x4 ymm13 zmm9 1,
+            vextracti64x4 ymm14 zmm10 1,
+            vextracti64x4 ymm15 zmm11 1,
+            vextracti128 xmm2 ymm8 1,
+            vpaddd xmm8 xmm8 xmm2,
+            vextracti128 xmm2 ymm9 1,
+            vpaddd xmm9 xmm9 xmm2,
+            vextracti128 xmm2 ymm10 1,
+            vpaddd xmm10 xmm10 xmm2,
+            vextracti128 xmm2 ymm11 1,
+            vpaddd xmm11 xmm11 xmm2,
+            vextracti128 xmm2 ymm12 1,
+            vpaddd xmm12 xmm12 xmm2,
+            vextracti128 xmm2 ymm13 1,
+            vpaddd xmm13 xmm13 xmm2,
+            vextracti128 xmm2 ymm14 1,
+            vpaddd xmm14 xmm14 xmm2,
+            vextracti128 xmm2 ymm15 1,
+            vpaddd xmm15 xmm15 xmm2,
+            -- 4x4 transpose-sum for low sub-block -> xmm8 = [lo0, lo1, lo2, lo3]
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            -- 4x4 transpose-sum for high sub-block -> xmm12 = [hi0, hi1, hi2, hi3]
+            vpunpckldq xmm0 xmm12 xmm13,
+            vpunpckhdq xmm1 xmm12 xmm13,
+            vpaddd xmm12 xmm0 xmm1,
+            vpunpckldq xmm0 xmm14 xmm15,
+            vpunpckhdq xmm1 xmm14 xmm15,
+            vpaddd xmm14 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm12 xmm14,
+            vpunpckhqdq xmm1 xmm12 xmm14,
+            vpaddd xmm12 xmm0 xmm1,
+            -- Store 8 i32s: [lo0..lo3, hi0..hi3]
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+            vmovdqu (indexed r8 rax 4 16) xmm12,
+            add r10 (imm 32),
+            add rax (imm 8),
+            inc rcx,
+            cmp rcx (imm 4),
+            jb group,
+
+            add r10 (imm 16),
+            jmp block,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let dim = xq_4tok.len() / 4;
+    let n_blocks = dim / 256;
+    let mut b: usize = 0;
+    'q4k4_ref_blocks: while b < n_blocks {
+        let mut g: usize = 0;
+        'q4k4_ref_groups: while g < 4 {
+            let qs_base = b * 144 + 16 + g * 32;
+            let mut t: usize = 0;
+            'q4k4_ref_t: while t < 4 {
+                let x_base = t * dim + b * 256 + g * 64;
+                let mut sum_lo: i32 = 0;
+                let mut sum_hi: i32 = 0;
+                let mut k: usize = 0;
+                'q4k4_ref_k: while k < 32 {
+                    let q = row_bytes[qs_base + k];
+                    let ql = (q % 16) as i32;
+                    let qh = (q / 16) as i32;
+                    sum_lo += ql * (xq_4tok[x_base + k] as i32);
+                    sum_hi += qh * (xq_4tok[x_base + 32 + k] as i32);
+                    k += 1;
+                }
+                let out_base = (b * 8 + g * 2) * 4;
+                out[out_base + t] = sum_lo;
+                out[out_base + 4 + t] = sum_hi;
+                t += 1;
+            }
+            g += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Computes all `4 * n_blocks` shifted (`(w ^ 0x80) * x`) 32-element block integer dot products
+/// for 4 contiguous Q8_0 weight rows (`w_4rows`, length `4 * n_blocks * 34`) against one Q8_0
+/// activation vector (`xq`, even `n_blocks` so `64 | xq.len()`), using AVX-512 VNNI `vpdpbusd`.
+/// Output layout: `out[b * 4 + r]` for block `b in 0..n_blocks`, row `r in 0..4`.
+pub asm fn q8_0_row_dots_4row_vnni(w_4rows: &[u8], xq: &[i8], out: &mut [i32])
+    requires {
+        (length xq.now % 64 ≡ 0)
+        × (length w_4rows.now ≡ (length xq.now / 32) * 136)
+        × (length out.old ≡ (length xq.now / 32) * 4)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots {
+        specs.Q84RowDotsMatch w_4rows.now xq.now ((length xq.now / 32) * 34) out.new (length out.old)
+    }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            -- rdi = w_4rows.ptr, rsi = 4 * row_stride, rdx = xq.ptr, r8 = out.ptr, r9 = 4 * n_blocks
+            shr rsi 2,
+            mov rax (imm 0x8080_8080),
+            vpbroadcastd zmm6 eax,
+            mov rax (imm 0),
+            vpbroadcastd zmm7 eax,
+            mov r10 (imm 0),
+            mov r11 (imm 0),
+
+          label pair,
+            cmp rax r9,
+            jae done,
+            -- Load 2 blocks (64 bytes) of xq ONCE for all 4 rows!
+            vmovdqu64 zmm2 (indexed rdx r11 1 0),
+            -- Row 0: 2 blocks (at r10+2 and r10+36)
+            vmovdqu ymm0 (indexed rdi r10 1 2),
+            vpxorb ymm0 ymm0 ymm6,
+            vmovdqu ymm1 (indexed rdi r10 1 36),
+            vpxorb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm8 zmm7,
+            vpdpbusd zmm8 zmm0 zmm2,
+            -- Row 1: rcx = r10 + row_stride
+            lea rcx (indexed r10 rsi 1 0),
+            vmovdqu ymm0 (indexed rdi rcx 1 2),
+            vpxorb ymm0 ymm0 ymm6,
+            vmovdqu ymm1 (indexed rdi rcx 1 36),
+            vpxorb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm9 zmm7,
+            vpdpbusd zmm9 zmm0 zmm2,
+            -- Row 2: rcx += row_stride
+            add rcx rsi,
+            vmovdqu ymm0 (indexed rdi rcx 1 2),
+            vpxorb ymm0 ymm0 ymm6,
+            vmovdqu ymm1 (indexed rdi rcx 1 36),
+            vpxorb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm10 zmm7,
+            vpdpbusd zmm10 zmm0 zmm2,
+            -- Row 3: rcx += row_stride
+            add rcx rsi,
+            vmovdqu ymm0 (indexed rdi rcx 1 2),
+            vpxorb ymm0 ymm0 ymm6,
+            vmovdqu ymm1 (indexed rdi rcx 1 36),
+            vpxorb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm11 zmm7,
+            vpdpbusd zmm11 zmm0 zmm2,
+            -- Extract high halves -> ymm12..ymm15 and fold 8->4 lanes
+            vextracti64x4 ymm12 zmm8 1,
+            vextracti64x4 ymm13 zmm9 1,
+            vextracti64x4 ymm14 zmm10 1,
+            vextracti64x4 ymm15 zmm11 1,
+            vextracti128 xmm2 ymm8 1,
+            vpaddd xmm8 xmm8 xmm2,
+            vextracti128 xmm2 ymm9 1,
+            vpaddd xmm9 xmm9 xmm2,
+            vextracti128 xmm2 ymm10 1,
+            vpaddd xmm10 xmm10 xmm2,
+            vextracti128 xmm2 ymm11 1,
+            vpaddd xmm11 xmm11 xmm2,
+            vextracti128 xmm2 ymm12 1,
+            vpaddd xmm12 xmm12 xmm2,
+            vextracti128 xmm2 ymm13 1,
+            vpaddd xmm13 xmm13 xmm2,
+            vextracti128 xmm2 ymm14 1,
+            vpaddd xmm14 xmm14 xmm2,
+            vextracti128 xmm2 ymm15 1,
+            vpaddd xmm15 xmm15 xmm2,
+            -- 4x4 transpose-sum for block 2p -> xmm8 = [r0, r1, r2, r3]
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            -- 4x4 transpose-sum for block 2p+1 -> xmm12 = [r0, r1, r2, r3]
+            vpunpckldq xmm0 xmm12 xmm13,
+            vpunpckhdq xmm1 xmm12 xmm13,
+            vpaddd xmm12 xmm0 xmm1,
+            vpunpckldq xmm0 xmm14 xmm15,
+            vpunpckhdq xmm1 xmm14 xmm15,
+            vpaddd xmm14 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm12 xmm14,
+            vpunpckhqdq xmm1 xmm12 xmm14,
+            vpaddd xmm12 xmm0 xmm1,
+            -- Store 8 i32s: [b0_r0..b0_r3, b1_r0..b1_r3]
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+            vmovdqu (indexed r8 rax 4 16) xmm12,
+            add r10 (imm 68),
+            add r11 (imm 64),
+            add rax (imm 8),
+            jmp pair,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let n_blocks = xq.len() / 32;
+    let row_stride = n_blocks * 34;
+    let mut b: usize = 0;
+    'q84r_ref_b: while b < n_blocks {
+        let mut r: usize = 0;
+        'q84r_ref_r: while r < 4 {
+            let w_base = r * row_stride + b * 34 + 2;
+            let x_base = b * 32;
+            let mut sum: i32 = 0;
+            let mut k: usize = 0;
+            'q84r_ref_k: while k < 32 {
+                let wu = (w_4rows[w_base + k] ^ 0x80) as i32;
+                sum += wu * (xq[x_base + k] as i32);
+                k += 1;
+            }
+            out[b * 4 + r] = sum;
+            r += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Computes all `4 * n_blocks` shifted (`(w ^ 0x80) * x`) 32-element block integer dot products
+/// for one Q8_0 weight row against 4 contiguous Q8_0 activation vectors (`xq_4tok`, length `4 * dim`,
+/// with `64 | dim`), loading & shifting 64 weight bytes ONCE per block-pair and running 4 `vpdpbusd`s.
+/// Output layout: `out[b * 4 + t]` for block `b in 0..n_blocks`, token `t in 0..4`.
+pub asm fn q8_0_row_dots_4tok_vnni(row_bytes: &[u8], xq_4tok: &[i8], out: &mut [i32])
+    requires {
+        (length xq_4tok.now % 256 ≡ 0)
+        × (length row_bytes.now ≡ (length xq_4tok.now / 128) * 34)
+        × (length out.old ≡ (length xq_4tok.now / 128) * 4)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots {
+        specs.Q84TokDotsMatch row_bytes.now xq_4tok.now (length xq_4tok.now / 4) out.new (length out.old)
+    }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            -- rdi = row_bytes.ptr, rdx = xq_4tok.ptr, rcx = 4 * dim, r8 = out.ptr, r9 = 4 * n_blocks
+            mov rsi rcx,
+            shr rsi 2,
+            mov rax (imm 0x8080_8080),
+            vpbroadcastd zmm6 eax,
+            mov rax (imm 0),
+            vpbroadcastd zmm7 eax,
+            mov r10 (imm 0),
+
+          label pair,
+            cmp rax r9,
+            jae done,
+            -- Load & sign-flip 2 blocks (64 bytes) of weights ONCE for all 4 tokens!
+            vmovdqu ymm0 (indexed rdi r10 1 2),
+            vpxorb ymm0 ymm0 ymm6,
+            vmovdqu ymm1 (indexed rdi r10 1 36),
+            vpxorb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            -- 4 tokens x 64 MACs in 4 vpdpbusd instructions (xq_off = rax * 8 via SIB!)
+            vmovdqa64 zmm8 zmm7,
+            vpdpbusd zmm8 zmm0 (indexed rdx rax 8 0),
+            lea r11 (indexed rsi rax 8 0),
+            vmovdqa64 zmm9 zmm7,
+            vpdpbusd zmm9 zmm0 (indexed rdx r11 1 0),
+            add r11 rsi,
+            vmovdqa64 zmm10 zmm7,
+            vpdpbusd zmm10 zmm0 (indexed rdx r11 1 0),
+            add r11 rsi,
+            vmovdqa64 zmm11 zmm7,
+            vpdpbusd zmm11 zmm0 (indexed rdx r11 1 0),
+            -- Extract high halves -> ymm12..ymm15 and fold 8->4 lanes
+            vextracti64x4 ymm12 zmm8 1,
+            vextracti64x4 ymm13 zmm9 1,
+            vextracti64x4 ymm14 zmm10 1,
+            vextracti64x4 ymm15 zmm11 1,
+            vextracti128 xmm2 ymm8 1,
+            vpaddd xmm8 xmm8 xmm2,
+            vextracti128 xmm2 ymm9 1,
+            vpaddd xmm9 xmm9 xmm2,
+            vextracti128 xmm2 ymm10 1,
+            vpaddd xmm10 xmm10 xmm2,
+            vextracti128 xmm2 ymm11 1,
+            vpaddd xmm11 xmm11 xmm2,
+            vextracti128 xmm2 ymm12 1,
+            vpaddd xmm12 xmm12 xmm2,
+            vextracti128 xmm2 ymm13 1,
+            vpaddd xmm13 xmm13 xmm2,
+            vextracti128 xmm2 ymm14 1,
+            vpaddd xmm14 xmm14 xmm2,
+            vextracti128 xmm2 ymm15 1,
+            vpaddd xmm15 xmm15 xmm2,
+            -- 4x4 transpose-sum for block 2p -> xmm8 = [t0, t1, t2, t3]
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            -- 4x4 transpose-sum for block 2p+1 -> xmm12 = [t0, t1, t2, t3]
+            vpunpckldq xmm0 xmm12 xmm13,
+            vpunpckhdq xmm1 xmm12 xmm13,
+            vpaddd xmm12 xmm0 xmm1,
+            vpunpckldq xmm0 xmm14 xmm15,
+            vpunpckhdq xmm1 xmm14 xmm15,
+            vpaddd xmm14 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm12 xmm14,
+            vpunpckhqdq xmm1 xmm12 xmm14,
+            vpaddd xmm12 xmm0 xmm1,
+            -- Store 8 i32s: [b0_t0..b0_t3, b1_t0..b1_t3]
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+            vmovdqu (indexed r8 rax 4 16) xmm12,
+            add r10 (imm 68),
+            add rax (imm 8),
+            jmp pair,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let dim = xq_4tok.len() / 4;
+    let n_blocks = dim / 32;
+    let mut b: usize = 0;
+    'q84t_ref_b: while b < n_blocks {
+        let mut t: usize = 0;
+        'q84t_ref_t: while t < 4 {
+            let w_base = b * 34 + 2;
+            let x_base = t * dim + b * 32;
+            let mut sum: i32 = 0;
+            let mut k: usize = 0;
+            'q84t_ref_k: while k < 32 {
+                let wu = (row_bytes[w_base + k] ^ 0x80) as i32;
+                sum += wu * (xq_4tok[x_base + k] as i32);
+                k += 1;
+            }
+            out[b * 4 + t] = sum;
+            t += 1;
+        }
+        b += 1;
+    }
+}
+
+
+/// Computes all `32 * n_blocks` 32-element sub-block integer dot products for 4 contiguous
+/// Q4_K rows (`w_4rows`, length `4 * n_blocks * 144`) against ONE Q8_0 activation vector (`xq`),
+/// loading each 64-byte activation chunk ONCE per group and executing 4 AVX-512 VNNI `vpdpbusd`s.
+/// Output layout: `out[s * 4 + r]` for sub-block `s in 0..8*n_blocks`, row `r in 0..4`.
+pub asm fn q4k_row_dots_4row_vnni(w_4rows: &[u8], xq: &[i8], out: &mut [i32])
+    requires {
+        (length xq.now % 256 ≡ 0)
+        × (length w_4rows.now ≡ (length xq.now / 256) * 576)
+        × (length out.old ≡ (length xq.now / 256) * 32)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots {
+        specs.Q4k4RowDotsMatch w_4rows.now xq.now ((length xq.now / 256) * 144) out.new (length out.old)
+    }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            -- rdi = w_4rows.ptr, rsi = 4 * row_stride -> shr 2 = row_stride
+            -- rdx = xq.ptr, r8 = out.ptr, r9 = 32 * n_blocks
+            shr rsi 2,
+            mov rax (imm 0x0f0f_0f0f),
+            vpbroadcastd zmm6 eax,
+            mov rax (imm 0),
+            vpbroadcastd zmm7 eax,
+            mov r10 (imm 16),
+
+          label block,
+            cmp rax r9,
+            jae done,
+            mov rcx (imm 0),
+
+          label group,
+            -- Load 64 bytes of xq ONCE for all 4 rows (xq_off = rax * 8 via SIB!)
+            vmovdqu64 zmm2 (indexed rdx rax 8 0),
+            -- Row 0
+            vmovdqu ymm1 (indexed rdi r10 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm8 zmm7,
+            vpdpbusd zmm8 zmm0 zmm2,
+            -- Row 1: r11 = r10 + row_stride
+            lea r11 (indexed r10 rsi 1 0),
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm9 zmm7,
+            vpdpbusd zmm9 zmm0 zmm2,
+            -- Row 2: r11 += row_stride
+            add r11 rsi,
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm10 zmm7,
+            vpdpbusd zmm10 zmm0 zmm2,
+            -- Row 3: r11 += row_stride
+            add r11 rsi,
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vinserti64x4 zmm0 zmm0 ymm1 1,
+            vmovdqa64 zmm11 zmm7,
+            vpdpbusd zmm11 zmm0 zmm2,
+            -- Extract high halves -> ymm12..ymm15 and fold 8->4 lanes
+            vextracti64x4 ymm12 zmm8 1,
+            vextracti64x4 ymm13 zmm9 1,
+            vextracti64x4 ymm14 zmm10 1,
+            vextracti64x4 ymm15 zmm11 1,
+            vextracti128 xmm2 ymm8 1,
+            vpaddd xmm8 xmm8 xmm2,
+            vextracti128 xmm2 ymm9 1,
+            vpaddd xmm9 xmm9 xmm2,
+            vextracti128 xmm2 ymm10 1,
+            vpaddd xmm10 xmm10 xmm2,
+            vextracti128 xmm2 ymm11 1,
+            vpaddd xmm11 xmm11 xmm2,
+            vextracti128 xmm2 ymm12 1,
+            vpaddd xmm12 xmm12 xmm2,
+            vextracti128 xmm2 ymm13 1,
+            vpaddd xmm13 xmm13 xmm2,
+            vextracti128 xmm2 ymm14 1,
+            vpaddd xmm14 xmm14 xmm2,
+            vextracti128 xmm2 ymm15 1,
+            vpaddd xmm15 xmm15 xmm2,
+            -- 4x4 transpose-sum for low sub-block -> xmm8 = [r0, r1, r2, r3]
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            -- 4x4 transpose-sum for high sub-block -> xmm12 = [r0, r1, r2, r3]
+            vpunpckldq xmm0 xmm12 xmm13,
+            vpunpckhdq xmm1 xmm12 xmm13,
+            vpaddd xmm12 xmm0 xmm1,
+            vpunpckldq xmm0 xmm14 xmm15,
+            vpunpckhdq xmm1 xmm14 xmm15,
+            vpaddd xmm14 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm12 xmm14,
+            vpunpckhqdq xmm1 xmm12 xmm14,
+            vpaddd xmm12 xmm0 xmm1,
+            -- Store 8 i32s: [lo_r0..lo_r3, hi_r0..hi_r3]
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+            vmovdqu (indexed r8 rax 4 16) xmm12,
+            add r10 (imm 32),
+            add rax (imm 8),
+            inc rcx,
+            cmp rcx (imm 4),
+            jb group,
+
+            add r10 (imm 16),
+            jmp block,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let n_blocks = xq.len() / 256;
+    let row_stride = n_blocks * 144;
+    let mut b: usize = 0;
+    'q4k4r_ref_blocks: while b < n_blocks {
+        let mut g: usize = 0;
+        'q4k4r_ref_groups: while g < 4 {
+            let x_base = b * 256 + g * 64;
+            let mut r: usize = 0;
+            'q4k4r_ref_r: while r < 4 {
+                let qs_base = r * row_stride + b * 144 + 16 + g * 32;
+                let mut sum_lo: i32 = 0;
+                let mut sum_hi: i32 = 0;
+                let mut k: usize = 0;
+                'q4k4r_ref_k: while k < 32 {
+                    let q = w_4rows[qs_base + k];
+                    let ql = (q % 16) as i32;
+                    let qh = (q / 16) as i32;
+                    sum_lo += ql * (xq[x_base + k] as i32);
+                    sum_hi += qh * (xq[x_base + 32 + k] as i32);
+                    k += 1;
+                }
+                let out_base = (b * 8 + g * 2) * 4;
+                out[out_base + r] = sum_lo;
+                out[out_base + 4 + r] = sum_hi;
+                r += 1;
+            }
+            g += 1;
+        }
+        b += 1;
+    }
+}
+
+/// Computes all `16 * n_blocks` 16-element sub-block signed `(q6 - 32) * x` integer dot products
+/// for one Q6_K row against one Q8_0 activation vector (`xq`), using AVX-512 VNNI `vpdpbusd`.
+/// Output layout: `out[b * 16 + h * 8 + q * 2 + p]` (block b, half h in 0..2, quarter q in 0..4, part p in 0..2).
+pub asm fn q6k_row_dots_1x_vnni(row_bytes: &[u8], xq: &[i8], out: &mut [i32])
+    requires {
+        (length xq.now % 256 ≡ 0)
+        × (length row_bytes.now ≡ (length xq.now / 256) * 210)
+        × (length out.old ≡ (length xq.now / 256) * 16)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots { specs.Q6kSub16DotsMatch row_bytes.now xq.now out.new (length out.old) }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            -- rdi = row_bytes.ptr, rdx = xq.ptr, r8 = out.ptr, r9 = 16 * n_blocks
+            mov rax (imm 0x0f0f_0f0f),
+            vpbroadcastd zmm6 eax,
+            mov rax (imm 0x3030_3030),
+            vpbroadcastd zmm14 eax,
+            mov rax (imm 0x0101_0101),
+            vpbroadcastd zmm15 eax,
+            mov rax (imm 0),
+            vpbroadcastd zmm7 eax,
+            mov r10 (imm 0),
+
+          label block,
+            cmp rax r9,
+            jae done,
+            lea r11 (at r10 128),
+            mov rcx (imm 0),
+
+          label half,
+            -- Load ql0 (32B at r10), ql1 (32B at r10+32), qhv (32B at r10+128 - 32*rcx)
+            -- Note: at half h=0: ql_off = r10, qh_off = r11 (= base + 128)
+            -- At half h=1: r10 += 64, r11 += 32.
+            -- We set r11 = r10 + 128 at block start!
+            vmovdqu ymm1 (indexed rdi r10 1 0),
+            vmovdqu ymm2 (indexed rdi r10 1 32),
+            vmovdqu ymm3 (indexed rdi r11 1 0),
+            -- Build q1 = (ql0 & 0x0f) | ((qhv << 4) & 0x30) in ymm4
+            vpandb ymm4 ymm1 ymm6,
+            vpsllw ymm5 ymm3 4,
+            vpandb ymm5 ymm5 ymm14,
+            vporb ymm4 ymm4 ymm5,
+            -- Build q2 = (ql1 & 0x0f) | ((qhv << 2) & 0x30) in ymm5
+            vpandb ymm0 ymm2 ymm6,
+            vpsllw ymm5 ymm3 2,
+            vpandb ymm5 ymm5 ymm14,
+            vporb ymm5 ymm0 ymm5,
+            -- Combine [q1, q2] into zmm0 and dot against xq[rax*16 .. rax*16 + 64]
+            vinserti64x4 zmm0 zmm4 ymm5 1,
+            lea rsi (indexed rax rax 1 0),
+            vmovdqu64 zmm4 (indexed rdx rsi 8 0),
+            vmovdqa64 zmm8 zmm7,
+            vpdpbusd zmm8 zmm0 zmm4,
+            vmovdqa64 zmm9 zmm7,
+            vpdpbusd zmm9 zmm15 zmm4,
+            vpslld zmm9 zmm9 5,
+            vpsubd zmm8 zmm8 zmm9,
+            -- Fold zmm8 (4 x 128-bit lanes) -> xmm8 = [q1_lo, q1_hi, q2_lo, q2_hi]
+            vextracti64x4 ymm9 zmm8 1,
+            vextracti128 xmm10 ymm8 1,
+            vextracti128 xmm11 ymm9 1,
+            vpunpckldq xmm0 xmm8 xmm10,
+            vpunpckhdq xmm4 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm4,
+            vpunpckldq xmm0 xmm9 xmm11,
+            vpunpckhdq xmm4 xmm9 xmm11,
+            vpaddd xmm9 xmm0 xmm4,
+            vpunpcklqdq xmm0 xmm8 xmm9,
+            vpunpckhqdq xmm4 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm4,
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+
+            -- Build q3 = ((ql0 >> 4) & 0x0f) | (qhv & 0x30) in ymm4
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm4 ymm1 ymm6,
+            vpandb ymm5 ymm3 ymm14,
+            vporb ymm4 ymm4 ymm5,
+            -- Build q4 = ((ql1 >> 4) & 0x0f) | ((qhv >> 2) & 0x30) in ymm5
+            vpsrlw ymm2 ymm2 4,
+            vpandb ymm0 ymm2 ymm6,
+            vpsrlw ymm5 ymm3 2,
+            vpandb ymm5 ymm5 ymm14,
+            vporb ymm5 ymm0 ymm5,
+            -- Combine [q3, q4] into zmm0 and dot against xq[rax*16 + 64 .. rax*16 + 128]
+            vinserti64x4 zmm0 zmm4 ymm5 1,
+            vmovdqu64 zmm4 (indexed rdx rsi 8 64),
+            vmovdqa64 zmm8 zmm7,
+            vpdpbusd zmm8 zmm0 zmm4,
+            vmovdqa64 zmm9 zmm7,
+            vpdpbusd zmm9 zmm15 zmm4,
+            vpslld zmm9 zmm9 5,
+            vpsubd zmm8 zmm8 zmm9,
+            -- Fold zmm8 (4 x 128-bit lanes) -> xmm8 = [q3_lo, q3_hi, q4_lo, q4_hi]
+            vextracti64x4 ymm9 zmm8 1,
+            vextracti128 xmm10 ymm8 1,
+            vextracti128 xmm11 ymm9 1,
+            vpunpckldq xmm0 xmm8 xmm10,
+            vpunpckhdq xmm4 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm4,
+            vpunpckldq xmm0 xmm9 xmm11,
+            vpunpckhdq xmm4 xmm9 xmm11,
+            vpaddd xmm9 xmm0 xmm4,
+            vpunpcklqdq xmm0 xmm8 xmm9,
+            vpunpckhqdq xmm4 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm4,
+            vmovdqu (indexed r8 rax 4 16) xmm8,
+
+            add r10 (imm 64),
+            add r11 (imm 32),
+            add rax (imm 8),
+            inc rcx,
+            cmp rcx (imm 2),
+            jb half,
+
+            add r10 (imm 82),
+            jmp block,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let n_blocks = xq.len() / 256;
+    let mut b: usize = 0;
+    'q6k_ref_blocks: while b < n_blocks {
+        let mut h: usize = 0;
+        'q6k_ref_halves: while h < 2 {
+            let ql_base = b * 210 + h * 64;
+            let qh_base = b * 210 + 128 + h * 32;
+            let mut q: usize = 0;
+            'q6k_ref_q: while q < 4 {
+                let mut p: usize = 0;
+                'q6k_ref_p: while p < 2 {
+                    let l_off = p * 16;
+                    let x_base = b * 256 + h * 128 + q * 32 + l_off;
+                    let mut sum: i32 = 0;
+                    let mut k: usize = 0;
+                    'q6k_ref_k: while k < 16 {
+                        let l = l_off + k;
+                        let ql0 = row_bytes[ql_base + l];
+                        let ql1 = row_bytes[ql_base + 32 + l];
+                        let qhv = row_bytes[qh_base + l];
+                        let u6: i32 = if q == 0 {
+                            ((ql0 % 16) as i32) + ((qhv % 4) as i32) * 16
+                        } else if q == 1 {
+                            ((ql1 % 16) as i32) + (((qhv / 4) % 4) as i32) * 16
+                        } else if q == 2 {
+                            ((ql0 / 16) as i32) + (((qhv / 16) % 4) as i32) * 16
+                        } else {
+                            ((ql1 / 16) as i32) + ((qhv / 64) as i32) * 16
+                        };
+                        sum += (u6 - 32) * (xq[x_base + k] as i32);
+                        k += 1;
+                    }
+                    out[b * 16 + h * 8 + q * 2 + p] = sum;
+                    p += 1;
+                }
+                q += 1;
+            }
+            h += 1;
+        }
+        b += 1;
+    }
+}
+
+#[inline]
+pub fn checked_q4k_row_dots_1x_vnni(row_bytes: &[u8], xq: &[i8], out: &mut [i32]) -> bool {
+    if xq.len() % 256 != 0 { return false; }
+    let nb = xq.len() / 256;
+    if row_bytes.len() != nb * 144 || out.len() != nb * 8 { return false; }
+    q4k_row_dots_1x_vnni(row_bytes, xq, out);
+    true
+}
+
+#[inline]
+pub fn checked_q4k_row_dots_4tok_vnni(row_bytes: &[u8], xq_4tok: &[i8], out: &mut [i32]) -> bool {
+    if xq_4tok.len() % 1024 != 0 { return false; }
+    let nb = xq_4tok.len() / 1024;
+    if row_bytes.len() != nb * 144 || out.len() != nb * 32 { return false; }
+    q4k_row_dots_4tok_vnni(row_bytes, xq_4tok, out);
+    true
+}
+
+#[inline]
+pub fn checked_q8_0_row_dots_4row_vnni(w_4rows: &[u8], xq: &[i8], out: &mut [i32]) -> bool {
+    if xq.len() % 64 != 0 { return false; }
+    let nb = xq.len() / 32;
+    if w_4rows.len() % 136 != 0 || w_4rows.len() / 136 != nb || out.len() != nb * 4 { return false; }
+    q8_0_row_dots_4row_vnni(w_4rows, xq, out);
+    true
+}
+
+#[inline]
+pub fn checked_q8_0_row_dots_4tok_vnni(row_bytes: &[u8], xq_4tok: &[i8], out: &mut [i32]) -> bool {
+    if xq_4tok.len() % 256 != 0 { return false; }
+    let nb = xq_4tok.len() / 128;
+    if row_bytes.len() != nb * 34 || out.len() != nb * 4 { return false; }
+    q8_0_row_dots_4tok_vnni(row_bytes, xq_4tok, out);
+    true
+}
+
+#[inline]
+pub fn checked_q4k_row_dots_4row_vnni(w_4rows: &[u8], xq: &[i8], out: &mut [i32]) -> bool {
+    if xq.len() % 256 != 0 { return false; }
+    let nb = xq.len() / 256;
+    if w_4rows.len() % 576 != 0 || w_4rows.len() / 576 != nb || out.len() != nb * 32 { return false; }
+    q4k_row_dots_4row_vnni(w_4rows, xq, out);
+    true
+}
+
+#[inline]
+pub fn checked_q6k_row_dots_1x_vnni(row_bytes: &[u8], xq: &[i8], out: &mut [i32]) -> bool {
+    if xq.len() % 256 != 0 { return false; }
+    let nb = xq.len() / 256;
+    if row_bytes.len() % 210 != 0 || row_bytes.len() / 210 != nb || out.len() != nb * 16 { return false; }
+    q6k_row_dots_1x_vnni(row_bytes, xq, out);
+    true
+}
+
+
+// ============================================================================
+// Total Zero-Bounds-Check Scaling Drivers (Eliminates All Runtime Bounds Checks)
+// ============================================================================
+
+#[inline]
+fn to_f32(v: MaybeNan<f32>) -> f32 {
+    f32::from_bits(v.to_bits())
+}
+
+#[inline]
+fn i32_to_mn32(v: i32) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(v)
+}
+
+#[inline]
+fn u8_to_i8_twos(b: u8) -> i8 {
+    if b < 128 {
+        b as i8
+    } else {
+        ((b as i32) - 256) as i8
+    }
+}
+
+#[inline]
+fn f16_idx(lo: u8, hi: u8) -> usize
+    ensures { result < 65536 }
+{
+    (lo as usize) + (hi as usize) * 256
+}
+
+#[inline]
+fn q4k_sc_min(row: &[u8], base: usize, j: usize) -> (i32, i32)
+    requires {
+        (j < 8) × (base + 16 ≤ length row.now)
+    }
+{
+    if j < 4 {
+        let sc = (row[base + 4 + j] % 64) as i32;
+        let m = (row[base + 8 + j] % 64) as i32;
+        (sc, m)
+    } else {
+        let sc = ((row[base + 8 + j] % 16) + (row[base + j] / 64) * 16) as i32;
+        let m = ((row[base + 8 + j] / 16) + (row[base + 4 + j] / 64) * 16) as i32;
+        (sc, m)
+    }
+}
+
+#[inline]
+fn scale_q4k_1x_total(
+    row_bytes: &[u8],
+    dots: &[i32],
+    x_scales: &[f32],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+) -> f32
+    requires {
+        (length row_bytes.now ≡ n_blocks * 144)
+        × (length dots.now ≡ n_blocks * 8)
+        × (length x_scales.now ≡ n_blocks * 8)
+        × (length x_bsums.now ≡ n_blocks * 8)
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let base = b * 144;
+        let d = MaybeNan::<f32>::new(f16_lut[f16_idx(row_bytes[base], row_bytes[base + 1])]);
+        let dmin = MaybeNan::<f32>::new(f16_lut[f16_idx(row_bytes[base + 2], row_bytes[base + 3])]);
+        let mut sum_pos = MaybeNan::<f32>::new(0.0f32);
+        let mut sum_min = MaybeNan::<f32>::new(0.0f32);
+        let mut g: usize = 0;
+        'lg: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let (sc0, m0) = q4k_sc_min(row_bytes, base, is0);
+            let (sc1, m1) = q4k_sc_min(row_bytes, base, is1);
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb0]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb1]);
+            sum_pos = sum_pos
+                + xs0 * i32_to_mn32(sc0) * i32_to_mn32(dots[sb0])
+                + xs1 * i32_to_mn32(sc1) * i32_to_mn32(dots[sb1]);
+            sum_min = sum_min
+                + xs0 * i32_to_mn32(m0) * i32_to_mn32(x_bsums[sb0])
+                + xs1 * i32_to_mn32(m1) * i32_to_mn32(x_bsums[sb1]);
+            g += 1;
+        }
+        total = total + d * sum_pos - dmin * sum_min;
+        b += 1;
+    }
+    to_f32(total)
+}
+
+#[inline]
+fn scale_q4k_4row_total(
+    w_4rows: &[u8],
+    dots: &[i32],
+    x_scales: &[f32],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+    out4: &mut [f32],
+)
+    requires {
+        (length w_4rows.now ≡ n_blocks * 576)
+        × (length dots.now ≡ n_blocks * 32)
+        × (length x_scales.now ≡ n_blocks * 8)
+        × (length x_bsums.now ≡ n_blocks * 8)
+        × (length f16_lut.now ≡ 65536)
+        × (length out4.old ≡ 4)
+    }
+    ensures { length out4.new ≡ 4 }
+{
+    let row_stride = n_blocks * 144;
+    let mut tot0 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot1 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot2 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot3 = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let b0 = b * 144;
+        let b1 = row_stride + b0;
+        let b2 = 2 * row_stride + b0;
+        let b3 = 3 * row_stride + b0;
+        let d0 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b0], w_4rows[b0 + 1])]);
+        let dm0 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b0 + 2], w_4rows[b0 + 3])]);
+        let d1 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b1], w_4rows[b1 + 1])]);
+        let dm1 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b1 + 2], w_4rows[b1 + 3])]);
+        let d2 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b2], w_4rows[b2 + 1])]);
+        let dm2 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b2 + 2], w_4rows[b2 + 3])]);
+        let d3 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b3], w_4rows[b3 + 1])]);
+        let dm3 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[b3 + 2], w_4rows[b3 + 3])]);
+
+        let mut sp0 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm0 = MaybeNan::<f32>::new(0.0f32);
+        let mut sp1 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm1 = MaybeNan::<f32>::new(0.0f32);
+        let mut sp2 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm2 = MaybeNan::<f32>::new(0.0f32);
+        let mut sp3 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm3 = MaybeNan::<f32>::new(0.0f32);
+
+        let mut g: usize = 0;
+        'lg: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb0]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb1]);
+            let xb0 = i32_to_mn32(x_bsums[sb0]);
+            let xb1 = i32_to_mn32(x_bsums[sb1]);
+            let db0 = sb0 * 4;
+            let db1 = sb1 * 4;
+
+            let (sc00, m00) = q4k_sc_min(w_4rows, b0, is0);
+            let (sc01, m01) = q4k_sc_min(w_4rows, b0, is1);
+            sp0 = sp0 + xs0 * i32_to_mn32(sc00) * i32_to_mn32(dots[db0])
+                      + xs1 * i32_to_mn32(sc01) * i32_to_mn32(dots[db1]);
+            sm0 = sm0 + xs0 * i32_to_mn32(m00) * xb0
+                      + xs1 * i32_to_mn32(m01) * xb1;
+
+            let (sc10, m10) = q4k_sc_min(w_4rows, b1, is0);
+            let (sc11, m11) = q4k_sc_min(w_4rows, b1, is1);
+            sp1 = sp1 + xs0 * i32_to_mn32(sc10) * i32_to_mn32(dots[db0 + 1])
+                      + xs1 * i32_to_mn32(sc11) * i32_to_mn32(dots[db1 + 1]);
+            sm1 = sm1 + xs0 * i32_to_mn32(m10) * xb0
+                      + xs1 * i32_to_mn32(m11) * xb1;
+
+            let (sc20, m20) = q4k_sc_min(w_4rows, b2, is0);
+            let (sc21, m21) = q4k_sc_min(w_4rows, b2, is1);
+            sp2 = sp2 + xs0 * i32_to_mn32(sc20) * i32_to_mn32(dots[db0 + 2])
+                      + xs1 * i32_to_mn32(sc21) * i32_to_mn32(dots[db1 + 2]);
+            sm2 = sm2 + xs0 * i32_to_mn32(m20) * xb0
+                      + xs1 * i32_to_mn32(m21) * xb1;
+
+            let (sc30, m30) = q4k_sc_min(w_4rows, b3, is0);
+            let (sc31, m31) = q4k_sc_min(w_4rows, b3, is1);
+            sp3 = sp3 + xs0 * i32_to_mn32(sc30) * i32_to_mn32(dots[db0 + 3])
+                      + xs1 * i32_to_mn32(sc31) * i32_to_mn32(dots[db1 + 3]);
+            sm3 = sm3 + xs0 * i32_to_mn32(m30) * xb0
+                      + xs1 * i32_to_mn32(m31) * xb1;
+
+            g += 1;
+        }
+        tot0 = tot0 + d0 * sp0 - dm0 * sm0;
+        tot1 = tot1 + d1 * sp1 - dm1 * sm1;
+        tot2 = tot2 + d2 * sp2 - dm2 * sm2;
+        tot3 = tot3 + d3 * sp3 - dm3 * sm3;
+        b += 1;
+    }
+    out4[0] = to_f32(tot0);
+    out4[1] = to_f32(tot1);
+    out4[2] = to_f32(tot2);
+    out4[3] = to_f32(tot3);
+}
+
+#[inline]
+fn scale_q4k_4tok_total(
+    row_bytes: &[u8],
+    dots: &[i32],
+    xs_4tok: &[f32],
+    xb_4tok: &[i32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+    out4: &mut [f32],
+)
+    requires {
+        (length row_bytes.now ≡ n_blocks * 144)
+        × (length dots.now ≡ n_blocks * 32)
+        × (length xs_4tok.now ≡ n_blocks * 32)
+        × (length xb_4tok.now ≡ n_blocks * 32)
+        × (length f16_lut.now ≡ 65536)
+        × (length out4.old ≡ 4)
+    }
+    ensures { length out4.new ≡ 4 }
+{
+    let n_sb = n_blocks * 8;
+    let mut tot0 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot1 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot2 = MaybeNan::<f32>::new(0.0f32);
+    let mut tot3 = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let base = b * 144;
+        let d = MaybeNan::<f32>::new(f16_lut[f16_idx(row_bytes[base], row_bytes[base + 1])]);
+        let dmin = MaybeNan::<f32>::new(f16_lut[f16_idx(row_bytes[base + 2], row_bytes[base + 3])]);
+        let mut sp0 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm0 = MaybeNan::<f32>::new(0.0f32);
+        let mut sp1 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm1 = MaybeNan::<f32>::new(0.0f32);
+        let mut sp2 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm2 = MaybeNan::<f32>::new(0.0f32);
+        let mut sp3 = MaybeNan::<f32>::new(0.0f32);
+        let mut sm3 = MaybeNan::<f32>::new(0.0f32);
+        let mut g: usize = 0;
+        'lg: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let (sc0, m0) = q4k_sc_min(row_bytes, base, is0);
+            let (sc1, m1) = q4k_sc_min(row_bytes, base, is1);
+            let fsc0 = i32_to_mn32(sc0);
+            let fsc1 = i32_to_mn32(sc1);
+            let fm0 = i32_to_mn32(m0);
+            let fm1 = i32_to_mn32(m1);
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let db0 = sb0 * 4;
+            let db1 = sb1 * 4;
+
+            let s00 = MaybeNan::<f32>::new(xs_4tok[sb0]);
+            let s01 = MaybeNan::<f32>::new(xs_4tok[sb1]);
+            sp0 = sp0 + s00 * fsc0 * i32_to_mn32(dots[db0])
+                      + s01 * fsc1 * i32_to_mn32(dots[db1]);
+            sm0 = sm0 + s00 * fm0 * i32_to_mn32(xb_4tok[sb0])
+                      + s01 * fm1 * i32_to_mn32(xb_4tok[sb1]);
+
+            let s10 = MaybeNan::<f32>::new(xs_4tok[n_sb + sb0]);
+            let s11 = MaybeNan::<f32>::new(xs_4tok[n_sb + sb1]);
+            sp1 = sp1 + s10 * fsc0 * i32_to_mn32(dots[db0 + 1])
+                      + s11 * fsc1 * i32_to_mn32(dots[db1 + 1]);
+            sm1 = sm1 + s10 * fm0 * i32_to_mn32(xb_4tok[n_sb + sb0])
+                      + s11 * fm1 * i32_to_mn32(xb_4tok[n_sb + sb1]);
+
+            let s20 = MaybeNan::<f32>::new(xs_4tok[2 * n_sb + sb0]);
+            let s21 = MaybeNan::<f32>::new(xs_4tok[2 * n_sb + sb1]);
+            sp2 = sp2 + s20 * fsc0 * i32_to_mn32(dots[db0 + 2])
+                      + s21 * fsc1 * i32_to_mn32(dots[db1 + 2]);
+            sm2 = sm2 + s20 * fm0 * i32_to_mn32(xb_4tok[2 * n_sb + sb0])
+                      + s21 * fm1 * i32_to_mn32(xb_4tok[2 * n_sb + sb1]);
+
+            let s30 = MaybeNan::<f32>::new(xs_4tok[3 * n_sb + sb0]);
+            let s31 = MaybeNan::<f32>::new(xs_4tok[3 * n_sb + sb1]);
+            sp3 = sp3 + s30 * fsc0 * i32_to_mn32(dots[db0 + 3])
+                      + s31 * fsc1 * i32_to_mn32(dots[db1 + 3]);
+            sm3 = sm3 + s30 * fm0 * i32_to_mn32(xb_4tok[3 * n_sb + sb0])
+                      + s31 * fm1 * i32_to_mn32(xb_4tok[3 * n_sb + sb1]);
+
+            g += 1;
+        }
+        tot0 = tot0 + d * sp0 - dmin * sm0;
+        tot1 = tot1 + d * sp1 - dmin * sm1;
+        tot2 = tot2 + d * sp2 - dmin * sm2;
+        tot3 = tot3 + d * sp3 - dmin * sm3;
+        b += 1;
+    }
+    out4[0] = to_f32(tot0);
+    out4[1] = to_f32(tot1);
+    out4[2] = to_f32(tot2);
+    out4[3] = to_f32(tot3);
+}
+
+#[inline]
+fn scale_q6k_1x_total(
+    row_bytes: &[u8],
+    dots: &[i32],
+    x_scales: &[f32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+) -> f32
+    requires {
+        (length row_bytes.now ≡ n_blocks * 210)
+        × (length dots.now ≡ n_blocks * 16)
+        × (length x_scales.now ≡ n_blocks * 8)
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let base = b * 210;
+        let d = MaybeNan::<f32>::new(f16_lut[f16_idx(row_bytes[base + 208], row_bytes[base + 209])]);
+        let mut block_acc = MaybeNan::<f32>::new(0.0f32);
+        let mut h: usize = 0;
+        'lh: while h < 2 {
+            let sc_off = base + 192 + h * 8;
+            let sb_base = b * 8 + h * 4;
+            let db_base = b * 16 + h * 8;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb_base]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb_base + 1]);
+            let xs2 = MaybeNan::<f32>::new(x_scales[sb_base + 2]);
+            let xs3 = MaybeNan::<f32>::new(x_scales[sb_base + 3]);
+            let mut p: usize = 0;
+            'lp: while p < 2 {
+                let s1 = u8_to_i8_twos(row_bytes[sc_off + p]) as i32;
+                let s2 = u8_to_i8_twos(row_bytes[sc_off + p + 2]) as i32;
+                let s3 = u8_to_i8_twos(row_bytes[sc_off + p + 4]) as i32;
+                let s4 = u8_to_i8_twos(row_bytes[sc_off + p + 6]) as i32;
+                block_acc = block_acc
+                    + xs0 * i32_to_mn32(s1) * i32_to_mn32(dots[db_base + p])
+                    + xs1 * i32_to_mn32(s2) * i32_to_mn32(dots[db_base + 2 + p])
+                    + xs2 * i32_to_mn32(s3) * i32_to_mn32(dots[db_base + 4 + p])
+                    + xs3 * i32_to_mn32(s4) * i32_to_mn32(dots[db_base + 6 + p]);
+                p += 1;
+            }
+            h += 1;
+        }
+        total = total + d * block_acc;
+        b += 1;
+    }
+    to_f32(total)
+}
+
+#[inline]
+fn scale_q8_0_4row_total(
+    w_4rows: &[u8],
+    dots: &[i32],
+    x_scales: &[f32],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+    out4: &mut [f32],
+)
+    requires {
+        (length w_4rows.now ≡ n_blocks * 136)
+        × (length dots.now ≡ n_blocks * 4)
+        × (length x_scales.now ≡ n_blocks)
+        × (length x_bsums.now ≡ n_blocks)
+        × (length f16_lut.now ≡ 65536)
+        × (length out4.old ≡ 4)
+    }
+    ensures { length out4.new ≡ 4 }
+{
+    let row_stride = n_blocks * 34;
+    let c128 = MaybeNan::<f32>::new(128.0f32);
+    let mut a0 = MaybeNan::<f32>::new(0.0f32);
+    let mut a1 = MaybeNan::<f32>::new(0.0f32);
+    let mut a2 = MaybeNan::<f32>::new(0.0f32);
+    let mut a3 = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let xs = MaybeNan::<f32>::new(x_scales[b]);
+        let bias = c128 * i32_to_mn32(x_bsums[b]);
+        let o0 = b * 34;
+        let o1 = row_stride + o0;
+        let o2 = 2 * row_stride + o0;
+        let o3 = 3 * row_stride + o0;
+        let db = b * 4;
+        let d0 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[o0], w_4rows[o0 + 1])]);
+        let d1 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[o1], w_4rows[o1 + 1])]);
+        let d2 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[o2], w_4rows[o2 + 1])]);
+        let d3 = MaybeNan::<f32>::new(f16_lut[f16_idx(w_4rows[o3], w_4rows[o3 + 1])]);
+        a0 = a0 + (d0 * xs) * (i32_to_mn32(dots[db]) - bias);
+        a1 = a1 + (d1 * xs) * (i32_to_mn32(dots[db + 1]) - bias);
+        a2 = a2 + (d2 * xs) * (i32_to_mn32(dots[db + 2]) - bias);
+        a3 = a3 + (d3 * xs) * (i32_to_mn32(dots[db + 3]) - bias);
+        b += 1;
+    }
+    out4[0] = to_f32(a0);
+    out4[1] = to_f32(a1);
+    out4[2] = to_f32(a2);
+    out4[3] = to_f32(a3);
+}
+
+#[inline]
+fn scale_q8_0_4tok_total(
+    row_bytes: &[u8],
+    dots: &[i32],
+    xs_4tok: &[f32],
+    xb_4tok: &[i32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+    out4: &mut [f32],
+)
+    requires {
+        (length row_bytes.now ≡ n_blocks * 34)
+        × (length dots.now ≡ n_blocks * 4)
+        × (length xs_4tok.now ≡ n_blocks * 4)
+        × (length xb_4tok.now ≡ n_blocks * 4)
+        × (length f16_lut.now ≡ 65536)
+        × (length out4.old ≡ 4)
+    }
+    ensures { length out4.new ≡ 4 }
+{
+    let c128 = MaybeNan::<f32>::new(128.0f32);
+    let mut a0 = MaybeNan::<f32>::new(0.0f32);
+    let mut a1 = MaybeNan::<f32>::new(0.0f32);
+    let mut a2 = MaybeNan::<f32>::new(0.0f32);
+    let mut a3 = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let o0 = b * 34;
+        let dw = MaybeNan::<f32>::new(f16_lut[f16_idx(row_bytes[o0], row_bytes[o0 + 1])]);
+        let db = b * 4;
+        a0 = a0 + (dw * MaybeNan::<f32>::new(xs_4tok[b])) * (i32_to_mn32(dots[db]) - c128 * i32_to_mn32(xb_4tok[b]));
+        a1 = a1 + (dw * MaybeNan::<f32>::new(xs_4tok[n_blocks + b])) * (i32_to_mn32(dots[db + 1]) - c128 * i32_to_mn32(xb_4tok[n_blocks + b]));
+        a2 = a2 + (dw * MaybeNan::<f32>::new(xs_4tok[2 * n_blocks + b])) * (i32_to_mn32(dots[db + 2]) - c128 * i32_to_mn32(xb_4tok[2 * n_blocks + b]));
+        a3 = a3 + (dw * MaybeNan::<f32>::new(xs_4tok[3 * n_blocks + b])) * (i32_to_mn32(dots[db + 3]) - c128 * i32_to_mn32(xb_4tok[3 * n_blocks + b]));
+        b += 1;
+    }
+    out4[0] = to_f32(a0);
+    out4[1] = to_f32(a1);
+    out4[2] = to_f32(a2);
+    out4[3] = to_f32(a3);
+}
+
+pub fn vnni_q4k_matvec_rows(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_cols: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    dots: &mut [i32],
+    out: &mut [f32],
+) -> bool {
+    if n_cols == 0 || n_cols > 1_073_741_824 || n_cols % 256 != 0 || f16_lut.len() != 65536 { return false; }
+    if row_start > row_end { return false; }
+    let rows = row_end - row_start;
+    if out.len() != rows { return false; }
+    let nb = n_cols / 256;
+    let n_sb = nb * 8;
+    if x_quants.len() != n_cols || x_scales.len() != n_sb || x_bsums.len() != n_sb { return false; }
+    let row_stride = nb * 144;
+    if row_stride == 0 || tensor_bytes.len() / row_stride < row_end { return false; }
+    if dots.len() < nb * 32 { return false; }
+
+    let step4 = 4 * row_stride;
+    let mut w_off = row_start * row_stride;
+    let mut i: usize = 0;
+    'r4: while i + 4 <= rows && w_off + step4 <= tensor_bytes.len() {
+        let w4 = &tensor_bytes[w_off..w_off + step4];
+        let dslice = &mut dots[..nb * 32];
+        q4k_row_dots_4row_vnni(w4, x_quants, dslice);
+        scale_q4k_4row_total(w4, dslice, x_scales, x_bsums, f16_lut, nb, &mut out[i..i + 4]);
+        w_off += step4;
+        i += 4;
+    }
+    'r1: while i < rows && w_off + row_stride <= tensor_bytes.len() {
+        let w1 = &tensor_bytes[w_off..w_off + row_stride];
+        let dslice = &mut dots[..n_sb];
+        q4k_row_dots_1x_vnni(w1, x_quants, dslice);
+        out[i] = scale_q4k_1x_total(w1, dslice, x_scales, x_bsums, f16_lut, nb);
+        w_off += row_stride;
+        i += 1;
+    }
+    i == rows
+}
+
+pub fn vnni_q4k_batch_rows(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    dots: &mut [i32],
+    out: &mut [f32],
+) -> bool {
+    if n_cols == 0 || n_cols > 1_073_741_824 || n_cols % 256 != 0 || batch_len == 0 || f16_lut.len() != 65536 { return false; }
+    if row_start > row_end { return false; }
+    let rows = row_end - row_start;
+    if out.len() % batch_len != 0 || out.len() / batch_len != rows { return false; }
+    let nb = n_cols / 256;
+    let n_sb = nb * 8;
+    if x_quants.len() % n_cols != 0 || x_quants.len() / n_cols != batch_len { return false; }
+    if x_scales.len() % n_sb != 0 || x_scales.len() / n_sb != batch_len { return false; }
+    if x_bsums.len() % n_sb != 0 || x_bsums.len() / n_sb != batch_len { return false; }
+    let row_stride = nb * 144;
+    if row_stride == 0 || tensor_bytes.len() / row_stride < row_end { return false; }
+    if dots.len() < nb * 32 { return false; }
+    let q_step4 = 4 * n_cols;
+    let s_step4 = 4 * n_sb;
+
+    let mut w_off = row_start * row_stride;
+    let mut out_row: usize = 0;
+    let mut i: usize = 0;
+    'li: while i < rows && w_off + row_stride <= tensor_bytes.len() && out_row + batch_len <= out.len() {
+        let w1 = &tensor_bytes[w_off..w_off + row_stride];
+        let mut xq_off: usize = 0;
+        let mut xs_off: usize = 0;
+        let mut tok: usize = 0;
+        't4: while tok + 4 <= batch_len
+            && xq_off + q_step4 <= x_quants.len()
+            && xs_off + s_step4 <= x_scales.len()
+            && xs_off + s_step4 <= x_bsums.len()
+        {
+            let xq4 = &x_quants[xq_off..xq_off + q_step4];
+            let xs4 = &x_scales[xs_off..xs_off + s_step4];
+            let xb4 = &x_bsums[xs_off..xs_off + s_step4];
+            let dslice = &mut dots[..nb * 32];
+            q4k_row_dots_4tok_vnni(w1, xq4, dslice);
+            scale_q4k_4tok_total(w1, dslice, xs4, xb4, f16_lut, nb, &mut out[out_row + tok..out_row + tok + 4]);
+            xq_off += q_step4;
+            xs_off += s_step4;
+            tok += 4;
+        }
+        't1: while tok < batch_len
+            && xq_off + n_cols <= x_quants.len()
+            && xs_off + n_sb <= x_scales.len()
+            && xs_off + n_sb <= x_bsums.len()
+        {
+            let xq1 = &x_quants[xq_off..xq_off + n_cols];
+            let xs1 = &x_scales[xs_off..xs_off + n_sb];
+            let xb1 = &x_bsums[xs_off..xs_off + n_sb];
+            let dslice = &mut dots[..n_sb];
+            q4k_row_dots_1x_vnni(w1, xq1, dslice);
+            out[out_row + tok] = scale_q4k_1x_total(w1, dslice, xs1, xb1, f16_lut, nb);
+            xq_off += n_cols;
+            xs_off += n_sb;
+            tok += 1;
+        }
+        if tok != batch_len { return false; }
+        w_off += row_stride;
+        out_row += batch_len;
+        i += 1;
+    }
+    i == rows
+}
+
+pub fn vnni_q6k_matvec_rows(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_cols: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    f16_lut: &[f32],
+    dots: &mut [i32],
+    out: &mut [f32],
+) -> bool {
+    if n_cols == 0 || n_cols > 1_073_741_824 || n_cols % 256 != 0 || f16_lut.len() != 65536 { return false; }
+    if row_start > row_end { return false; }
+    let rows = row_end - row_start;
+    if out.len() != rows { return false; }
+    let nb = n_cols / 256;
+    let n_sb = nb * 8;
+    if x_quants.len() != n_cols || x_scales.len() != n_sb { return false; }
+    let row_stride = nb * 210;
+    if row_stride == 0 || tensor_bytes.len() / row_stride < row_end { return false; }
+    if dots.len() < nb * 16 { return false; }
+
+    let mut w_off = row_start * row_stride;
+    let mut i: usize = 0;
+    'li: while i < rows && w_off + row_stride <= tensor_bytes.len() {
+        let w1 = &tensor_bytes[w_off..w_off + row_stride];
+        let dslice = &mut dots[..nb * 16];
+        q6k_row_dots_1x_vnni(w1, x_quants, dslice);
+        out[i] = scale_q6k_1x_total(w1, dslice, x_scales, f16_lut, nb);
+        w_off += row_stride;
+        i += 1;
+    }
+    i == rows
+}
+
+pub fn vnni_q6k_batch_rows(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    f16_lut: &[f32],
+    dots: &mut [i32],
+    out: &mut [f32],
+) -> bool {
+    if n_cols == 0 || n_cols > 1_073_741_824 || n_cols % 256 != 0 || batch_len == 0 || f16_lut.len() != 65536 { return false; }
+    if row_start > row_end { return false; }
+    let rows = row_end - row_start;
+    if out.len() % batch_len != 0 || out.len() / batch_len != rows { return false; }
+    let nb = n_cols / 256;
+    let n_sb = nb * 8;
+    if x_quants.len() % n_cols != 0 || x_quants.len() / n_cols != batch_len { return false; }
+    if x_scales.len() % n_sb != 0 || x_scales.len() / n_sb != batch_len { return false; }
+    let row_stride = nb * 210;
+    if row_stride == 0 || tensor_bytes.len() / row_stride < row_end { return false; }
+    if dots.len() < nb * 16 { return false; }
+
+    let mut w_off = row_start * row_stride;
+    let mut out_row: usize = 0;
+    let mut i: usize = 0;
+    'li: while i < rows && w_off + row_stride <= tensor_bytes.len() && out_row + batch_len <= out.len() {
+        let w1 = &tensor_bytes[w_off..w_off + row_stride];
+        let mut xq_off: usize = 0;
+        let mut xs_off: usize = 0;
+        let mut tok: usize = 0;
+        'lt: while tok < batch_len
+            && xq_off + n_cols <= x_quants.len()
+            && xs_off + n_sb <= x_scales.len()
+        {
+            let xq1 = &x_quants[xq_off..xq_off + n_cols];
+            let xs1 = &x_scales[xs_off..xs_off + n_sb];
+            let dslice = &mut dots[..nb * 16];
+            q6k_row_dots_1x_vnni(w1, xq1, dslice);
+            out[out_row + tok] = scale_q6k_1x_total(w1, dslice, xs1, f16_lut, nb);
+            xq_off += n_cols;
+            xs_off += n_sb;
+            tok += 1;
+        }
+        if tok != batch_len { return false; }
+        w_off += row_stride;
+        out_row += batch_len;
+        i += 1;
+    }
+    i == rows
+}
+
+/// Processes `4 * ((row_end - row_start) / 4)` rows of Q8_0 via AVX-512 VNNI 4-row kernel.
+/// Returns the number of rows written (`<= row_end - row_start`); caller finishes any 0..3 tail rows.
+pub fn vnni_q8_0_matvec_rows4(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_cols: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    dots: &mut [i32],
+    out: &mut [f32],
+) -> usize {
+    if n_cols == 0 || n_cols > 1_073_741_824 || n_cols % 64 != 0 || f16_lut.len() != 65536 { return 0; }
+    if row_start > row_end { return 0; }
+    let rows = row_end - row_start;
+    if out.len() != rows { return 0; }
+    let nb = n_cols / 32;
+    if x_quants.len() != n_cols || x_scales.len() != nb || x_bsums.len() != nb { return 0; }
+    let row_stride = nb * 34;
+    if row_stride == 0 || tensor_bytes.len() / row_stride < row_end { return 0; }
+    if dots.len() < nb * 4 { return 0; }
+
+    let step4 = 4 * row_stride;
+    let mut w_off = row_start * row_stride;
+    let mut i: usize = 0;
+    'r4: while i + 4 <= rows && w_off + step4 <= tensor_bytes.len() {
+        let w4 = &tensor_bytes[w_off..w_off + step4];
+        let dslice = &mut dots[..nb * 4];
+        q8_0_row_dots_4row_vnni(w4, x_quants, dslice);
+        scale_q8_0_4row_total(w4, dslice, x_scales, x_bsums, f16_lut, nb, &mut out[i..i + 4]);
+        w_off += step4;
+        i += 4;
+    }
+    i
+}
+
+/// Processes `4 * (batch_len / 4)` tokens per row of Q8_0 via AVX-512 VNNI 4-token kernel.
+/// Returns the number of tokens per row written (`<= batch_len`); caller finishes any 0..3 tail tokens.
+pub fn vnni_q8_0_batch_rows4(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    dots: &mut [i32],
+    out: &mut [f32],
+) -> usize {
+    if n_cols == 0 || n_cols > 1_073_741_824 || n_cols % 64 != 0 || batch_len == 0 || f16_lut.len() != 65536 { return 0; }
+    if row_start > row_end { return 0; }
+    let rows = row_end - row_start;
+    if out.len() % batch_len != 0 || out.len() / batch_len != rows { return 0; }
+    let nb = n_cols / 32;
+    if x_quants.len() % n_cols != 0 || x_quants.len() / n_cols != batch_len { return 0; }
+    if x_scales.len() % nb != 0 || x_scales.len() / nb != batch_len { return 0; }
+    if x_bsums.len() % nb != 0 || x_bsums.len() / nb != batch_len { return 0; }
+    let row_stride = nb * 34;
+    if row_stride == 0 || tensor_bytes.len() / row_stride < row_end { return 0; }
+    if dots.len() < nb * 4 { return 0; }
+    let q_step4 = 4 * n_cols;
+    let s_step4 = 4 * nb;
+
+    let tok_done = (batch_len / 4) * 4;
+    let mut w_off = row_start * row_stride;
+    let mut out_row: usize = 0;
+    let mut i: usize = 0;
+    'li: while i < rows && w_off + row_stride <= tensor_bytes.len() && out_row + batch_len <= out.len() {
+        let w1 = &tensor_bytes[w_off..w_off + row_stride];
+        let mut xq_off: usize = 0;
+        let mut xs_off: usize = 0;
+        let mut tok: usize = 0;
+        't4: while tok + 4 <= batch_len
+            && xq_off + q_step4 <= x_quants.len()
+            && xs_off + s_step4 <= x_scales.len()
+            && xs_off + s_step4 <= x_bsums.len()
+        {
+            let xq4 = &x_quants[xq_off..xq_off + q_step4];
+            let xs4 = &x_scales[xs_off..xs_off + s_step4];
+            let xb4 = &x_bsums[xs_off..xs_off + s_step4];
+            let dslice = &mut dots[..nb * 4];
+            q8_0_row_dots_4tok_vnni(w1, xq4, dslice);
+            scale_q8_0_4tok_total(w1, dslice, xs4, xb4, f16_lut, nb, &mut out[out_row + tok..out_row + tok + 4]);
+            xq_off += q_step4;
+            xs_off += s_step4;
+            tok += 4;
+        }
+        if tok != tok_done { return 0; }
+        w_off += row_stride;
+        out_row += batch_len;
+        i += 1;
+    }
+    if i != rows { return 0; }
+    tok_done
+}

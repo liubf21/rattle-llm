@@ -1,0 +1,403 @@
+from RattleGenerated.Prelude use List, ThisTarget, inl, inr
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+pub mod Common
+pub mod Q4kVnni
+pub mod Q4k4TokVnni
+pub mod Q4k4RowVnni
+pub mod Q6kVnni
+pub mod Q8Vnni
+from Rattle.rattle_kernels_avx512.crate.needs {𝓁} use
+    q4k_row_dots_1x_vnni-q4k_ref_groups-preserved-goal,
+    q4k_row_dots_1x_vnni-q4k_ref_k-init-goal,
+    q4k_row_dots_1x_vnni-q4k_ref_k-preserved-goal,
+    q4k_row_dots_1x_vnni-returns-clause-dots-goal,
+    q4k_row_dots_4row_vnni-q4k4r_ref_groups-preserved-goal,
+    q4k_row_dots_4row_vnni-q4k4r_ref_k-init-goal,
+    q4k_row_dots_4row_vnni-q4k4r_ref_k-preserved-goal,
+    q4k_row_dots_4row_vnni-q4k4r_ref_r-preserved-goal,
+    q4k_row_dots_4row_vnni-returns-clause-dots-goal,
+    q4k_row_dots_4tok_vnni-q4k4_ref_groups-preserved-goal,
+    q4k_row_dots_4tok_vnni-q4k4_ref_k-init-goal,
+    q4k_row_dots_4tok_vnni-q4k4_ref_k-preserved-goal,
+    q4k_row_dots_4tok_vnni-q4k4_ref_t-preserved-goal,
+    q4k_row_dots_4tok_vnni-returns-clause-dots-goal,
+    q6k_row_dots_1x_vnni-q6k_ref_k-init-goal,
+    q6k_row_dots_1x_vnni-q6k_ref_k-preserved-goal,
+    q6k_row_dots_1x_vnni-q6k_ref_p-preserved-goal,
+    q6k_row_dots_1x_vnni-returns-clause-dots-goal,
+    q8_0_row_dots_4row_vnni-overflow_add-sum-goal,
+    q8_0_row_dots_4row_vnni-overflow_mul-sum-goal,
+    q8_0_row_dots_4row_vnni-q84r_ref_k-init-goal,
+    q8_0_row_dots_4row_vnni-q84r_ref_k-preserved-goal,
+    q8_0_row_dots_4row_vnni-q84r_ref_r-preserved-goal,
+    q8_0_row_dots_4row_vnni-returns-clause-dots-goal,
+    q8_0_row_dots_4tok_vnni-overflow_add-sum-goal,
+    q8_0_row_dots_4tok_vnni-overflow_mul-sum-goal,
+    q8_0_row_dots_4tok_vnni-q84t_ref_k-init-goal,
+    q8_0_row_dots_4tok_vnni-q84t_ref_k-preserved-goal,
+    q8_0_row_dots_4tok_vnni-q84t_ref_t-preserved-goal,
+    q8_0_row_dots_4tok_vnni-returns-clause-dots-goal
+from Rattle.rattle_kernels_avx512.specs use
+    Q4k4RowDotsMatch, Q4k4TokDotsMatch, Q4kSubblockDotsMatch, Q6kSub16DotsMatch,
+    Q84RowDotsMatch, Q84TokDotsMatch, q4k_dot_hi, q4k_dot_lo, q4k_subblock_dot,
+    q4k_subblock_dot_4row, q4k_subblock_dot_4tok, q6k_dot16, q6k_sub16_dot, q6k_u6,
+    q8_4row_dot, q8_4tok_dot, q8_shifted_dot
+from RattleIntegers.Integer use negative, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, get_or, get_or-set-ne, length, length-set, set
+from std.List use [], ◌∷◌
+from std.Option use some as Some
+from std.Path use refl, ◌≡◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.rattle_kernels_avx512.crate.proofs.Q4kVnni {𝓁} use q4k_row_dots_1x_vnni-asm-by_hand
+pub from Rattle.rattle_kernels_avx512.crate.proofs.Q4k4TokVnni {𝓁} use q4k_row_dots_4tok_vnni-asm-by_hand
+pub from Rattle.rattle_kernels_avx512.crate.proofs.Q4k4RowVnni {𝓁} use q4k_row_dots_4row_vnni-asm-by_hand
+pub from Rattle.rattle_kernels_avx512.crate.proofs.Q6kVnni {𝓁} use q6k_row_dots_1x_vnni-asm-by_hand
+pub from Rattle.rattle_kernels_avx512.crate.proofs.Q8Vnni {𝓁} use
+    q8_0_row_dots_4row_vnni-asm-by_hand, q8_0_row_dots_4tok_vnni-asm-by_hand
+from Rattle.rattle_kernels_avx512.crate.proofs.Common {𝓁} use bxor_128_lt
+
+get_or_of_get_elem : {A : Type 0} (xs : List A) (i : ℕ) (v d : A)
+    → get_elem? xs i ≡ Some v
+    → get_or xs i d ≡ v
+get_or_of_get_elem [] _ _ _ h = absurd grind_qf
+get_or_of_get_elem (x ∷ _) zero _ _ h = grind_qf
+get_or_of_get_elem (_ ∷ xs) (suc i) v d h = get_or_of_get_elem xs i v d h
+
+get_or_set_eq : {A : Type 0} (xs : List A) (i : ℕ) (v d : A)
+    → i < length xs
+    → get_or (set xs i v) i d ≡ v
+get_or_set_eq [] _ _ _ h = absurd omega
+get_or_set_eq (_ ∷ _) zero _ _ h = refl
+get_or_set_eq (_ ∷ xs) (suc i) v d h = get_or_set_eq xs i v d omega
+
+-- 1x ref proofs
+pub q4k_row_dots_1x_vnni-q4k_ref_k-init : q4k_row_dots_1x_vnni-q4k_ref_k-init-goal
+unfolding q4k_dot_lo q4k_dot_hi
+q4k_row_dots_1x_vnni-q4k_ref_k-init known = grind_qf
+
+pub q4k_row_dots_1x_vnni-q4k_ref_k-preserved : q4k_row_dots_1x_vnni-q4k_ref_k-preserved-goal
+unfolding q4k_dot_lo q4k_dot_hi
+q4k_row_dots_1x_vnni-q4k_ref_k-preserved known =
+    let k = known.q4k_ref_k.k in
+    let rq = get_or_of_get_elem known.args.row_bytes.now (known.qs_base.result + k) known.element-row_bytes.value 0 known.element-row_bytes.is in
+    let x1 = get_or_of_get_elem known.args.xq.now (known.x_base.result + k) known.element-xq.value (pos 0) known.element-xq.is in
+    let x2 = get_or_of_get_elem known.args.xq.now (known.x_base.result + 32 + k) known.element-xq-2.value (pos 0) known.element-xq-2.is in
+    let k_step : known.k.result ≡ suc k = omega in
+    rw (k_step, rq, x1, x2) (grind (known.q4k_ref_k.invariant, known.ranges-q, known.ranges-xq, known.ranges-xq-2, known.ql.is, known.qh.is, known.sum_lo.is, known.sum_hi.is))
+
+pub q4k_row_dots_1x_vnni-q4k_ref_groups-preserved : q4k_row_dots_1x_vnni-q4k_ref_groups-preserved-goal
+unfolding q4k_subblock_dot
+q4k_row_dots_1x_vnni-q4k_ref_groups-preserved known =
+    let inv = known.q4k_ref_groups.invariant in
+    let kinv = known.q4k_ref_k.invariant in
+    let keq : known.q4k_ref_k.k ≡ 32 = omega in
+    let b = known.q4k_ref_blocks.b in
+    let g = known.q4k_ref_groups.g in
+    let idx = b * 8 + g * 2 in
+    let out0 = known.q4k_ref_groups.out in
+    let out1 = set out0 idx known.q4k_ref_k.sum_lo in
+    (omega,
+     rw (length-set out1 (idx + 1) _, length-set out0 idx _) inv.1,
+     λ s hs.
+       grind_qf (inv.2 s, keq, kinv.1, kinv.2,
+                 get_or_set_eq out0 idx known.q4k_ref_k.sum_lo (pos 0) omega,
+                 get_or-set-ne out0 idx s known.q4k_ref_k.sum_lo (pos 0),
+                 get_or_set_eq out1 (idx + 1) known.q4k_ref_k.sum_hi (pos 0) (rw (length-set out0 idx _) omega),
+                 get_or-set-ne out1 (idx + 1) s known.q4k_ref_k.sum_hi (pos 0),
+                 known.qs_base.is, known.x_base.is))
+
+pub q4k_row_dots_1x_vnni-returns-clause-dots : q4k_row_dots_1x_vnni-returns-clause-dots-goal
+unfolding Q4kSubblockDotsMatch
+q4k_row_dots_1x_vnni-returns-clause-dots known =
+    let beq : known.q4k_ref_blocks.b ≡ known.n_blocks.result = omega in
+    λ s hs. rw known.end-out (known.q4k_ref_blocks.invariant.2 s (rw beq omega))
+
+-- 4tok ref proofs
+pub q4k_row_dots_4tok_vnni-q4k4_ref_k-init : q4k_row_dots_4tok_vnni-q4k4_ref_k-init-goal
+unfolding q4k_dot_lo q4k_dot_hi
+q4k_row_dots_4tok_vnni-q4k4_ref_k-init known = grind_qf
+
+pub q4k_row_dots_4tok_vnni-q4k4_ref_k-preserved : q4k_row_dots_4tok_vnni-q4k4_ref_k-preserved-goal
+unfolding q4k_dot_lo q4k_dot_hi
+q4k_row_dots_4tok_vnni-q4k4_ref_k-preserved known =
+    let k = known.q4k4_ref_k.k in
+    let rq = get_or_of_get_elem known.args.row_bytes.now (known.qs_base.result + k) known.element-row_bytes.value 0 known.element-row_bytes.is in
+    let x1 = get_or_of_get_elem known.args.xq_4tok.now (known.x_base.result + k) known.element-xq_4tok.value (pos 0) known.element-xq_4tok.is in
+    let x2 = get_or_of_get_elem known.args.xq_4tok.now (known.x_base.result + 32 + k) known.element-xq_4tok-2.value (pos 0) known.element-xq_4tok-2.is in
+    let k_step : known.k.result ≡ suc k = omega in
+    rw (k_step, rq, x1, x2) (grind (known.q4k4_ref_k.invariant, known.ranges-q, known.ranges-xq_4tok, known.ranges-xq_4tok-2, known.ql.is, known.qh.is, known.sum_lo.is, known.sum_hi.is))
+
+pub q4k_row_dots_4tok_vnni-q4k4_ref_t-preserved : q4k_row_dots_4tok_vnni-q4k4_ref_t-preserved-goal
+unfolding q4k_subblock_dot_4tok
+q4k_row_dots_4tok_vnni-q4k4_ref_t-preserved known =
+    let inv = known.q4k4_ref_t.invariant in
+    let kinv = known.q4k4_ref_k.invariant in
+    let keq : known.q4k4_ref_k.k ≡ 32 = omega in
+    let base = known.out_base.result in
+    let t = known.q4k4_ref_t.t in
+    let out0 = known.q4k4_ref_t.out in
+    let out1 = set out0 (base + t) known.q4k4_ref_k.sum_lo in
+    let len1 : length out1 ≡ length out0 = length-set out0 (base + t) _ in
+    let len2 : length (set out1 (base + 4 + t) known.q4k4_ref_k.sum_hi) ≡ length out0 =
+      rw (length-set out1 (base + 4 + t) _, len1) refl in
+    (omega,
+     rw len2 inv.1,
+     λ idx hidx.
+       grind_qf (inv.2 idx,
+                 get_or-set-ne out0 (base + t) idx known.q4k4_ref_k.sum_lo (pos 0),
+                 get_or-set-ne out1 (base + 4 + t) idx known.q4k4_ref_k.sum_hi (pos 0),
+                 known.out_base.is),
+     λ j hj.
+       grind_qf (inv.3 j, keq, kinv.1,
+                 get_or_set_eq out0 (base + t) known.q4k4_ref_k.sum_lo (pos 0) omega,
+                 get_or-set-ne out0 (base + t) (base + j) known.q4k4_ref_k.sum_lo (pos 0),
+                 get_or-set-ne out1 (base + 4 + t) (base + j) known.q4k4_ref_k.sum_hi (pos 0),
+                 known.out_base.is, known.qs_base.is, known.x_base.is),
+     λ j hj.
+       grind_qf (inv.4 j, keq, kinv.2,
+                 get_or_set_eq out1 (base + 4 + t) known.q4k4_ref_k.sum_hi (pos 0) (rw len1 omega),
+                 get_or-set-ne out0 (base + t) (base + 4 + j) known.q4k4_ref_k.sum_lo (pos 0),
+                 get_or-set-ne out1 (base + 4 + t) (base + 4 + j) known.q4k4_ref_k.sum_hi (pos 0),
+                 known.out_base.is, known.qs_base.is, known.x_base.is))
+
+pub q4k_row_dots_4tok_vnni-q4k4_ref_groups-preserved : q4k_row_dots_4tok_vnni-q4k4_ref_groups-preserved-goal
+q4k_row_dots_4tok_vnni-q4k4_ref_groups-preserved known =
+    let tinv = known.q4k4_ref_t.invariant in
+    let teq : known.q4k4_ref_t.t ≡ 4 = omega in
+    let b = known.q4k4_ref_blocks.b in
+    let g = known.q4k4_ref_groups.g in
+    let base = b * 32 + g * 8 in
+    (omega,
+     tinv.1,
+     λ idx hidx.
+       grind_qf (tinv.2 idx, tinv.3 (idx - base), tinv.4 (idx - base - 4), teq))
+
+pub q4k_row_dots_4tok_vnni-returns-clause-dots : q4k_row_dots_4tok_vnni-returns-clause-dots-goal
+unfolding Q4k4TokDotsMatch
+q4k_row_dots_4tok_vnni-returns-clause-dots known =
+    let beq : known.q4k4_ref_blocks.b ≡ known.n_blocks.result = omega in
+    let deq : known.dim.result ≡ length known.args.xq_4tok.now / 4 = omega in
+    λ idx hidx. rw (known.end-out, ← deq) (known.q4k4_ref_blocks.invariant.2 idx (rw beq omega))
+
+-- q8_0 4row ref proofs
+pub q8_0_row_dots_4row_vnni-q84r_ref_k-init : q8_0_row_dots_4row_vnni-q84r_ref_k-init-goal
+unfolding q8_shifted_dot
+q8_0_row_dots_4row_vnni-q84r_ref_k-init known = grind_qf
+
+pub q8_0_row_dots_4row_vnni-q84r_ref_k-preserved : q8_0_row_dots_4row_vnni-q84r_ref_k-preserved-goal
+unfolding q8_shifted_dot
+q8_0_row_dots_4row_vnni-q84r_ref_k-preserved known =
+    let k = known.q84r_ref_k.k in
+    let rw_v = get_or_of_get_elem known.args.w_4rows.now (known.w_base.result + k) known.element-w_4rows.value 0 known.element-w_4rows.is in
+    let rx_v = get_or_of_get_elem known.args.xq.now (known.x_base.result + k) known.element-xq.value (pos 0) known.element-xq.is in
+    let k_step : known.k.result ≡ suc k = omega in
+    let xlt = bxor_128_lt known.element-w_4rows.value known.ranges-w_4rows.value in
+    rw (k_step, rw_v, rx_v) (grind (known.q84r_ref_k.invariant, xlt, known.ranges-xq, known.wu.is, known.sum.is))
+
+pub q8_0_row_dots_4row_vnni-q84r_ref_r-preserved : q8_0_row_dots_4row_vnni-q84r_ref_r-preserved-goal
+unfolding q8_4row_dot
+q8_0_row_dots_4row_vnni-q84r_ref_r-preserved known =
+    let inv = known.q84r_ref_r.invariant in
+    let kinv = known.q84r_ref_k.invariant in
+    let keq : known.q84r_ref_k.k ≡ 32 = omega in
+    let b = known.q84r_ref_b.b in
+    let r = known.q84r_ref_r.r in
+    let idx = b * 4 + r in
+    let out0 = known.q84r_ref_r.out in
+    (omega,
+     rw (length-set out0 idx _) inv.1,
+     λ s hs.
+       grind_qf (inv.2 s, keq, kinv.1,
+                 get_or_set_eq out0 idx known.q84r_ref_k.sum (pos 0) omega,
+                 get_or-set-ne out0 idx s known.q84r_ref_k.sum (pos 0),
+                 known.w_base.is, known.x_base.is))
+
+pub q8_0_row_dots_4row_vnni-returns-clause-dots : q8_0_row_dots_4row_vnni-returns-clause-dots-goal
+unfolding Q84RowDotsMatch
+q8_0_row_dots_4row_vnni-returns-clause-dots known =
+    let beq : known.q84r_ref_b.b ≡ known.n_blocks.result = omega in
+    let req : known.row_stride.result ≡ (length known.args.xq.now / 32) * 34 = omega in
+    λ idx hidx. rw (known.end-out, ← req) (known.q84r_ref_b.invariant.2 idx (rw beq omega))
+
+-- q8_0 4tok ref proofs
+pub q8_0_row_dots_4tok_vnni-q84t_ref_k-init : q8_0_row_dots_4tok_vnni-q84t_ref_k-init-goal
+unfolding q8_shifted_dot
+q8_0_row_dots_4tok_vnni-q84t_ref_k-init known = grind_qf
+
+pub q8_0_row_dots_4tok_vnni-q84t_ref_k-preserved : q8_0_row_dots_4tok_vnni-q84t_ref_k-preserved-goal
+unfolding q8_shifted_dot
+q8_0_row_dots_4tok_vnni-q84t_ref_k-preserved known =
+    let k = known.q84t_ref_k.k in
+    let rw_v = get_or_of_get_elem known.args.row_bytes.now (known.w_base.result + k) known.element-row_bytes.value 0 known.element-row_bytes.is in
+    let rx_v = get_or_of_get_elem known.args.xq_4tok.now (known.x_base.result + k) known.element-xq_4tok.value (pos 0) known.element-xq_4tok.is in
+    let k_step : known.k.result ≡ suc k = omega in
+    let xlt = bxor_128_lt known.element-row_bytes.value known.ranges-row_bytes.value in
+    rw (k_step, rw_v, rx_v) (grind (known.q84t_ref_k.invariant, xlt, known.ranges-xq_4tok, known.wu.is, known.sum.is))
+
+pub q8_0_row_dots_4tok_vnni-q84t_ref_t-preserved : q8_0_row_dots_4tok_vnni-q84t_ref_t-preserved-goal
+unfolding q8_4tok_dot
+q8_0_row_dots_4tok_vnni-q84t_ref_t-preserved known =
+    let inv = known.q84t_ref_t.invariant in
+    let kinv = known.q84t_ref_k.invariant in
+    let keq : known.q84t_ref_k.k ≡ 32 = omega in
+    let b = known.q84t_ref_b.b in
+    let t = known.q84t_ref_t.t in
+    let idx = b * 4 + t in
+    let out0 = known.q84t_ref_t.out in
+    (omega,
+     rw (length-set out0 idx _) inv.1,
+     λ s hs.
+       grind_qf (inv.2 s, keq, kinv.1,
+                 get_or_set_eq out0 idx known.q84t_ref_k.sum (pos 0) omega,
+                 get_or-set-ne out0 idx s known.q84t_ref_k.sum (pos 0),
+                 known.w_base.is, known.x_base.is))
+
+pub q8_0_row_dots_4tok_vnni-returns-clause-dots : q8_0_row_dots_4tok_vnni-returns-clause-dots-goal
+unfolding Q84TokDotsMatch
+q8_0_row_dots_4tok_vnni-returns-clause-dots known =
+    let beq : known.q84t_ref_b.b ≡ known.n_blocks.result = omega in
+    let deq : known.dim.result ≡ length known.args.xq_4tok.now / 4 = omega in
+    λ idx hidx. rw (known.end-out, ← deq) (known.q84t_ref_b.invariant.2 idx (rw beq omega))
+
+pub q8_0_row_dots_4row_vnni-overflow_mul-sum : q8_0_row_dots_4row_vnni-overflow_mul-sum-goal
+q8_0_row_dots_4row_vnni-overflow_mul-sum known =
+    let xlt = bxor_128_lt known.element-w_4rows.value known.ranges-w_4rows.value in
+    grind (xlt, known.ranges-xq, known.wu.is)
+
+pub q8_0_row_dots_4row_vnni-overflow_add-sum : q8_0_row_dots_4row_vnni-overflow_add-sum-goal
+q8_0_row_dots_4row_vnni-overflow_add-sum known =
+    let xlt = bxor_128_lt known.element-w_4rows.value known.ranges-w_4rows.value in
+    grind (known.q84r_ref_k.invariant, xlt, known.ranges-xq, known.wu.is)
+
+pub q8_0_row_dots_4tok_vnni-overflow_mul-sum : q8_0_row_dots_4tok_vnni-overflow_mul-sum-goal
+q8_0_row_dots_4tok_vnni-overflow_mul-sum known =
+    let xlt = bxor_128_lt known.element-row_bytes.value known.ranges-row_bytes.value in
+    grind (xlt, known.ranges-xq_4tok, known.wu.is)
+
+pub q8_0_row_dots_4tok_vnni-overflow_add-sum : q8_0_row_dots_4tok_vnni-overflow_add-sum-goal
+q8_0_row_dots_4tok_vnni-overflow_add-sum known =
+    let xlt = bxor_128_lt known.element-row_bytes.value known.ranges-row_bytes.value in
+    grind (known.q84t_ref_k.invariant, xlt, known.ranges-xq_4tok, known.wu.is)
+
+-- q4k 4row ref proofs
+pub q4k_row_dots_4row_vnni-q4k4r_ref_k-init : q4k_row_dots_4row_vnni-q4k4r_ref_k-init-goal
+unfolding q4k_dot_lo q4k_dot_hi
+q4k_row_dots_4row_vnni-q4k4r_ref_k-init known = grind_qf
+
+pub q4k_row_dots_4row_vnni-q4k4r_ref_k-preserved : q4k_row_dots_4row_vnni-q4k4r_ref_k-preserved-goal
+unfolding q4k_dot_lo q4k_dot_hi
+q4k_row_dots_4row_vnni-q4k4r_ref_k-preserved known =
+    let k = known.q4k4r_ref_k.k in
+    let rq = get_or_of_get_elem known.args.w_4rows.now (known.qs_base.result + k) known.element-w_4rows.value 0 known.element-w_4rows.is in
+    let x1 = get_or_of_get_elem known.args.xq.now (known.x_base.result + k) known.element-xq.value (pos 0) known.element-xq.is in
+    let x2 = get_or_of_get_elem known.args.xq.now (known.x_base.result + 32 + k) known.element-xq-2.value (pos 0) known.element-xq-2.is in
+    let k_step : known.k.result ≡ suc k = omega in
+    rw (k_step, rq, x1, x2) (grind (known.q4k4r_ref_k.invariant, known.ranges-q, known.ranges-xq, known.ranges-xq-2, known.ql.is, known.qh.is, known.sum_lo.is, known.sum_hi.is))
+
+pub q4k_row_dots_4row_vnni-q4k4r_ref_r-preserved : q4k_row_dots_4row_vnni-q4k4r_ref_r-preserved-goal
+unfolding q4k_subblock_dot_4row
+q4k_row_dots_4row_vnni-q4k4r_ref_r-preserved known =
+    let inv = known.q4k4r_ref_r.invariant in
+    let kinv = known.q4k4r_ref_k.invariant in
+    let keq : known.q4k4r_ref_k.k ≡ 32 = omega in
+    let base = known.out_base.result in
+    let r = known.q4k4r_ref_r.r in
+    let out0 = known.q4k4r_ref_r.out in
+    let out1 = set out0 (base + r) known.q4k4r_ref_k.sum_lo in
+    let len1 : length out1 ≡ length out0 = length-set out0 (base + r) _ in
+    let len2 : length (set out1 (base + 4 + r) known.q4k4r_ref_k.sum_hi) ≡ length out0 =
+      rw (length-set out1 (base + 4 + r) _, len1) refl in
+    (omega,
+     rw len2 inv.1,
+     λ idx hidx.
+       grind_qf (inv.2 idx,
+                 get_or-set-ne out0 (base + r) idx known.q4k4r_ref_k.sum_lo (pos 0),
+                 get_or-set-ne out1 (base + 4 + r) idx known.q4k4r_ref_k.sum_hi (pos 0),
+                 known.out_base.is),
+     λ j hj.
+       grind_qf (inv.3 j, keq, kinv.1,
+                 get_or_set_eq out0 (base + r) known.q4k4r_ref_k.sum_lo (pos 0) omega,
+                 get_or-set-ne out0 (base + r) (base + j) known.q4k4r_ref_k.sum_lo (pos 0),
+                 get_or-set-ne out1 (base + 4 + r) (base + j) known.q4k4r_ref_k.sum_hi (pos 0),
+                 known.out_base.is, known.qs_base.is, known.x_base.is),
+     λ j hj.
+       grind_qf (inv.4 j, keq, kinv.2,
+                 get_or_set_eq out1 (base + 4 + r) known.q4k4r_ref_k.sum_hi (pos 0) (rw len1 omega),
+                 get_or-set-ne out0 (base + r) (base + 4 + j) known.q4k4r_ref_k.sum_lo (pos 0),
+                 get_or-set-ne out1 (base + 4 + r) (base + 4 + j) known.q4k4r_ref_k.sum_hi (pos 0),
+                 known.out_base.is, known.qs_base.is, known.x_base.is))
+
+pub q4k_row_dots_4row_vnni-q4k4r_ref_groups-preserved : q4k_row_dots_4row_vnni-q4k4r_ref_groups-preserved-goal
+q4k_row_dots_4row_vnni-q4k4r_ref_groups-preserved known =
+    let rinv = known.q4k4r_ref_r.invariant in
+    let req : known.q4k4r_ref_r.r ≡ 4 = omega in
+    let b = known.q4k4r_ref_blocks.b in
+    let g = known.q4k4r_ref_groups.g in
+    let base = b * 32 + g * 8 in
+    (omega,
+     rinv.1,
+     λ idx hidx.
+       grind_qf (rinv.2 idx, rinv.3 (idx - base), rinv.4 (idx - base - 4), req))
+
+pub q4k_row_dots_4row_vnni-returns-clause-dots : q4k_row_dots_4row_vnni-returns-clause-dots-goal
+unfolding Q4k4RowDotsMatch
+q4k_row_dots_4row_vnni-returns-clause-dots known =
+    let beq : known.q4k4r_ref_blocks.b ≡ known.n_blocks.result = omega in
+    let req : known.row_stride.result ≡ (length known.args.xq.now / 256) * 144 = omega in
+    λ idx hidx. rw (known.end-out, ← req) (known.q4k4r_ref_blocks.invariant.2 idx (rw beq omega))
+
+-- q6k 1x ref proofs
+pub q6k_row_dots_1x_vnni-q6k_ref_k-init : q6k_row_dots_1x_vnni-q6k_ref_k-init-goal
+unfolding q6k_dot16
+q6k_row_dots_1x_vnni-q6k_ref_k-init known = grind_qf
+
+pub q6k_row_dots_1x_vnni-q6k_ref_k-preserved : q6k_row_dots_1x_vnni-q6k_ref_k-preserved-goal
+unfolding q6k_dot16 q6k_u6
+q6k_row_dots_1x_vnni-q6k_ref_k-preserved known =
+    let k = known.q6k_ref_k.k in
+    let rql0 = get_or_of_get_elem known.args.row_bytes.now (known.ql_base.result + known.l.result) known.element-row_bytes.value 0 known.element-row_bytes.is in
+    let rql1 = get_or_of_get_elem known.args.row_bytes.now (known.ql_base.result + 32 + known.l.result) known.element-row_bytes-2.value 0 known.element-row_bytes-2.is in
+    let rqhv = get_or_of_get_elem known.args.row_bytes.now (known.qh_base.result + known.l.result) known.element-row_bytes-3.value 0 known.element-row_bytes-3.is in
+    let rx = get_or_of_get_elem known.args.xq.now (known.x_base.result + k) known.element-xq.value (pos 0) known.element-xq.is in
+    let k_step : known.k.result ≡ suc k = omega in
+    let u6_eq : known.if-q-eq0.u6 ≡ pos (q6k_u6 known.args.row_bytes.now known.ql_base.result known.qh_base.result known.q6k_ref_q.q (known.l_off.result + k)) =
+      elim known.if-q-eq0.branch [
+        inl b0 ↦ grind (b0.if-q-eq0.is, b0.u6.is, b0.u6-is, known.l.is, rql0, rqhv)
+      | inr b1 ↦ elim b1.if-q-eq1.branch [
+          inl b10 ↦ grind (b1.if-q-eq0.is, b10.if-q-eq1.is, b10.u6.is, b10.u6-is, b1.u6-is, known.l.is, rql1, rqhv)
+        | inr b11 ↦ elim b11.if-q-eq2.branch [
+            inl b20 ↦ grind (b1.if-q-eq0.is, b11.if-q-eq1.is, b20.if-q-eq2.is, b20.u6.is, b20.u6-is, b11.u6-is, b1.u6-is, known.l.is, rql0, rqhv)
+          | inr b21 ↦ grind (b1.if-q-eq0.is, b11.if-q-eq1.is, b21.if-q-eq2.is, b21.u6.is, b21.u6-is, b11.u6-is, b1.u6-is, known.l.is, rql1, rqhv)
+          ]
+        ]
+      ] in
+    let u6_lt : q6k_u6 known.args.row_bytes.now known.ql_base.result known.qh_base.result known.q6k_ref_q.q (known.l_off.result + k) < 64 =
+      grind_qf (rql0, rql1, rqhv, known.ranges-ql0, known.ranges-ql1, known.ranges-qhv, known.l.is) in
+    rw k_step (grind (known.q6k_ref_k.invariant, known.l.is, u6_eq, u6_lt, rx, known.ranges-xq, known.sum.is))
+
+pub q6k_row_dots_1x_vnni-q6k_ref_p-preserved : q6k_row_dots_1x_vnni-q6k_ref_p-preserved-goal
+unfolding q6k_sub16_dot
+q6k_row_dots_1x_vnni-q6k_ref_p-preserved known =
+    let inv = known.q6k_ref_p.invariant in
+    let kinv = known.q6k_ref_k.invariant in
+    let keq : known.q6k_ref_k.k ≡ 16 = omega in
+    let b = known.q6k_ref_blocks.b in
+    let h = known.q6k_ref_halves.h in
+    let q = known.q6k_ref_q.q in
+    let p = known.q6k_ref_p.p in
+    let idx = b * 16 + h * 8 + q * 2 + p in
+    let out0 = known.q6k_ref_p.out in
+    (omega,
+     rw (length-set out0 idx _) inv.1,
+     λ s hs.
+       grind_qf (inv.2 s, keq, kinv.1,
+                 get_or_set_eq out0 idx known.q6k_ref_k.sum (pos 0) omega,
+                 get_or-set-ne out0 idx s known.q6k_ref_k.sum (pos 0),
+                 known.ql_base.is, known.qh_base.is, known.l_off.is, known.x_base.is))
+
+pub q6k_row_dots_1x_vnni-returns-clause-dots : q6k_row_dots_1x_vnni-returns-clause-dots-goal
+unfolding Q6kSub16DotsMatch
+q6k_row_dots_1x_vnni-returns-clause-dots known =
+    let beq : known.q6k_ref_blocks.b ≡ known.n_blocks.result = omega in
+    λ idx hidx. rw known.end-out (known.q6k_ref_blocks.invariant.2 idx (rw beq omega))

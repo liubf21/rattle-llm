@@ -13,6 +13,7 @@ pub mod model;
 pub mod ops;
 pub mod forward;
 pub mod ops_fast;
+pub mod sample;
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
 pub const GGUF_VERSION_3: u32 = 3;

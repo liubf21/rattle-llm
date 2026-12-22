@@ -1204,7 +1204,7 @@ fn test_m6_kquant_row_width_alignment_and_batch_slice_index() {
 fn test_m6_non_aligned_f32_f16_matvec_without_q8() {
     use rattle_llm::model::TensorRef;
     use rattle_llm::ops_fast::{
-        batch_matmul_tensor_slice_rows_preq, build_f16_lut, matmul_tensor_slice_rows_preq,
+        batch_matmul_tensor_slice_rows_preq, build_f16_lut, checked_quantize_q8_bsums, matmul_tensor_slice_rows_preq,
     };
     use rattle_llm::{GGML_TYPE_F16, GGML_TYPE_F32};
 
@@ -1304,4 +1304,877 @@ fn test_m6_non_aligned_f32_f16_matvec_without_q8() {
         out16.as_mut_slice(),
     ));
     assert!((out16[0] - exp0).abs() < 1e-3);
+}
+
+// ============================================================================
+// v0.3 Tests: 64 GiB Budget, Qwen3-MoE Config/3D Binding, Proved Top-K Router
+// ============================================================================
+
+#[test]
+fn test_v3_64gib_budget_accept_and_reject() {
+    use rattle_llm::gguf::{V3_MAX_FILE_BYTES, parse_gguf_header};
+    use rattle_llm::{GGML_TYPE_Q4_K};
+
+    assert_eq!(V3_MAX_FILE_BYTES, 68_719_476_736);
+
+    // Header containing one 3D Q4_K tensor at rel_offset = 17 GiB (beyond v0.1/v0.2 16 GiB cap)
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    push_u32_le(&mut buf, 3);
+    push_u64_le(&mut buf, 1); // 1 tensor
+    push_u64_le(&mut buf, 0); // 0 KV
+
+    push_gguf_str(&mut buf, b"blk.0.ffn_gate_exps.weight");
+    push_u32_le(&mut buf, 3); // 3D
+    push_u64_le(&mut buf, 2048); // dim0 = dim
+    push_u64_le(&mut buf, 768);  // dim1 = expert_ffn
+    push_u64_le(&mut buf, 128);  // dim2 = expert_count
+    push_u32_le(&mut buf, GGML_TYPE_Q4_K);
+    let rel_off_17g: u64 = 17 * 1024 * 1024 * 1024;
+    push_u64_le(&mut buf, rel_off_17g);
+
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+
+    // 1. Official Qwen3-30B-A3B-Q4_K_M.gguf exact size (18,556,685,824 bytes) accepted!
+    let qwen3_30b_size: usize = 18_556_685_824;
+    assert!(buf.len() <= qwen3_30b_size);
+    let g_30b = parse_gguf_header(buf.as_slice(), qwen3_30b_size).expect("18.56 GB Qwen3-30B accepted");
+    assert_eq!(g_30b.file_len, qwen3_30b_size);
+    assert_eq!(g_30b.tensors()[0].byte_len, 128 * 768 * (2048 / 256) * 144);
+    assert_eq!(g_30b.tensors()[0].abs_offset, g_30b.data_offset + (rel_off_17g as usize));
+
+    // 2. Exact 64 GiB budget boundary accepted!
+    let max_v3: usize = V3_MAX_FILE_BYTES as usize;
+    let g_64g = parse_gguf_header(buf.as_slice(), max_v3).expect("exact 64 GiB accepted");
+    assert_eq!(g_64g.file_len, max_v3);
+
+    // 3. 64 GiB + 1 byte MUST fail closed with FileTooLarge!
+    assert_eq!(
+        parse_gguf_header(buf.as_slice(), max_v3 + 1).err(),
+        Some(GgufError::FileTooLarge)
+    );
+}
+
+#[test]
+fn test_v3_moe_router_topk_softmax_and_fail_closed() {
+    use rattle_llm::ops::moe_router_topk_softmax;
+
+    // 1. Standard top-2 routing over 4 experts with normalized weights
+    let logits = [0.2f32, 2.0f32, -0.5f32, 1.0f32];
+    let (idx, w) = moe_router_topk_softmax(&logits, 2).expect("valid top-2 routing");
+    assert_eq!(idx.as_slice(), &[1usize, 3usize]);
+    assert_eq!(w.len(), 2);
+    // Exact math: softmax ratio between logit 2.0 and 1.0 is e^1 : 1
+    let e1 = 1.0f32.exp();
+    let exp_w0 = e1 / (e1 + 1.0f32);
+    let exp_w1 = 1.0f32 / (e1 + 1.0f32);
+    assert!((w[0] - exp_w0).abs() < 1e-5);
+    assert!((w[1] - exp_w1).abs() < 1e-5);
+    assert!((w[0] + w[1] - 1.0f32).abs() < 1e-6);
+
+    // 2. Deterministic lowest-index tie-breaking & zero duplicate indices
+    let ties = [1.0f32, 3.0f32, 3.0f32, 3.0f32, 0.5f32];
+    let (t_idx, t_w) = moe_router_topk_softmax(&ties, 2).expect("tie top-2");
+    assert_eq!(t_idx.as_slice(), &[1usize, 2usize]);
+    assert!((t_w[0] - 0.5f32).abs() < 1e-6);
+    assert!((t_w[1] - 0.5f32).abs() < 1e-6);
+
+    let (all_idx, all_w) = moe_router_topk_softmax(&ties, 5).expect("k == n_experts");
+    assert_eq!(all_idx.as_slice(), &[1usize, 2usize, 3usize, 0usize, 4usize]);
+    let mut sum_all = 0.0f32;
+    for k in 0..5 {
+        sum_all += all_w[k];
+    }
+    assert!((sum_all - 1.0f32).abs() < 1e-5);
+
+    // 3. Fail-closed on invalid k or non-finite logits
+    assert_eq!(moe_router_topk_softmax(&logits, 0), None);
+    assert_eq!(moe_router_topk_softmax(&logits, 5), None);
+    assert_eq!(moe_router_topk_softmax(&[], 1), None);
+    assert_eq!(moe_router_topk_softmax(&[f32::NAN, 1.0, 2.0], 2), None);
+    assert_eq!(moe_router_topk_softmax(&[1.0, f32::INFINITY, 2.0], 2), None);
+    assert_eq!(moe_router_topk_softmax(&[1.0, 2.0, f32::NEG_INFINITY], 2), None);
+}
+
+fn build_qwen3moe_header(
+    ec: Option<(u32, Vec<u8>)>,
+    euc: Option<(u32, Vec<u8>)>,
+    effn: Option<(u32, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut kv_count: u64 = 13;
+    if ec.is_some() { kv_count += 1; }
+    if euc.is_some() { kv_count += 1; }
+    if effn.is_some() { kv_count += 1; }
+
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    push_u32_le(&mut buf, 3);
+    push_u64_le(&mut buf, 0);
+    push_u64_le(&mut buf, kv_count);
+
+    push_gguf_str(&mut buf, b"general.architecture");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"qwen3moe");
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.model");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"gpt2");
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.pre");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"qwen2");
+
+    push_gguf_str(&mut buf, b"qwen3moe.block_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 1);
+
+    push_gguf_str(&mut buf, b"qwen3moe.context_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 64);
+
+    push_gguf_str(&mut buf, b"qwen3moe.embedding_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 32);
+
+    push_gguf_str(&mut buf, b"qwen3moe.feed_forward_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 128);
+
+    push_gguf_str(&mut buf, b"qwen3moe.attention.head_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 2);
+
+    push_gguf_str(&mut buf, b"qwen3moe.attention.head_count_kv");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 1);
+
+    push_gguf_str(&mut buf, b"qwen3moe.attention.key_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 32);
+
+    push_gguf_str(&mut buf, b"qwen3moe.attention.value_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 32);
+
+    if let Some((vt, payload)) = ec {
+        push_gguf_str(&mut buf, b"qwen3moe.expert_count");
+        push_u32_le(&mut buf, vt);
+        buf.extend_from_slice(payload.as_slice());
+    }
+    if let Some((vt, payload)) = euc {
+        push_gguf_str(&mut buf, b"qwen3moe.expert_used_count");
+        push_u32_le(&mut buf, vt);
+        buf.extend_from_slice(payload.as_slice());
+    }
+    if let Some((vt, payload)) = effn {
+        push_gguf_str(&mut buf, b"qwen3moe.expert_feed_forward_length");
+        push_u32_le(&mut buf, vt);
+        buf.extend_from_slice(payload.as_slice());
+    }
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.tokens");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 256);
+    for b in 0u32..256u32 {
+        let mut piece: Vec<u8> = Vec::new();
+        push_utf8_cp(&mut piece, gpt2_byte_to_cp(b as u8));
+        push_gguf_str(&mut buf, piece.as_slice());
+    }
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.merges");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 0);
+
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    buf
+}
+
+#[test]
+fn test_v3_qwen3moe_config_wrong_type_and_bounds_fail_closed() {
+    use rattle_llm::model::ArchKind;
+
+    let u32_bytes = |v: u32| -> Vec<u8> { v.to_le_bytes().to_vec() };
+    let i32_bytes = |v: i32| -> Vec<u8> { v.to_le_bytes().to_vec() };
+    let u64_bytes = |v: u64| -> Vec<u8> { v.to_le_bytes().to_vec() };
+
+    // 1. Valid Qwen3-MoE config accepted
+    let ok_buf = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(2))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    let g_ok = parse_gguf(ok_buf.as_slice()).expect("valid qwen3moe header");
+    let cfg = Qwen2Config::from_gguf(ok_buf.as_slice(), &g_ok, 64).expect("valid qwen3moe cfg");
+    assert_eq!(cfg.arch_kind, ArchKind::Qwen3MoE);
+    assert_eq!(cfg.dim, 32);
+    assert_eq!(cfg.q_dim, 64);
+    assert_eq!(cfg.expert_count, 4);
+    assert_eq!(cfg.expert_used_count, 2);
+    assert_eq!(cfg.expert_ffn_dim, 64);
+
+    // 2. Wrong GGUF value type on qwen3moe.expert_* keys MUST fail closed with UnsupportedValueType
+    let bad_ec_type = build_qwen3moe_header(
+        Some((GGUF_TYPE_INT32, i32_bytes(4))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(2))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    assert_eq!(parse_gguf(bad_ec_type.as_slice()).err(), Some(GgufError::UnsupportedValueType));
+
+    let bad_euc_type = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        Some((GGUF_TYPE_UINT64, u64_bytes(2))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    assert_eq!(parse_gguf(bad_euc_type.as_slice()).err(), Some(GgufError::UnsupportedValueType));
+
+    let bad_effn_type = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(2))),
+        Some((GGUF_TYPE_INT32, i32_bytes(64))),
+    );
+    assert_eq!(parse_gguf(bad_effn_type.as_slice()).err(), Some(GgufError::UnsupportedValueType));
+
+    // 3. Invalid expert bounds MUST fail closed with InvalidConfig
+    // expert_used_count == 0
+    let zero_k = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(0))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    let g_zk = parse_gguf(zero_k.as_slice()).expect("parse zero_k");
+    assert_eq!(Qwen2Config::from_gguf(zero_k.as_slice(), &g_zk, 64).err(), Some(ModelError::InvalidConfig));
+
+    // expert_used_count > expert_count
+    let gt_k = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(5))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    let g_gtk = parse_gguf(gt_k.as_slice()).expect("parse gt_k");
+    assert_eq!(Qwen2Config::from_gguf(gt_k.as_slice(), &g_gtk, 64).err(), Some(ModelError::InvalidConfig));
+
+    // expert_count == 0
+    let zero_ec = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(0))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(0))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    let g_zec = parse_gguf(zero_ec.as_slice()).expect("parse zero_ec");
+    assert_eq!(Qwen2Config::from_gguf(zero_ec.as_slice(), &g_zec, 64).err(), Some(ModelError::InvalidConfig));
+
+    // expert_feed_forward_length == 0
+    let zero_effn = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(2))),
+        Some((GGUF_TYPE_UINT32, u32_bytes(0))),
+    );
+    let g_ze = parse_gguf(zero_effn.as_slice()).expect("parse zero_effn");
+    assert_eq!(Qwen2Config::from_gguf(zero_effn.as_slice(), &g_ze, 64).err(), Some(ModelError::InvalidConfig));
+
+    // omitted required MoE key
+    let missing_euc = build_qwen3moe_header(
+        Some((GGUF_TYPE_UINT32, u32_bytes(4))),
+        None,
+        Some((GGUF_TYPE_UINT32, u32_bytes(64))),
+    );
+    let g_me = parse_gguf(missing_euc.as_slice()).expect("parse missing_euc");
+    assert_eq!(Qwen2Config::from_gguf(missing_euc.as_slice(), &g_me, 64).err(), Some(ModelError::InvalidConfig));
+}
+
+#[test]
+fn test_v3_qwen3moe_3d_binding_and_ref_vs_fast_engine() {
+    use rattle_llm::ops_fast::Qwen2Engine;
+
+    // Build a full valid 1-layer synthetic Qwen3-MoE GGUF (dim=32, q_dim=64, kv_dim=32,
+    // n_experts=4, top_k=2, expert_ffn=64, vocab=256, F32 weights)
+    let dim: usize = 32;
+    let q_dim: usize = 64;
+    let kv_dim: usize = 32;
+    let head_dim: usize = 32;
+    let vocab: usize = 256;
+    let n_experts: usize = 4;
+    let top_k: usize = 2;
+    let effn: usize = 64;
+
+    let mut tensor_defs: Vec<(&[u8], Vec<u64>, Vec<u8>)> = Vec::new();
+    let make_mat = |n: usize, seed: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let v = (((i + seed) % 11) as f32 - 5.0f32) * 0.03f32;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let make_ones = |n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            out.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        out
+    };
+
+    tensor_defs.push((b"token_embd.weight", vec![dim as u64, vocab as u64], make_mat(vocab * dim, 1)));
+    tensor_defs.push((b"output_norm.weight", vec![dim as u64], make_ones(dim)));
+    tensor_defs.push((b"output.weight", vec![dim as u64, vocab as u64], make_mat(vocab * dim, 2)));
+    tensor_defs.push((b"blk.0.attn_norm.weight", vec![dim as u64], make_ones(dim)));
+    tensor_defs.push((b"blk.0.attn_q.weight", vec![dim as u64, q_dim as u64], make_mat(q_dim * dim, 3)));
+    tensor_defs.push((b"blk.0.attn_k.weight", vec![dim as u64, kv_dim as u64], make_mat(kv_dim * dim, 4)));
+    tensor_defs.push((b"blk.0.attn_v.weight", vec![dim as u64, kv_dim as u64], make_mat(kv_dim * dim, 5)));
+    tensor_defs.push((b"blk.0.attn_q_norm.weight", vec![head_dim as u64], make_ones(head_dim)));
+    tensor_defs.push((b"blk.0.attn_k_norm.weight", vec![head_dim as u64], make_ones(head_dim)));
+    tensor_defs.push((b"blk.0.attn_output.weight", vec![q_dim as u64, dim as u64], make_mat(dim * q_dim, 6)));
+    tensor_defs.push((b"blk.0.ffn_norm.weight", vec![dim as u64], make_ones(dim)));
+    tensor_defs.push((b"blk.0.ffn_gate_inp.weight", vec![dim as u64, n_experts as u64], make_mat(n_experts * dim, 7)));
+    tensor_defs.push((b"blk.0.ffn_gate_exps.weight", vec![dim as u64, effn as u64, n_experts as u64], make_mat(n_experts * effn * dim, 8)));
+    tensor_defs.push((b"blk.0.ffn_up_exps.weight", vec![dim as u64, effn as u64, n_experts as u64], make_mat(n_experts * effn * dim, 9)));
+    tensor_defs.push((b"blk.0.ffn_down_exps.weight", vec![effn as u64, dim as u64, n_experts as u64], make_mat(n_experts * dim * effn, 10)));
+
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    push_u32_le(&mut buf, 3);
+    push_u64_le(&mut buf, tensor_defs.len() as u64);
+    push_u64_le(&mut buf, 16);
+
+    push_gguf_str(&mut buf, b"general.architecture");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"qwen3moe");
+    push_gguf_str(&mut buf, b"tokenizer.ggml.model");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"gpt2");
+    push_gguf_str(&mut buf, b"tokenizer.ggml.pre");
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_gguf_str(&mut buf, b"qwen2");
+    push_gguf_str(&mut buf, b"qwen3moe.block_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 1);
+    push_gguf_str(&mut buf, b"qwen3moe.context_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 64);
+    push_gguf_str(&mut buf, b"qwen3moe.embedding_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, dim as u32);
+    push_gguf_str(&mut buf, b"qwen3moe.feed_forward_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 128);
+    push_gguf_str(&mut buf, b"qwen3moe.attention.head_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 2);
+    push_gguf_str(&mut buf, b"qwen3moe.attention.head_count_kv");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, 1);
+    push_gguf_str(&mut buf, b"qwen3moe.attention.key_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, head_dim as u32);
+    push_gguf_str(&mut buf, b"qwen3moe.attention.value_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, head_dim as u32);
+    push_gguf_str(&mut buf, b"qwen3moe.expert_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, n_experts as u32);
+    push_gguf_str(&mut buf, b"qwen3moe.expert_used_count");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, top_k as u32);
+    push_gguf_str(&mut buf, b"qwen3moe.expert_feed_forward_length");
+    push_u32_le(&mut buf, GGUF_TYPE_UINT32);
+    push_u32_le(&mut buf, effn as u32);
+
+    push_gguf_str(&mut buf, b"tokenizer.ggml.tokens");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, vocab as u64);
+    for b in 0u32..(vocab as u32) {
+        let mut piece: Vec<u8> = Vec::new();
+        push_utf8_cp(&mut piece, gpt2_byte_to_cp(b as u8));
+        push_gguf_str(&mut buf, piece.as_slice());
+    }
+    push_gguf_str(&mut buf, b"tokenizer.ggml.merges");
+    push_u32_le(&mut buf, GGUF_TYPE_ARRAY);
+    push_u32_le(&mut buf, GGUF_TYPE_STRING);
+    push_u64_le(&mut buf, 0);
+
+    let mut rel_off: u64 = 0;
+    let mut offsets: Vec<u64> = Vec::new();
+    for i in 0..tensor_defs.len() {
+        let (name, ref dims, ref raw) = tensor_defs[i];
+        push_gguf_str(&mut buf, name);
+        push_u32_le(&mut buf, dims.len() as u32);
+        for d in dims.iter() {
+            push_u64_le(&mut buf, *d);
+        }
+        push_u32_le(&mut buf, GGML_TYPE_F32);
+        push_u64_le(&mut buf, rel_off);
+        offsets.push(rel_off);
+        rel_off = ((rel_off + (raw.len() as u64) + 31) / 32) * 32;
+    }
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    let data_start = buf.len();
+    for i in 0..tensor_defs.len() {
+        let target = data_start + (offsets[i] as usize);
+        while buf.len() < target {
+            buf.push(0);
+        }
+        buf.extend_from_slice(tensor_defs[i].2.as_slice());
+    }
+
+    let mut eng_ref = Qwen2Engine::from_gguf_bytes(buf.as_slice(), 64).expect("init ref moe engine");
+    let mut eng_fast = Qwen2Engine::from_gguf_bytes(buf.as_slice(), 64).expect("init fast moe engine");
+
+    // Verify 3D expert slice offset formula
+    let moe_w = eng_ref.weights.layers[0].moe_ffn.expect("layer 0 has moe_ffn");
+    assert_eq!(moe_w.ffn_gate_exps.n_slices, n_experts);
+    let s2 = moe_w.ffn_gate_exps.checked_expert_slice(2).expect("expert 2 in bounds");
+    assert_eq!(s2.abs_offset, moe_w.ffn_gate_exps.abs_offset + 2 * moe_w.ffn_gate_exps.slice_bytes);
+    assert_eq!(moe_w.ffn_gate_exps.checked_expert_slice(n_experts), None);
+
+    // Run 2 steps in ref vs fast (4 threads) and assert identical greedy tokens & close logits
+    let tok0_ref = eng_ref.step_ref(buf.as_slice(), 65, 0, true).expect("ref step 0");
+    let tok0_fast = eng_fast.step_fast(buf.as_slice(), 65, 0, 4, true).expect("fast step 0");
+    assert_eq!(tok0_ref, tok0_fast);
+    for v in 0..vocab {
+        let lr = eng_ref.logit_at(v).unwrap();
+        let lf = eng_fast.logit_at(v).unwrap();
+        assert!((lr - lf).abs() < 1e-4, "logit mismatch at {}", v);
+    }
+    let tok1_ref = eng_ref.step_ref(buf.as_slice(), tok0_ref, 1, true).expect("ref step 1");
+    let tok1_fast = eng_fast.step_fast(buf.as_slice(), tok0_fast, 1, 4, true).expect("fast step 1");
+    assert_eq!(tok1_ref, tok1_fast);
+}
+
+#[test]
+fn test_v3_microkernels_parity_non_multiples() {
+    use rattle_kernels_v3::{
+        v3_q4k_batch_rows, v3_q4k_matvec_rows, v3_q6k_batch_rows, v3_q6k_matvec_rows,
+        v3_q8_0_batch_rows4, v3_q8_0_matvec_rows4,
+    };
+    use rattle_llm::model::TensorRef;
+    use rattle_llm::ops_fast::{
+        batch_matmul_tensor_slice_rows_preq, build_f16_lut, checked_quantize_q8_bsums, matmul_tensor_slice_rows_preq,
+    };
+    use rattle_llm::{GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
+
+    let f16_lut = build_f16_lut();
+    let n_rows: usize = 7;
+    let n_cols: usize = 512;
+    let nb256 = n_cols / 256;
+    let nb32 = n_cols / 32;
+
+    // Deterministic synthetic weights with valid non-NaN f16 scales (0x3800 = 0.5, 0x3400 = 0.25, 0x3C00 = 1.0)
+    let mut w_q4k = vec![0u8; n_rows * nb256 * 144];
+    for r in 0..n_rows {
+        for b in 0..nb256 {
+            let base = (r * nb256 + b) * 144;
+            let d_bits: u16 = if (r + b) % 2 == 0 { 0x3400 } else { 0x3800 };
+            let dm_bits: u16 = if (r + b) % 3 == 0 { 0x3000 } else { 0x2C00 };
+            w_q4k[base] = (d_bits & 0xFF) as u8;
+            w_q4k[base + 1] = (d_bits >> 8) as u8;
+            w_q4k[base + 2] = (dm_bits & 0xFF) as u8;
+            w_q4k[base + 3] = (dm_bits >> 8) as u8;
+            for k in 4..144 {
+                w_q4k[base + k] = (((r * 37 + b * 19 + k * 53 + 11) % 251) as u8);
+            }
+        }
+    }
+
+    let mut w_q6k = vec![0u8; n_rows * nb256 * 210];
+    for r in 0..n_rows {
+        for b in 0..nb256 {
+            let base = (r * nb256 + b) * 210;
+            for k in 0..208 {
+                w_q6k[base + k] = (((r * 41 + b * 23 + k * 29 + 7) % 251) as u8);
+            }
+            let d_bits: u16 = if (r + b) % 2 == 0 { 0x3400 } else { 0x3000 };
+            w_q6k[base + 208] = (d_bits & 0xFF) as u8;
+            w_q6k[base + 209] = (d_bits >> 8) as u8;
+        }
+    }
+
+    let mut w_q8 = vec![0u8; n_rows * nb32 * 34];
+    for r in 0..n_rows {
+        for b in 0..nb32 {
+            let base = (r * nb32 + b) * 34;
+            let d_bits: u16 = if (r + b) % 2 == 0 { 0x3000 } else { 0x2C00 };
+            w_q8[base] = (d_bits & 0xFF) as u8;
+            w_q8[base + 1] = (d_bits >> 8) as u8;
+            for k in 2..34 {
+                w_q8[base + k] = (((r * 31 + b * 17 + k * 71 + 5) % 256) as u8);
+            }
+        }
+    }
+
+    let max_b: usize = 13;
+    let mut x_f32_all = vec![0.0f32; max_b * n_cols];
+    let mut x_scales_all = vec![0.0f32; max_b * nb32];
+    let mut x_quants_all = vec![0i8; max_b * n_cols];
+    let mut x_bsums_all = vec![0i32; max_b * nb32];
+    for t in 0..max_b {
+        for c in 0..n_cols {
+            let v = ((((t * 97 + c * 13 + 3) % 199) as i32) - 99) as f32 * 0.015;
+            x_f32_all[t * n_cols + c] = v;
+        }
+        assert!(checked_quantize_q8_bsums(
+            &x_f32_all[t * n_cols..(t + 1) * n_cols],
+            &mut x_scales_all[t * nb32..(t + 1) * nb32],
+            &mut x_quants_all[t * n_cols..(t + 1) * n_cols],
+            &mut x_bsums_all[t * nb32..(t + 1) * nb32],
+        ));
+    }
+
+    let t_q4 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 144, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q4_K };
+    let t_q6 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 210, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q6_K };
+    let t_q8 = TensorRef { abs_offset: 0, byte_len: 7 * 16 * 34, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q8_0 };
+
+    let mut dots = vec![0i32; nb256 * 64 + nb32 * 4];
+
+    // 1. Decode (matvec) parity across non-multiple row slices: (0,1), (1,4), (2,7), (0,7)
+    let row_ranges: [(usize, usize); 4] = [(0, 1), (1, 4), (2, 7), (0, 7)];
+    for &(rs, re) in row_ranges.iter() {
+        let rows = re - rs;
+        let mut out_v3 = vec![0.0f32; rows];
+        let mut out_ref = vec![0.0f32; rows];
+
+        assert!(v3_q4k_matvec_rows(
+            &w_q4k, rs, re, n_cols,
+            &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut dots, &mut out_v3,
+        ));
+        assert!(matmul_tensor_slice_rows_preq(
+            &w_q4k, t_q4, rs, re,
+            &x_f32_all[..n_cols], &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows {
+            assert!((out_v3[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "q4k matvec mismatch row {}: {} vs {}", i, out_v3[i], out_ref[i]);
+        }
+
+        assert!(v3_q6k_matvec_rows(
+            &w_q6k, rs, re, n_cols,
+            &x_scales_all[..nb32], &x_quants_all[..n_cols],
+            &f16_lut, &mut dots, &mut out_v3,
+        ));
+        assert!(matmul_tensor_slice_rows_preq(
+            &w_q6k, t_q6, rs, re,
+            &x_f32_all[..n_cols], &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows {
+            assert!((out_v3[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "q6k matvec mismatch row {}: {} vs {}", i, out_v3[i], out_ref[i]);
+        }
+
+        let done_q8 = v3_q8_0_matvec_rows4(
+            &w_q8, rs, re, n_cols,
+            &x_scales_all[..nb32], &x_quants_all[..n_cols],
+            &f16_lut, &mut dots, &mut out_v3,
+        );
+        assert_eq!(done_q8, (rows / 4) * 4);
+        assert!(matmul_tensor_slice_rows_preq(
+            &w_q8, t_q8, rs, re,
+            &x_f32_all[..n_cols], &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..done_q8 {
+            assert!((out_v3[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "q8 matvec mismatch row {}: {} vs {}", i, out_v3[i], out_ref[i]);
+        }
+    }
+
+    // 2. Prefill (batch) parity across non-multiple batch sizes: 1, 3, 5, 9, 13
+    let batch_sizes: [usize; 5] = [1, 3, 5, 9, 13];
+    for &bl in batch_sizes.iter() {
+        let rs: usize = 1;
+        let re: usize = 6; // 5 rows (non-multiple of 4)
+        let rows = re - rs;
+        let mut out_v3 = vec![0.0f32; rows * bl];
+        let mut out_ref = vec![0.0f32; rows * bl];
+
+        assert!(v3_q4k_batch_rows(
+            &w_q4k, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut dots, &mut out_v3,
+        ));
+        assert!(batch_matmul_tensor_slice_rows_preq(
+            &w_q4k, t_q4, rs, re, bl,
+            &x_f32_all[..bl * n_cols], &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows * bl {
+            assert!((out_v3[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "q4k batch({}) mismatch idx {}: {} vs {}", bl, i, out_v3[i], out_ref[i]);
+        }
+
+        assert!(v3_q6k_batch_rows(
+            &w_q6k, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols],
+            &f16_lut, &mut dots, &mut out_v3,
+        ));
+        assert!(batch_matmul_tensor_slice_rows_preq(
+            &w_q6k, t_q6, rs, re, bl,
+            &x_f32_all[..bl * n_cols], &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for i in 0..rows * bl {
+            assert!((out_v3[i] - out_ref[i]).abs() <= 1e-4 + 1e-5 * out_ref[i].abs(), "q6k batch({}) mismatch idx {}: {} vs {}", bl, i, out_v3[i], out_ref[i]);
+        }
+
+        let tok_done = v3_q8_0_batch_rows4(
+            &w_q8, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols],
+            &f16_lut, &mut dots, &mut out_v3,
+        );
+        assert_eq!(tok_done, (bl / 4) * 4);
+        assert!(batch_matmul_tensor_slice_rows_preq(
+            &w_q8, t_q8, rs, re, bl,
+            &x_f32_all[..bl * n_cols], &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut out_ref,
+        ));
+        for r in 0..rows {
+            for t in 0..tok_done {
+                let idx = r * bl + t;
+                assert!((out_v3[idx] - out_ref[idx]).abs() <= 1e-4 + 1e-5 * out_ref[idx].abs(), "q8 batch({}) mismatch r={} t={}: {} vs {}", bl, r, t, out_v3[idx], out_ref[idx]);
+            }
+        }
+    }
+
+    // 3. Fail-closed checks on malformed sizes
+    let mut tiny_out = vec![0.0f32; 1];
+    assert!(!v3_q4k_matvec_rows(&w_q4k[..10], 0, 1, n_cols, &x_scales_all[..nb32], &x_quants_all[..n_cols], &x_bsums_all[..nb32], &f16_lut, &mut dots, &mut tiny_out));
+    assert!(!v3_q6k_batch_rows(&w_q6k, 0, 1, n_cols, 0, &[], &[], &f16_lut, &mut dots, &mut tiny_out));
+    assert_eq!(v3_q8_0_matvec_rows4(&w_q8, 0, 1, 30, &x_scales_all[..nb32], &x_quants_all[..30], &f16_lut, &mut dots, &mut tiny_out), 0);
+}
+
+#[test]
+fn test_v3_sampler_determinism_and_divergence() {
+    use rattle_llm::ops::argmax_finite;
+    use rattle_llm::sample::{SamplerRng, SamplingParams, sample_token_verified};
+
+    let mut logits = vec![0.0f32; 64];
+    for i in 0..64 {
+        logits[i] = ((i % 7) as f32) * 0.25 - 0.5;
+    }
+
+    // 1. Pure greedy matches argmax_finite bit-for-bit
+    let greedy = SamplingParams::greedy();
+    let mut rng_g = SamplerRng::from_seed(42);
+    assert_eq!(sample_token_verified(&logits, &[], greedy, &mut rng_g), argmax_finite(&logits));
+
+    // 2. Deterministic reproducibility (fast Top-K path: top_k = 40)
+    let p_topk = SamplingParams {
+        temp: 0.7f32,
+        top_k: 40,
+        top_p: 0.9f32,
+        repeat_penalty: 1.0f32,
+        repeat_last_n: 64,
+        seed: 12345,
+    };
+    let mut r1 = SamplerRng::from_seed(12345);
+    let mut r2 = SamplerRng::from_seed(12345);
+    let mut r_other = SamplerRng::from_seed(99999);
+    let mut seq1: Vec<usize> = Vec::new();
+    let mut seq2: Vec<usize> = Vec::new();
+    let mut seq_other: Vec<usize> = Vec::new();
+    for _ in 0..24 {
+        let a = sample_token_verified(&logits, &[], p_topk, &mut r1).expect("sample a");
+        let b = sample_token_verified(&logits, &[], p_topk, &mut r2).expect("sample b");
+        let c = sample_token_verified(&logits, &[], p_topk, &mut r_other).expect("sample c");
+        assert!(a < logits.len());
+        assert_eq!(a, b);
+        seq1.push(a);
+        seq2.push(b);
+        seq_other.push(c);
+    }
+    assert_eq!(seq1, seq2);
+    assert!(seq1 != seq_other, "different seeds must diverge on non-degenerate logits");
+
+    // 3. Heapsort path (top_k = 0 disabled, top_p = 0.9) determinism
+    let p_topp = SamplingParams {
+        temp: 0.8f32,
+        top_k: 0,
+        top_p: 0.9f32,
+        repeat_penalty: 1.0f32,
+        repeat_last_n: 64,
+        seed: 777,
+    };
+    let mut rs1 = SamplerRng::from_seed(777);
+    let mut rs2 = SamplerRng::from_seed(777);
+    for _ in 0..16 {
+        let a = sample_token_verified(&logits, &[], p_topp, &mut rs1).expect("heapsort a");
+        let b = sample_token_verified(&logits, &[], p_topp, &mut rs2).expect("heapsort b");
+        assert!(a < logits.len());
+        assert_eq!(a, b);
+    }
+
+    // 4. Full-vocab unsorted path (top_k = 0, top_p = 1.0) determinism
+    let p_full = SamplingParams {
+        temp: 1.0f32,
+        top_k: 0,
+        top_p: 1.0f32,
+        repeat_penalty: 1.0f32,
+        repeat_last_n: 64,
+        seed: 555,
+    };
+    let mut rf1 = SamplerRng::from_seed(555);
+    let mut rf2 = SamplerRng::from_seed(555);
+    for _ in 0..16 {
+        let a = sample_token_verified(&logits, &[], p_full, &mut rf1).expect("full a");
+        let b = sample_token_verified(&logits, &[], p_full, &mut rf2).expect("full b");
+        assert!(a < logits.len());
+        assert_eq!(a, b);
+    }
+
+    // 5. Top-K = 1 and tiny Top-P always retain argmax token
+    let p_k1 = SamplingParams { temp: 1.5f32, top_k: 1, top_p: 1.0f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 1 };
+    let p_tiny_p = SamplingParams { temp: 1.0f32, top_k: 0, top_p: 0.0001f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 1 };
+    let expected_top = argmax_finite(&logits).unwrap();
+    let mut rk1 = SamplerRng::from_seed(1);
+    for _ in 0..8 {
+        assert_eq!(sample_token_verified(&logits, &[], p_k1, &mut rk1), Some(expected_top));
+        assert_eq!(sample_token_verified(&logits, &[], p_tiny_p, &mut rk1), Some(expected_top));
+    }
+}
+
+#[test]
+fn test_v3_sampler_fail_closed_non_finite_and_invalid_params() {
+    use rattle_llm::sample::{SamplerRng, SamplingParams, sample_token_verified};
+
+    let valid_p = SamplingParams {
+        temp: 0.7f32,
+        top_k: 4,
+        top_p: 0.9f32,
+        repeat_penalty: 1.2f32,
+        repeat_last_n: 8,
+        seed: 42,
+    };
+    let mut rng = SamplerRng::from_seed(42);
+
+    // Empty logits rejected
+    assert_eq!(sample_token_verified(&[], &[], valid_p, &mut rng), None);
+
+    // Non-finite logits (NaN, +Inf, -Inf) at first, middle, or last index MUST fail closed
+    let bad_vals: [f32; 3] = [
+        f32::from_bits(0x7FC0_0000), // NaN
+        f32::from_bits(0x7F80_0000), // +Inf
+        f32::from_bits(0xFF80_0000), // -Inf
+    ];
+    let bad_positions: [usize; 3] = [0, 5, 11];
+    for &bv in bad_vals.iter() {
+        for &pos in bad_positions.iter() {
+            let mut logits = vec![1.0f32; 12];
+            logits[pos] = bv;
+            assert_eq!(sample_token_verified(&logits, &[0, 1], valid_p, &mut rng), None);
+            assert_eq!(sample_token_verified(&logits, &[0, 1], SamplingParams::greedy(), &mut rng), None);
+        }
+    }
+
+    // Invalid sampling parameters MUST fail closed
+    let ok_logits = vec![0.1f32, 0.5f32, -0.3f32, 0.2f32];
+    let nan = f32::from_bits(0x7FC0_0000);
+    let inf = f32::from_bits(0x7F80_0000);
+    let bad_params: [SamplingParams; 10] = [
+        SamplingParams { temp: -0.1f32, ..valid_p },
+        SamplingParams { temp: nan, ..valid_p },
+        SamplingParams { temp: inf, ..valid_p },
+        SamplingParams { top_p: 0.0f32, ..valid_p },
+        SamplingParams { top_p: -0.5f32, ..valid_p },
+        SamplingParams { top_p: 1.01f32, ..valid_p },
+        SamplingParams { top_p: nan, ..valid_p },
+        SamplingParams { repeat_penalty: 0.0f32, ..valid_p },
+        SamplingParams { repeat_penalty: -1.0f32, ..valid_p },
+        SamplingParams { repeat_penalty: nan, ..valid_p },
+    ];
+    for bp in bad_params.iter() {
+        assert!(!bp.is_valid());
+        assert_eq!(sample_token_verified(&ok_logits, &[], *bp, &mut rng), None);
+    }
+}
+
+#[test]
+fn test_v3_sampler_repetition_penalty() {
+    use rattle_llm::sample::{SamplerRng, SamplingParams, sample_token_verified};
+
+    // Token 0 has +4.0, token 1 has +3.0, token 2 has -1.0, token 3 has -2.0
+    let logits = vec![4.0f32, 3.0f32, -1.0f32, -2.0f32];
+    let mut rng = SamplerRng::from_seed(42);
+
+    // Without repeat penalty: token 0 wins
+    let p_greedy = SamplingParams::greedy();
+    assert_eq!(sample_token_verified(&logits, &[0], p_greedy, &mut rng), Some(0));
+
+    // With repeat_penalty = 2.0 and history = [0, 0, 0]:
+    // Token 0 is penalized ONCE: 4.0 / 2.0 = 2.0 < 3.0 -> token 1 wins!
+    let p_rep = SamplingParams {
+        temp: 0.0f32,
+        top_k: 0,
+        top_p: 1.0f32,
+        repeat_penalty: 2.0f32,
+        repeat_last_n: 8,
+        seed: 42,
+    };
+    assert_eq!(sample_token_verified(&logits, &[0, 0, 0], p_rep, &mut rng), Some(1));
+
+    // Verify negative logit rule: all negative logits [-1.0, -1.5]
+    // Penalizing token 0 with penalty 2.0 -> -1.0 * 2.0 = -2.0 < -1.5 -> token 1 wins!
+    let neg_logits = vec![-1.0f32, -1.5f32];
+    assert_eq!(sample_token_verified(&neg_logits, &[0], p_rep, &mut rng), Some(1));
+
+    // Token outside repeat_last_n window is NOT penalized
+    let p_win = SamplingParams { repeat_last_n: 2, ..p_rep };
+    assert_eq!(sample_token_verified(&logits, &[0, 2, 3], p_win, &mut rng), Some(0));
+
+    // Under stochastic sampling (temp = 1.0), repeat penalty strictly lowers token 0 draw count
+    let p_no_pen = SamplingParams { temp: 1.0f32, top_k: 0, top_p: 1.0f32, repeat_penalty: 1.0f32, repeat_last_n: 8, seed: 7 };
+    let p_with_pen = SamplingParams { repeat_penalty: 3.0f32, ..p_no_pen };
+    let mut r_a = SamplerRng::from_seed(7);
+    let mut r_b = SamplerRng::from_seed(7);
+    let mut c_no_pen: usize = 0;
+    let mut c_with_pen: usize = 0;
+    for _ in 0..200 {
+        if sample_token_verified(&logits, &[0], p_no_pen, &mut r_a) == Some(0) {
+            c_no_pen += 1;
+        }
+        if sample_token_verified(&logits, &[0], p_with_pen, &mut r_b) == Some(0) {
+            c_with_pen += 1;
+        }
+    }
+    assert!(c_with_pen < c_no_pen, "repeat_penalty must reduce repeated token frequency ({} vs {})", c_with_pen, c_no_pen);
+}
+
+#[test]
+fn test_v3_utf8_stream_decoder_multibyte() {
+    use rattle_llm::sample::Utf8StreamDecoder;
+
+    let mut dec = Utf8StreamDecoder::new();
+
+    // 1. 3-byte Chinese "中文" (E4 B8 AD, E6 96 87) split byte-by-byte across BPE tokens
+    assert_eq!(dec.push_bytes(&[0xE4]), Vec::<u8>::new());
+    assert_eq!(dec.pending_len(), 1);
+    assert_eq!(dec.push_bytes(&[0xB8]), Vec::<u8>::new());
+    assert_eq!(dec.pending_len(), 2);
+    assert_eq!(dec.push_bytes(&[0xAD, 0xE6]), vec![0xE4, 0xB8, 0xAD]); // "中" emitted, 0xE6 buffered
+    assert_eq!(dec.pending_len(), 1);
+    assert_eq!(dec.push_bytes(&[0x96, 0x87]), vec![0xE6, 0x96, 0x87]); // "文" emitted
+    assert_eq!(dec.pending_len(), 0);
+
+    // 2. 4-byte emoji "😀" (F0 9F 98 80) mixed with ASCII split across 3 tokens
+    let c1 = dec.push_bytes(&[b'H', b'i', 0xF0, 0x9F]);
+    assert_eq!(c1, vec![b'H', b'i']);
+    assert_eq!(dec.pending_len(), 2);
+    let c2 = dec.push_bytes(&[0x98]);
+    assert_eq!(c2, Vec::<u8>::new());
+    assert_eq!(dec.pending_len(), 3);
+    let c3 = dec.push_bytes(&[0x80, b'!']);
+    assert_eq!(c3, vec![0xF0, 0x9F, 0x98, 0x80, b'!']);
+    assert_eq!(dec.pending_len(), 0);
+    assert_eq!(dec.finish(), Vec::<u8>::new());
+
+    // 3. Invalid byte followed by valid ASCII, and truncated tail flushed as U+FFFD at finish()
+    let bad = dec.push_bytes(&[0x80, b'A', 0xE4, 0xB8]);
+    assert_eq!(bad, vec![0xEF, 0xBF, 0xBD, b'A']);
+    assert_eq!(dec.pending_len(), 2);
+    assert_eq!(dec.finish(), vec![0xEF, 0xBF, 0xBD]);
+    assert_eq!(dec.pending_len(), 0);
 }

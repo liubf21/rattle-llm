@@ -58,17 +58,19 @@ def main() -> int:
     step0_val = float(logits0[next_tok])
 
     gen_ids = [next_tok]
+    decode_steps = 0
     t2 = time.perf_counter()
-    for _ in range(args.gen_tokens - 1):
+    for _ in range(max(args.gen_tokens - 1, 0)):
         llm.eval([next_tok])
         logits = last_logits()
         next_tok = int(np.argmax(logits))
         gen_ids.append(next_tok)
+        decode_steps += 1
     t3 = time.perf_counter()
 
     prompt_s = max(t1 - t0, 1e-9)
-    gen_s = max(t3 - t2, 1e-9)
-    decode_steps = max(args.gen_tokens - 1, 1)
+    gen_s = max(t3 - t2, 1e-9) if decode_steps > 0 else 0.0
+    gen_tok_s = (decode_steps / gen_s) if decode_steps > 0 else 0.0
 
     print("mode=llama_cpp")
     print(f"version={llama_cpp.__version__}")
@@ -80,7 +82,7 @@ def main() -> int:
     print(f"prompt_ms={prompt_s * 1000.0:.3f}")
     print(f"prompt_tok_s={len(prompt_ids) / prompt_s:.3f}")
     print(f"gen_ms={gen_s * 1000.0:.3f}")
-    print(f"gen_tok_s={decode_steps / gen_s:.3f}")
+    print(f"gen_tok_s={gen_tok_s:.3f}")
     print(f"step0_top_id={step0_id}")
     print(f"step0_top_val={step0_val:.6f}")
     print("gen_ids=" + ",".join(str(x) for x in gen_ids))

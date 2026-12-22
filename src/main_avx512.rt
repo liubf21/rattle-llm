@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// rattle_llm_cli_avx512: Opt-In AVX-512 VNNI Verified Qwen2.5 / Qwen3 / Qwen3-MoE CLI.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod backend_avx512;
+pub use backend_avx512 as backend;
+mod cli;
+mod pool;
+
+fn main() {
+    cli::main_entry();
+}

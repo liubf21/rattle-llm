@@ -20,6 +20,8 @@
       - Download: `https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf`
     - **Qwen2.5-Coder-3B-Instruct Q4_K_M**: `qwen2.5-coder-3b-instruct-q4_k_m.gguf` (`2,104,932,800` bytes, SHA-256 `724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7`)
       - Download: `https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf`
+    - **Qwen3-30B-A3B Q4_K_M (MoE)**: `Qwen3-30B-A3B-Q4_K_M.gguf` (`18,556,685,824` bytes, SHA-256 `0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5`)
+      - Download: `https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf`
 
 ---
 
@@ -29,12 +31,13 @@
 # Frozen v0.1 spec and v0.2 spec extension SHA-256 must match exactly:
 printf '%s  specs/LlmSpec.antt\n' 019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290 | sha256sum -c -
 printf '%s  specs/V2Spec.antt\n' 7f8fa1c1b95275cb7dd66e38944c664cfeb9df155b331d1c8861873853653448 | sha256sum -c -
+printf '%s  specs/V3Spec.antt\n' f1c05eeb04ff2c7cb72fe91c9ed04319ab7338921d7b0af4634b087cafeccc5a | sha256sum -c -
 
 # Zero proof escapes / unsafe / #[partial] / proved = False / unproved / axioms across code & BUILD files:
 python3 - << 'PY'
 import os, re, sys
-pat = re.compile(r'\b(unsafe|admit|sorry|axioms?|unproved|trust_me|unchecked)\b|#\[partial\]|\bproved\s*=\s*False\b')
-roots = ["src", "specs", "proofs", "smoke", "tests", "BUILD.bazel", "MODULE.bazel"]
+pat = re.compile(r'\b(unsafe|assume|admit|sorry|axioms?|unproved|trust_me|unchecked)\b|#\[partial\]|\bproved\s*=\s*False\b')
+roots = ["src", "kernels", "specs", "proofs", "smoke", "tests", "BUILD.bazel", "MODULE.bazel"]
 hits = []
 def strip_comment(path, line):
     if path.endswith(".rt"): return line.split("//", 1)[0]
@@ -61,6 +64,7 @@ bash bench/test_gate.sh
 
 ```bash
 bazel build //...
+# Runs default portable x86-64-v3 test targets (4 targets; manual AVX-512 targets are invoked explicitly in §7):
 bazel test //... --nocache_test_results --test_output=all
 
 # Verify zero unproved or axiom artifacts in bazel-bin/:
@@ -183,4 +187,31 @@ for label, args in [
     assert status == 0, f"{label} failed: {status}"
     print(f"{label:8s} peak_rss={ru.ru_maxrss / 1024:.2f} MiB")
 PY
+```
+
+---
+
+## 7. Real Qwen3-30B-A3B (`Q4_K_M`, 128-Expert MoE), `--live` Streaming, Sampler & Opt-In AVX-512 VNNI
+
+Set `MOE_MODEL=/path/to/Qwen3-30B-A3B-Q4_K_M.gguf`:
+
+```bash
+# 1. O(header)-RAM inspect (~37 MiB Peak RSS on 17.28 GiB GGUF):
+./bazel-bin/rattle_llm_cli inspect "$MOE_MODEL"
+
+# 2. Coding prompt (Prompt A) — compare RAM batched, --no-batch-prefill, --stream, and opt-in AVX-512:
+PA="Write a concise Python function to check if a number is prime."
+./bazel-bin/rattle_llm_cli generate "$MOE_MODEL" --prompt "$PA" --chat --no-think --max-tokens 32 -t 16 --live --dump-logits --dump-ids
+./bazel-bin/rattle_llm_cli generate "$MOE_MODEL" --prompt "$PA" --chat --no-think --max-tokens 32 -t 16 --no-batch-prefill --live --dump-ids
+./bazel-bin/rattle_llm_cli generate "$MOE_MODEL" --prompt "$PA" --chat --no-think --max-tokens 32 -t 16 --stream --live --dump-ids
+./bazel-bin/rattle_llm_cli_avx512 generate "$MOE_MODEL" --prompt "$PA" --chat --no-think --max-tokens 32 -t 16 --live --dump-ids
+
+# 3. Chinese reasoning prompt (Prompt B) with --live UTF-8 streaming & seeded stochastic sampling:
+PB="用一句话解释什么是形式化验证。"
+./bazel-bin/rattle_llm_cli generate "$MOE_MODEL" --prompt "$PB" --chat --no-think --max-tokens 32 -t 16 --live --dump-ids
+./bazel-bin/rattle_llm_cli generate "$MOE_MODEL" --prompt "$PB" --chat --no-think --max-tokens 24 -t 16 --stream --live \
+  --temp 0.6 --top-k 40 --top-p 0.95 --repeat-penalty 1.05 --seed 42 --dump-ids
+
+# 4. Opt-in manual AVX-512 VNNI unit & CLI regression tests (excluded from `bazel test //...`; requires x86-64-v4 + avx512vbmi + avx512_vbmi2 + avx512_vnni + avx512_vpopcntdq):
+bazel test //tests:conformance_avx512_test //tests:cli_regression_test_avx512 --nocache_test_results --test_output=all
 ```

@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_kernels_avx512",
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    root = "src/lib.rt",
+    srcs = ["src/lib.rt"],
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

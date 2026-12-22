@@ -1,0 +1,446 @@
+from RattleGenerated.Prelude use ThisTarget, bit_and
+mod Q4kVnni {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.rattle_kernels_avx512.crate.assembly as assembly
+from Rattle.rattle_kernels_avx512.crate.proofs.Common {𝓁} use
+    band_15, four_dot_mod_u8, get_or_past, get_tab_z, hi_nib_even, hi_nib_odd, is_tab_z,
+    lane32_join256_hi, lane32_join256_lo, lane32_of_lane64, lane8_of_lane16_hi, lane8_of_lane16_lo,
+    lane8_of_lane32, lane_slice, lane_zero, len_tab_z, mask0f, mask0f_byte, modulo_256_lt,
+    reduce_lanes, sum8_mod32_z, tab_z, term_bound, z_add_bound, z_add_zero_l, z_group4
+from Rattle.rattle_kernels_avx512.specs use
+    Q4kSubblockDotsMatch, q4k_dot_hi, q4k_dot_lo, q4k_subblock_dot
+from Rattle.rattle_kernels_avx512.specs.Labels use block, done, group
+from RattleAssembly.Body use array, number_at, passed, shared_slice, signed, unique_slice, unsigned
+from RattleAssembly.Calls use Computes, Entry, Passed, found_in, registers_at, saved
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Operands use right, shifted, sign_extended
+from RattleAssembly.Proofs.Filling use IsFilled, fills, unfilled
+from RattleAssembly.Proofs.Lanes use joined-bytes, joined-lt, lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, begin, job, run, stored, within
+from RattleAssembly.State use
+    Registers, Size, joined, lane, r8, r9, r10, r11, rax, rcx, rdi, rdx, size16, size32, size64,
+    size8
+from RattleAssembly.Vector use in_blocks, interleave, picked
+from RattleAssembly.Wide use byte_products
+from RattleIntegers.Integer use modulo, negative, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, zero-add
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev code : List Instruction
+code = (assembly.q4k_row_dots_1x_vnni-body {𝓁}).code
+
+pub dot_lo_bound : (row : List ℕ) (xq : List ℤ) (qb xb n : ℕ)
+    → ((i : ℕ) → get_or row i 0 < 256)
+    → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
+    → negative (15 * 128 * n) ≤ℤ q4k_dot_lo row xq qb xb n
+      × q4k_dot_lo row xq qb xb n ≤ℤ pos (15 * 128 * n)
+unfolding q4k_dot_lo
+dot_lo_bound _ _ _ _ zero _ _ = omega
+dot_lo_bound row xq qb xb (suc n) rb xb_ok =
+    let prev = dot_lo_bound row xq qb xb n rb xb_ok in
+    let tb = term_bound (get_or row (qb + n) 0 % 16) (get_or xq (xb + n) (pos 0)) omega (xb_ok _).0 (xb_ok _).1 in
+    let comb = z_add_bound _ _ (15 * 128 * n) (15 * 128) prev.0 prev.1 tb.0 tb.1 in
+    grind only (comb)
+
+pub dot_hi_bound : (row : List ℕ) (xq : List ℤ) (qb xb n : ℕ)
+    → ((i : ℕ) → get_or row i 0 < 256)
+    → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
+    → negative (15 * 128 * n) ≤ℤ q4k_dot_hi row xq qb xb n
+      × q4k_dot_hi row xq qb xb n ≤ℤ pos (15 * 128 * n)
+unfolding q4k_dot_hi
+dot_hi_bound _ _ _ _ zero _ _ = omega
+dot_hi_bound row xq qb xb (suc n) rb xb_ok =
+    let prev = dot_hi_bound row xq qb xb n rb xb_ok in
+    let r = rb (qb + n) in
+    let tb = term_bound (get_or row (qb + n) 0 / 16) (get_or xq (xb + n) (pos 0)) omega (xb_ok _).0 (xb_ok _).1 in
+    let comb = z_add_bound _ _ (15 * 128 * n) (15 * 128) prev.0 prev.1 tb.0 tb.1 in
+    grind only (comb)
+
+subblock_dot_valid : (row : List ℕ) (xq : List ℤ) (s : ℕ)
+    → ((i : ℕ) → get_or row i 0 < 256)
+    → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
+    → negative (2 ^ 31) ≤ℤ q4k_subblock_dot row xq s
+      × q4k_subblock_dot row xq s <ℤ pos (2 ^ 31)
+unfolding q4k_subblock_dot
+subblock_dot_valid row xq s rb xb_ok =
+    let b = s / 8 in
+    let g = (s % 8) / 2 in
+    let qb = 144 * b + 16 + 32 * g in
+    let xb = 256 * b + 64 * g in
+    let lo = dot_lo_bound row xq qb xb 32 rb xb_ok in
+    let hi = dot_hi_bound row xq qb (xb + 32) 32 rb xb_ok in
+    grind_qf (lo, hi)
+
+dot_lo_step4 : (row : List ℕ) (xq : List ℤ) (qb xb m : ℕ)
+    → let t = λ (k : ℕ). pos (get_or row (qb + k) 0 % 16) *ℤ get_or xq (xb + k) (pos 0) in
+      q4k_dot_lo row xq qb xb (suc (suc (suc (suc m))))
+      ≡ q4k_dot_lo row xq qb xb m +ℤ (((t m +ℤ t (m + 1)) +ℤ t (m + 2)) +ℤ t (m + 3))
+unfolding q4k_dot_lo
+dot_lo_step4 row xq qb xb m =
+    let t = λ (k : ℕ). pos (get_or row (qb + k) 0 % 16) *ℤ get_or xq (xb + k) (pos 0) in
+    let e1 : suc m ≡ m + 1 = omega in
+    let e2 : suc (suc m) ≡ m + 2 = omega in
+    let e3 : suc (suc (suc m)) ≡ m + 3 = omega in
+    rw (← e1, ← e2, ← e3) (z_group4 (q4k_dot_lo row xq qb xb m) (t m) (t (suc m)) (t (suc (suc m))) (t (suc (suc (suc m)))))
+
+dot_hi_step4 : (row : List ℕ) (xq : List ℤ) (qb xb m : ℕ)
+    → let t = λ (k : ℕ). pos (get_or row (qb + k) 0 / 16) *ℤ get_or xq (xb + k) (pos 0) in
+      q4k_dot_hi row xq qb xb (suc (suc (suc (suc m))))
+      ≡ q4k_dot_hi row xq qb xb m +ℤ (((t m +ℤ t (m + 1)) +ℤ t (m + 2)) +ℤ t (m + 3))
+unfolding q4k_dot_hi
+dot_hi_step4 row xq qb xb m =
+    let t = λ (k : ℕ). pos (get_or row (qb + k) 0 / 16) *ℤ get_or xq (xb + k) (pos 0) in
+    let e1 : suc m ≡ m + 1 = omega in
+    let e2 : suc (suc m) ≡ m + 2 = omega in
+    let e3 : suc (suc (suc m)) ≡ m + 3 = omega in
+    rw (← e1, ← e2, ← e3) (z_group4 (q4k_dot_hi row xq qb xb m) (t m) (t (suc m)) (t (suc (suc m))) (t (suc (suc (suc m)))))
+
+dot_lo_chunks : (row : List ℕ) (xq : List ℤ) (qb xb : ℕ)
+    → let t = λ (k : ℕ). pos (get_or row (qb + k) 0 % 16) *ℤ get_or xq (xb + k) (pos 0) in
+      let c = λ (j : ℕ). (((t (4 * j) +ℤ t (4 * j + 1)) +ℤ t (4 * j + 2)) +ℤ t (4 * j + 3)) in
+      q4k_dot_lo row xq qb xb 32 ≡ (((((((c 0 +ℤ c 1) +ℤ c 2) +ℤ c 3) +ℤ c 4) +ℤ c 5) +ℤ c 6) +ℤ c 7)
+unfolding q4k_dot_lo
+dot_lo_chunks row xq qb xb =
+    let t = λ (k : ℕ). pos (get_or row (qb + k) 0 % 16) *ℤ get_or xq (xb + k) (pos 0) in
+    let c = λ (j : ℕ). (((t (4 * j) +ℤ t (4 * j + 1)) +ℤ t (4 * j + 2)) +ℤ t (4 * j + 3)) in
+    dot_lo_step4 row xq qb xb 28
+    ∙ ap (λ v. v +ℤ c 7) (dot_lo_step4 row xq qb xb 24
+    ∙ ap (λ v. v +ℤ c 6) (dot_lo_step4 row xq qb xb 20
+    ∙ ap (λ v. v +ℤ c 5) (dot_lo_step4 row xq qb xb 16
+    ∙ ap (λ v. v +ℤ c 4) (dot_lo_step4 row xq qb xb 12
+    ∙ ap (λ v. v +ℤ c 3) (dot_lo_step4 row xq qb xb 8
+    ∙ ap (λ v. v +ℤ c 2) (dot_lo_step4 row xq qb xb 4
+    ∙ ap (λ v. v +ℤ c 1) (dot_lo_step4 row xq qb xb 0 ∙ z_add_zero_l (c 0))))))))
+
+dot_hi_chunks : (row : List ℕ) (xq : List ℤ) (qb xb : ℕ)
+    → let t = λ (k : ℕ). pos (get_or row (qb + k) 0 / 16) *ℤ get_or xq (xb + k) (pos 0) in
+      let c = λ (j : ℕ). (((t (4 * j) +ℤ t (4 * j + 1)) +ℤ t (4 * j + 2)) +ℤ t (4 * j + 3)) in
+      q4k_dot_hi row xq qb xb 32 ≡ (((((((c 0 +ℤ c 1) +ℤ c 2) +ℤ c 3) +ℤ c 4) +ℤ c 5) +ℤ c 6) +ℤ c 7)
+unfolding q4k_dot_hi
+dot_hi_chunks row xq qb xb =
+    let t = λ (k : ℕ). pos (get_or row (qb + k) 0 / 16) *ℤ get_or xq (xb + k) (pos 0) in
+    let c = λ (j : ℕ). (((t (4 * j) +ℤ t (4 * j + 1)) +ℤ t (4 * j + 2)) +ℤ t (4 * j + 3)) in
+    dot_hi_step4 row xq qb xb 28
+    ∙ ap (λ v. v +ℤ c 7) (dot_hi_step4 row xq qb xb 24
+    ∙ ap (λ v. v +ℤ c 6) (dot_hi_step4 row xq qb xb 20
+    ∙ ap (λ v. v +ℤ c 5) (dot_hi_step4 row xq qb xb 16
+    ∙ ap (λ v. v +ℤ c 4) (dot_hi_step4 row xq qb xb 12
+    ∙ ap (λ v. v +ℤ c 3) (dot_hi_step4 row xq qb xb 8
+    ∙ ap (λ v. v +ℤ c 2) (dot_hi_step4 row xq qb xb 4
+    ∙ ap (λ v. v +ℤ c 1) (dot_hi_step4 row xq qb xb 0 ∙ z_add_zero_l (c 0))))))))
+
+-- Reusable theorem: for any unpacked 64-nibble z0 and 64-byte xq at xb,
+-- sum of low 8 lanes of vpdpbusd = q4k_dot_lo, sum of high 8 lanes = q4k_dot_hi (mod 2^32)!
+pub q4k_vpdp_sums : (row : List ℕ) (xq : List ℤ) (qb xb : ℕ)
+    → ((i : ℕ) → get_or row i 0 < 256)
+    → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
+    → let y1 = joined size8 32 λ k. get_or row (qb + k) 0 in
+      let y0 = joined size8 32 λ k. bit_and (lane size8 k y1) (lane size8 k mask0f) in
+      let y1s = joined size16 16 λ k. shifted right size16 (lane size16 k y1) 4 in
+      let y1h = joined size8 32 λ k. bit_and (lane size8 k y1s) (lane size8 k mask0f) in
+      let z0 = y0 % 2 ^ 256 + 2 ^ 256 * (y1h % 2 ^ 256) in
+      let z2 = joined size8 64 λ k. modulo (get_or xq (xb + k) (pos 0)) 256 in
+      let z3 = joined size32 16 λ k. lane size32 k 0 + byte_products (lane size32 k z0) (lane size32 k z2) in
+      let y4 = z3 / 2 ^ 256 % 2 ^ 256 in
+      let sum8 = λ (y : ℕ).
+        (lane size32 0 y + lane size32 1 y + lane size32 2 y + lane size32 3 y
+         + lane size32 4 y + lane size32 5 y + lane size32 6 y + lane size32 7 y) % 2 ^ 32 in
+      (sum8 z3 ≡ modulo (q4k_dot_lo row xq qb xb 32) (2 ^ 32))
+      × (sum8 y4 ≡ modulo (q4k_dot_hi row xq qb (xb + 32) 32) (2 ^ 32))
+q4k_vpdp_sums row xq qb xb rb xb_ok =
+    let q = λ (k : ℕ). get_or row (qb + k) 0 in
+    let xv = λ (k : ℕ). get_or xq (xb + k) (pos 0) in
+    let y1 = joined size8 32 q in
+    let y0 = joined size8 32 λ k. bit_and (lane size8 k y1) (lane size8 k mask0f) in
+    let y1s = joined size16 16 λ k. shifted right size16 (lane size16 k y1) 4 in
+    let y1h = joined size8 32 λ k. bit_and (lane size8 k y1s) (lane size8 k mask0f) in
+    let z0 = y0 % 2 ^ 256 + 2 ^ 256 * (y1h % 2 ^ 256) in
+    let z2 = joined size8 64 λ k. modulo (xv k) 256 in
+    let z3 = joined size32 16 λ k. lane size32 k 0 + byte_products (lane size32 k z0) (lane size32 k z2) in
+    let y4 = z3 / 2 ^ 256 % 2 ^ 256 in
+    let ly0 : (k : ℕ) → k < 32 → lane size8 k y0 ≡ q k % 16 =
+      λ k hk.
+        lane-joined size8 k 32 _ hk
+        ∙ rw (lane-joined size8 k 32 _ hk, mod-eq_of_lt (rb (qb + k)), mask0f_byte k hk, band_15 (q k) (rb (qb + k)))
+            (mod-eq_of_lt omega) in
+    let ly1h : (k : ℕ) → k < 32 → lane size8 k y1h ≡ q k / 16 =
+      λ k hk.
+        let w = k / 2 in
+        let w0 : 2 * w + 0 ≡ 2 * w = omega in
+        let word_eq : lane size16 w y1 ≡ q (2 * w) + 256 * q (2 * w + 1) =
+          ap (lane size16 w) (joined-bytes size16 16 q)
+          ∙ lane-joined size16 w 16 _ omega
+          ∙ mod-eq_of_lt (joined-lt size8 2 _)
+          ∙ (unfold joined in rw (w0, mod-eq_of_lt (rb (qb + 2 * w)), mod-eq_of_lt (rb (qb + (2 * w + 1)))) omega) in
+        let sh_w : lane size16 w y1s ≡ (q (2 * w) + 256 * q (2 * w + 1)) / 16 =
+          lane-joined size16 w 16 _ omega
+          ∙ rw word_eq (mod-eq_of_lt omega) in
+        let b_lo : lane size8 (2 * w) y1s ≡ lane size16 w y1s % 256 = lane8_of_lane16_lo w y1s in
+        let b_hi : lane size8 (2 * w + 1) y1s ≡ lane size16 w y1s / 256 % 256 = lane8_of_lane16_hi w y1s in
+        let b_eq : lane size8 k y1s ≡ cond (eqb (k % 2) 0) (lane size16 w y1s % 256) (lane size16 w y1s / 256 % 256) =
+          grind_qf (b_lo, b_hi) in
+        let rk = rb (qb + k) in
+        lane-joined size8 k 32 _ hk
+        ∙ rw (mask0f_byte k hk, b_eq, sh_w)
+            (grind_qf (rk, hi_nib_even (q (2 * w)) (q (2 * w + 1)) (rb _) (rb _),
+                       hi_nib_odd (q (2 * w)) (q (2 * w + 1)) (rb _) (rb _))) in
+    let y0_lt : y0 < 2 ^ 256 = joined-lt size8 32 _ in
+    let y1h_lt : y1h < 2 ^ 256 = joined-lt size8 32 _ in
+    let z0_eq : z0 ≡ y0 + 2 ^ 256 * y1h = rw (mod-eq_of_lt y0_lt, mod-eq_of_lt y1h_lt) refl in
+    let z0_lo_b : (j m : ℕ) → j < 8 → m < 4 → lane size8 m (lane size32 j z0) ≡ q (4 * j + m) % 16 =
+      λ j m hj hm.
+        ap (λ v. lane size8 m (lane size32 j v)) z0_eq
+        ∙ ap (lane size8 m) (lane32_join256_lo j y0 y1h hj y0_lt)
+        ∙ lane8_of_lane32 j m y0 hm
+        ∙ ly0 (4 * j + m) omega in
+    let z0_hi_b : (j m : ℕ) → j < 8 → m < 4 → lane size8 m (lane size32 (8 + j) z0) ≡ q (4 * j + m) / 16 =
+      λ j m hj hm.
+        ap (λ v. lane size8 m (lane size32 (8 + j) v)) z0_eq
+        ∙ ap (lane size8 m) (lane32_join256_hi j y0 y1h hj y0_lt y1h_lt)
+        ∙ lane8_of_lane32 j m y1h hm
+        ∙ ly1h (4 * j + m) omega in
+    let z2_b : (k m : ℕ) → k < 16 → m < 4 → lane size8 m (lane size32 k z2) ≡ modulo (xv (4 * k + m)) 256 =
+      λ k m hk hm.
+        let four : lane size32 k z2 ≡ joined size8 4 λ i. modulo (xv (4 * k + i)) 256 =
+          ap (lane size32 k) (joined-bytes size32 16 _)
+          ∙ lane-joined size32 k 16 _ hk
+          ∙ mod-eq_of_lt (joined-lt size8 4 _) in
+        ap (lane size8 m) four ∙ lane-joined size8 m 4 _ hm ∙ mod-eq_of_lt (modulo_256_lt _) in
+    let c_lo = λ (j : ℕ).
+      pos (q (4 * j) % 16) *ℤ xv (4 * j)
+      +ℤ pos (q (4 * j + 1) % 16) *ℤ xv (4 * j + 1)
+      +ℤ pos (q (4 * j + 2) % 16) *ℤ xv (4 * j + 2)
+      +ℤ pos (q (4 * j + 3) % 16) *ℤ xv (4 * j + 3) in
+    let c_hi = λ (j : ℕ).
+      pos (q (4 * j) / 16) *ℤ get_or xq ((xb + 32) + 4 * j) (pos 0)
+      +ℤ pos (q (4 * j + 1) / 16) *ℤ get_or xq ((xb + 32) + (4 * j + 1)) (pos 0)
+      +ℤ pos (q (4 * j + 2) / 16) *ℤ get_or xq ((xb + 32) + (4 * j + 2)) (pos 0)
+      +ℤ pos (q (4 * j + 3) / 16) *ℤ get_or xq ((xb + 32) + (4 * j + 3)) (pos 0) in
+    let lz3_lo : (j : ℕ) → j < 8 → lane size32 j z3 ≡ modulo (c_lo j) (2 ^ 32) =
+      λ j hj.
+        let j0 : 4 * j + 0 ≡ 4 * j = omega in
+        lane-joined size32 j 16 _ omega
+        ∙ rw (lane_zero size32 j, zero-add _, z0_lo_b j 0 hj omega, z0_lo_b j 1 hj omega, z0_lo_b j 2 hj omega, z0_lo_b j 3 hj omega,
+              z2_b j 0 omega omega, z2_b j 1 omega omega, z2_b j 2 omega omega, z2_b j 3 omega omega, j0)
+            (four_dot_mod_u8 _ _ _ _ _ _ _ _ omega omega omega omega
+               (xb_ok _).0 (xb_ok _).1 (xb_ok _).0 (xb_ok _).1
+               (xb_ok _).0 (xb_ok _).1 (xb_ok _).0 (xb_ok _).1) in
+    let lz3_hi : (j : ℕ) → j < 8 → lane size32 (8 + j) z3 ≡ modulo (c_hi j) (2 ^ 32) =
+      λ j hj.
+        let r0 = rb (qb + 4 * j) in
+        let r1 = rb (qb + (4 * j + 1)) in
+        let r2 = rb (qb + (4 * j + 2)) in
+        let r3 = rb (qb + (4 * j + 3)) in
+        let j0 : 4 * j + 0 ≡ 4 * j = omega in
+        let h0 : xb + (4 * (8 + j) + 0) ≡ (xb + 32) + 4 * j = omega in
+        let h1 : xb + (4 * (8 + j) + 1) ≡ (xb + 32) + (4 * j + 1) = omega in
+        let h2 : xb + (4 * (8 + j) + 2) ≡ (xb + 32) + (4 * j + 2) = omega in
+        let h3 : xb + (4 * (8 + j) + 3) ≡ (xb + 32) + (4 * j + 3) = omega in
+        lane-joined size32 (8 + j) 16 _ omega
+        ∙ rw (lane_zero size32 (8 + j), zero-add _, z0_hi_b j 0 hj omega, z0_hi_b j 1 hj omega, z0_hi_b j 2 hj omega, z0_hi_b j 3 hj omega,
+              z2_b (8 + j) 0 omega omega, z2_b (8 + j) 1 omega omega, z2_b (8 + j) 2 omega omega, z2_b (8 + j) 3 omega omega,
+              j0, h0, h1, h2, h3)
+            (four_dot_mod_u8 _ _ _ _ _ _ _ _ omega omega omega omega
+               (xb_ok _).0 (xb_ok _).1 (xb_ok _).0 (xb_ok _).1
+               (xb_ok _).0 (xb_ok _).1 (xb_ok _).0 (xb_ok _).1) in
+    let ly4 : (j : ℕ) → j < 8 → lane size32 j y4 ≡ modulo (c_hi j) (2 ^ 32) =
+      λ j hj. lane_slice size32 8 8 j z3 hj ∙ lz3_hi j hj in
+    (rw (lz3_lo 0 omega, lz3_lo 1 omega, lz3_lo 2 omega, lz3_lo 3 omega,
+         lz3_lo 4 omega, lz3_lo 5 omega, lz3_lo 6 omega, lz3_lo 7 omega)
+       (sum8_mod32_z (c_lo 0) (c_lo 1) (c_lo 2) (c_lo 3) (c_lo 4) (c_lo 5) (c_lo 6) (c_lo 7))
+     ∙ ap (λ v. modulo v (2 ^ 32)) (sym (dot_lo_chunks row xq qb xb)),
+     rw (ly4 0 omega, ly4 1 omega, ly4 2 omega, ly4 3 omega,
+         ly4 4 omega, ly4 5 omega, ly4 6 omega, ly4 7 omega)
+       (sum8_mod32_z (c_hi 0) (c_hi 1) (c_hi 2) (c_hi 3) (c_hi 4) (c_hi 5) (c_hi 6) (c_hi 7))
+     ∙ ap (λ v. modulo v (2 ^ 32)) (sym (dot_hi_chunks row xq qb (xb + 32))))
+
+group_arith : (row : List ℕ) (xq : List ℤ) (qb xb : ℕ)
+    → ((i : ℕ) → get_or row i 0 < 256)
+    → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
+    → let y1 = joined size8 32 λ k. get_or row (qb + k) 0 in
+      let y0 = joined size8 32 λ k. bit_and (lane size8 k y1) (lane size8 k mask0f) in
+      let y1s = joined size16 16 λ k. shifted right size16 (lane size16 k y1) 4 in
+      let y1h = joined size8 32 λ k. bit_and (lane size8 k y1s) (lane size8 k mask0f) in
+      let z0 = y0 % 2 ^ 256 + 2 ^ 256 * (y1h % 2 ^ 256) in
+      let z2 = joined size8 64 λ k. modulo (get_or xq (xb + k) (pos 0)) 256 in
+      let z3 = joined size32 16 λ k. lane size32 k 0 + byte_products (lane size32 k z0) (lane size32 k z2) in
+      let y4 = z3 / 2 ^ 256 % 2 ^ 256 in
+      let x5_a = z3 / 2 ^ 128 % 2 ^ 128 in
+      let x3_a = joined size32 4 λ k. lane size32 k z3 + lane size32 k x5_a in
+      let x5_b = y4 / 2 ^ 128 % 2 ^ 128 in
+      let x4_a = joined size32 4 λ k. lane size32 k y4 + lane size32 k x5_b in
+      let x5_c = joined size32 4 λ k. in_blocks (interleave false size32) x3_a x4_a k in
+      let x3_b = joined size32 4 λ k. in_blocks (interleave true size32) x3_a x4_a k in
+      let x3_c = joined size32 4 λ k. lane size32 k x3_b + lane size32 k x5_c in
+      let x5_d = joined size32 4 λ k. lane size32 (picked 0xee k) x3_c in
+      let r = joined size32 4 λ k. lane size32 k x3_c + lane size32 k x5_d in
+      (lane size32 0 r ≡ modulo (q4k_dot_lo row xq qb xb 32) (2 ^ 32))
+      × (lane size32 1 r ≡ modulo (q4k_dot_hi row xq qb (xb + 32) 32) (2 ^ 32))
+group_arith row xq qb xb rb xb_ok =
+    let y1 = joined size8 32 λ k. get_or row (qb + k) 0 in
+    let y0 = joined size8 32 λ k. bit_and (lane size8 k y1) (lane size8 k mask0f) in
+    let y1s = joined size16 16 λ k. shifted right size16 (lane size16 k y1) 4 in
+    let y1h = joined size8 32 λ k. bit_and (lane size8 k y1s) (lane size8 k mask0f) in
+    let z0 = y0 % 2 ^ 256 + 2 ^ 256 * (y1h % 2 ^ 256) in
+    let z2 = joined size8 64 λ k. modulo (get_or xq (xb + k) (pos 0)) 256 in
+    let z3 = joined size32 16 λ k. lane size32 k 0 + byte_products (lane size32 k z0) (lane size32 k z2) in
+    let red = reduce_lanes z3 in
+    let sums = q4k_vpdp_sums row xq qb xb rb xb_ok in
+    let hi_eq : (lane size32 8 z3 + lane size32 9 z3 + lane size32 10 z3 + lane size32 11 z3
+                 + lane size32 12 z3 + lane size32 13 z3 + lane size32 14 z3 + lane size32 15 z3) % 2 ^ 32
+                ≡ (lane size32 0 (z3 / 2 ^ 256 % 2 ^ 256) + lane size32 1 (z3 / 2 ^ 256 % 2 ^ 256)
+                   + lane size32 2 (z3 / 2 ^ 256 % 2 ^ 256) + lane size32 3 (z3 / 2 ^ 256 % 2 ^ 256)
+                   + lane size32 4 (z3 / 2 ^ 256 % 2 ^ 256) + lane size32 5 (z3 / 2 ^ 256 % 2 ^ 256)
+                   + lane size32 6 (z3 / 2 ^ 256 % 2 ^ 256) + lane size32 7 (z3 / 2 ^ 256 % 2 ^ 256)) % 2 ^ 32 =
+      rw (lane_slice size32 8 8 0 z3 omega, lane_slice size32 8 8 1 z3 omega,
+          lane_slice size32 8 8 2 z3 omega, lane_slice size32 8 8 3 z3 omega,
+          lane_slice size32 8 8 4 z3 omega, lane_slice size32 8 8 5 z3 omega,
+          lane_slice size32 8 8 6 z3 omega, lane_slice size32 8 8 7 z3 omega) refl in
+    (red.0 ∙ sums.0, red.1 ∙ hi_eq ∙ sums.1)
+
+mod _ (row : List ℕ) (xq : List ℤ) (out0 : List ℤ)
+    (rb : (i : ℕ) → get_or row i 0 < 256)
+    (xb_ok : (i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
+    (req : (length xq % 256 ≡ 0) × (length row ≡ (length xq / 256) * 144) × (length out0 ≡ (length xq / 256) * 8)) where
+
+  abbrev n_blocks : ℕ
+  n_blocks = length xq / 256
+
+  abbrev f : ℕ → ℤ
+  f = λ s. q4k_subblock_dot row xq s
+
+  abbrev pub out_final : List ℤ
+  out_final = tab_z (length out0) f
+
+  abbrev after_fn : ℕ → ℕ
+  after_fn = number_at (array (signed size32) (length out0)) out_final
+
+  abbrev call : List Passed
+  call = passed
+    [ shared_slice (unsigned size8) row,
+      shared_slice (signed size8) xq,
+      unique_slice (signed size32) out0 ]
+    (out_final, tt)
+
+  after_at : (s : ℕ) → s < length out0 → after_fn s ≡ modulo (f s) (2 ^ 32)
+  after_at s hs = ap (λ v. modulo v (2 ^ 32)) (get_tab_z (length out0) f s hs)
+
+  mod _ (entry : Entry)
+      (fits0 : entry.general rdi + length row < 2 ^ 64)
+      (fits1 : entry.general rdx + length xq < 2 ^ 64)
+      (fits2 : entry.general r8 + 4 * length out0 < 2 ^ 64) where
+
+    abbrev At : (lbl : ℕ) → Registers → Contents → Type 0
+    At lbl s c = From (job code call none entry) lbl s c
+
+    abbrev Inv : (b g : ℕ) → Registers → Contents → Type 0
+    Inv b g s c =
+        (saved s ≡ saved (registers_at entry))
+        × (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+        × (s.general r9 ≡ n_blocks * 8)
+        × (s.general rax ≡ b * 8 + g * 2)
+        × (s.general r10 ≡ b * 144 + 16 + g * 32)
+        × (s.general r11 ≡ b * 256 + g * 64)
+        × (s.vector 6 ≡ mask0f)
+        × (s.vector 7 ≡ 0)
+        × (c 0 ≡ found_in entry call 0)
+        × (c 1 ≡ found_in entry call 1)
+        × IsFilled (b * 8 + g * 2) (found_in entry call 2) after_fn (c 2)
+
+    by_done : (s : Registers) (c : Contents)
+        → Inv n_blocks 0 s c
+        → At done s c
+    by_done s c inv =
+        run (inv.0, tt, (λ i hi. inv.12.below i omega, tt))
+
+    by_group : (b g_left g : ℕ) (s : Registers) (c : Contents)
+        → b < n_blocks
+        → g < 4
+        → g + g_left ≡ 4
+        → s.general rcx ≡ g
+        → Inv b g s c
+        → ((s' : Registers) (c' : Contents) → Inv (suc b) 0 s' c' → At block s' c')
+        → At group s c
+    by_group _ zero g _ _ _ hg hgl _ _ _ = absurd omega
+    by_group b (suc g_left) g s c hb hg hgl hrcx inv cont =
+        let qb = b * 144 + 16 + g * 32 in
+        let xb = b * 256 + g * 64 in
+        let idx = b * 8 + g * 2 in
+        let ga = group_arith row xq qb xb rb xb_ok in
+        let f_lo : after_fn idx ≡ modulo (q4k_dot_lo row xq qb xb 32) (2 ^ 32) =
+          after_at idx omega ∙ (unfold q4k_subblock_dot in grind_qf) in
+        let f_hi : after_fn (idx + 1) ≡ modulo (q4k_dot_hi row xq qb (xb + 32) 32) (2 ^ 32) =
+          after_at (idx + 1) omega ∙ (unfold q4k_subblock_dot in grind_qf) in
+        let e_step : b * 8 + suc g * 2 ≡ idx + 2 = omega in
+        let fill_ok = λ (r : ℕ) (h0 : lane size32 0 r ≡ modulo (q4k_dot_lo row xq qb xb 32) (2 ^ 32))
+                                (h1 : lane size32 1 r ≡ modulo (q4k_dot_hi row xq qb (xb + 32) 32) (2 ^ 32)).
+          fills {value = lane size64 0 r} inv.12 λ k hk.
+            lane32_of_lane64 k r hk ∙ grind_qf (h0, h1, f_lo, f_hi) in
+        run (
+          within 0 qb omega (
+            within 1 xb omega (
+              within 2 idx omega (
+                (λ hlt.
+                    let hsg : suc g < 4 = grind_qf in
+                    by_group b g_left (suc g) _ _ hb hsg omega omega
+                      (inv.0, inv.1, inv.2, inv.3, inv.4, omega, omega, omega, inv.8, inv.9, inv.10, inv.11,
+                       rw (e_step, inv.8, inv.9, inv.10, inv.11) (fill_ok _ ga.0 ga.1))
+                      cont,
+                 λ hge.
+                    let g3 : g ≡ 3 = grind_qf in
+                    let e_blk : suc b * 8 + 0 * 2 ≡ idx + 2 = omega in
+                    cont _ _
+                      (inv.0, inv.1, inv.2, inv.3, inv.4, omega, omega, omega, inv.8, inv.9, inv.10, inv.11,
+                       rw (e_blk, inv.8, inv.9, inv.10, inv.11) (fill_ok _ ga.0 ga.1)))))))
+
+    by_block : (b_left b : ℕ) (s : Registers) (c : Contents)
+        → b + b_left ≡ n_blocks
+        → Inv b 0 s c
+        → At block s c
+    by_block zero b s c hbl inv =
+        let beq : b ≡ n_blocks = omega in
+        run (λ _. by_done _ c (rw beq at inv), λ hlt. absurd grind_qf)
+    by_block (suc b_left) b s c hbl inv =
+        run (λ hge. absurd grind_qf,
+             λ _. by_group b 4 0 _ c omega omega omega refl
+                    (inv.0, inv.1, inv.2, inv.3, inv.4, inv.5, inv.6, inv.7, inv.8, inv.9, inv.10, inv.11, inv.12)
+                    (λ s' c' inv'. by_block b_left (suc b) s' c' omega inv'))
+
+  pub computes : Computes code call none
+  computes = begin omega λ entry known.
+      let passes = known.passes in
+      let z0_eq : (joined size32 16 λ _. 0) ≡ 0 = unfold joined in refl in
+      by_block entry omega omega omega n_blocks 0 _ (found_in entry call) omega
+        (refl, omega, omega, omega, omega, omega, omega, omega, refl, z0_eq, refl, refl, unfilled)
+
+pub q4k_row_dots_1x_vnni-asm-by_hand : assembly.q4k_row_dots_1x_vnni {𝓁}
+unfolding Q4kSubblockDotsMatch
+q4k_row_dots_1x_vnni-asm-by_hand _ row_bytes xq out valid req =
+    let rb : (i : ℕ) → get_or row_bytes.now i 0 < 256 =
+      λ i. grind_qf (valid.0.1 i, get_or_past row_bytes.now i 0) in
+    let xb_ok : (i : ℕ) → negative 128 ≤ℤ get_or xq.now i (pos 0) × get_or xq.now i (pos 0) <ℤ pos 128 =
+      λ i. grind_qf (valid.1.0.1 i, get_or_past xq.now i (pos 0)) in
+    let n_out = length out.old in
+    let f = λ (s : ℕ). q4k_subblock_dot row_bytes.now xq.now s in
+    let out_final = tab_z n_out f in
+    record {
+      result = tt;
+      left = (out_final, tt);
+      is_valid = (tt, ((len_tab_z n_out f,
+                        λ i hi. rw (get_tab_z n_out f i hi) (subblock_dot_valid row_bytes.now xq.now i rb xb_ok)), tt));
+      is_allowed = record {
+        len = len_tab_z n_out f;
+        dots = λ s hs. get_tab_z n_out f s hs;
+      };
+      is_only = λ _ others _ allowed.
+          (refl,
+           λ k. (is_tab_z n_out f others.0 allowed.len allowed.dots k, tt));
+      computes = computes row_bytes.now xq.now out.old rb xb_ok req;
+    }

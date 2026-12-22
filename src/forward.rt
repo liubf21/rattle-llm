@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// 100% Proved End-to-End Qwen2 Forward Pass (`#![total]`, zero `unsafe`).
+// 100% Proved End-to-End Qwen2 / Qwen3 / Qwen3-MoE Forward Pass (`#![total]`, zero `unsafe`).
 //
 // Precondition:  `token < cfg.vocab_size ∧ pos < cfg.max_seq_len`.
 // Postcondition: updates `KvCache` strictly in-bounds, computes `logits` of length
-//                `cfg.vocab_size`, and returns greedy `next_token < cfg.vocab_size`.
+//                `cfg.vocab_size`, and returns `Some(next_token)` with `next_token < cfg.vocab_size`
+//                (or fails closed with `None` on non-finite MoE router logits).
 
 use crate::model::{KvCache, Qwen2Config, Qwen2Weights};
 use crate::ops::{
     add_1d_bias_in_place, argmax, gqa_attention, load_embedding_row, matmul_tensor_ref,
-    read_1d_tensor_into, rmsnorm, rmsnorm_heads_in_place, rope_neox, swiglu_in_place, vec_add_in_place,
+    moe_router_topk_softmax, read_1d_tensor_into, rmsnorm, rmsnorm_heads_in_place, rope_neox,
+    swiglu_in_place, vec_add_in_place, vec_add_scaled_in_place,
 };
 
 fn zero_vec(len: usize) -> Vec<f32>
@@ -33,6 +35,8 @@ pub struct ScratchBuffers {
     pub intermediate_size: usize,
     pub max_seq_len: usize,
     pub vocab_size: usize,
+    pub expert_count: usize,
+    pub expert_ffn_dim: usize,
     pub x: Vec<f32>,
     pub xb: Vec<f32>,
     pub xb2: Vec<f32>,
@@ -48,6 +52,10 @@ pub struct ScratchBuffers {
     pub hb2: Vec<f32>,
     pub att: Vec<f32>,
     pub logits: Vec<f32>,
+    pub router_logits: Vec<f32>,
+    pub expert_hb: Vec<f32>,
+    pub expert_hb2: Vec<f32>,
+    pub moe_acc: Vec<f32>,
     ghost valid: {
         (length x ≡ dim)
         × (length xb ≡ dim)
@@ -64,6 +72,10 @@ pub struct ScratchBuffers {
         × (length hb2 ≡ intermediate_size)
         × (length att ≡ max_seq_len)
         × (length logits ≡ vocab_size)
+        × (length router_logits ≡ expert_count)
+        × (length expert_hb ≡ expert_ffn_dim)
+        × (length expert_hb2 ≡ expert_ffn_dim)
+        × (length moe_acc ≡ dim)
     },
 }
 
@@ -77,6 +89,8 @@ impl ScratchBuffers {
             × (result.intermediate_size ≡ cfg.now.intermediate_size)
             × (result.max_seq_len ≡ cfg.now.max_seq_len)
             × (result.vocab_size ≡ cfg.now.vocab_size)
+            × (result.expert_count ≡ cfg.now.expert_count)
+            × (result.expert_ffn_dim ≡ cfg.now.expert_ffn_dim)
         }
     {
         ScratchBuffers {
@@ -87,6 +101,8 @@ impl ScratchBuffers {
             intermediate_size: cfg.intermediate_size,
             max_seq_len: cfg.max_seq_len,
             vocab_size: cfg.vocab_size,
+            expert_count: cfg.expert_count,
+            expert_ffn_dim: cfg.expert_ffn_dim,
             x: zero_vec(cfg.dim),
             xb: zero_vec(cfg.dim),
             xb2: zero_vec(cfg.dim),
@@ -102,12 +118,17 @@ impl ScratchBuffers {
             hb2: zero_vec(cfg.intermediate_size),
             att: zero_vec(cfg.max_seq_len),
             logits: zero_vec(cfg.vocab_size),
+            router_logits: zero_vec(cfg.expert_count),
+            expert_hb: zero_vec(cfg.expert_ffn_dim),
+            expert_hb2: zero_vec(cfg.expert_ffn_dim),
+            moe_acc: zero_vec(cfg.dim),
         }
     }
 }
 
 /// Runs embedding + all `cfg.n_layers` Transformer blocks, updating `kv` at `pos`
-/// and leaving the final hidden state in `scratch.x`.
+/// and leaving the final hidden state in `scratch.x`. Returns `false` fail-closed
+/// if an MoE router encounters non-finite logits or zero weight sum.
 pub fn forward_layers(
     data: &[u8],
     cfg: &Qwen2Config,
@@ -116,7 +137,7 @@ pub fn forward_layers(
     scratch: &mut ScratchBuffers,
     token: usize,
     pos: usize,
-)
+) -> bool
     requires {
         (length data.now ≡ weights.now.file_len)
         × (weights.now.dim ≡ cfg.now.dim)
@@ -126,6 +147,9 @@ pub fn forward_layers(
         × (weights.now.kv_dim ≡ cfg.now.kv_dim)
         × (weights.now.vocab_size ≡ cfg.now.vocab_size)
         × (weights.now.n_layers ≡ cfg.now.n_layers)
+        × (weights.now.expert_count ≡ cfg.now.expert_count)
+        × (weights.now.expert_used_count ≡ cfg.now.expert_used_count)
+        × (weights.now.expert_ffn_dim ≡ cfg.now.expert_ffn_dim)
         × (kv.old.n_layers ≡ cfg.now.n_layers)
         × (kv.old.max_seq_len ≡ cfg.now.max_seq_len)
         × (kv.old.n_kv_heads ≡ cfg.now.n_kv_heads)
@@ -137,6 +161,8 @@ pub fn forward_layers(
         × (scratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (scratch.old.max_seq_len ≡ cfg.now.max_seq_len)
         × (scratch.old.vocab_size ≡ cfg.now.vocab_size)
+        × (scratch.old.expert_count ≡ cfg.now.expert_count)
+        × (scratch.old.expert_ffn_dim ≡ cfg.now.expert_ffn_dim)
         × (token < cfg.now.vocab_size)
         × (pos < cfg.now.max_seq_len)
     }
@@ -152,6 +178,8 @@ pub fn forward_layers(
         × (scratch.new.intermediate_size ≡ scratch.old.intermediate_size)
         × (scratch.new.max_seq_len ≡ scratch.old.max_seq_len)
         × (scratch.new.vocab_size ≡ scratch.old.vocab_size)
+        × (scratch.new.expert_count ≡ scratch.old.expert_count)
+        × (scratch.new.expert_ffn_dim ≡ scratch.old.expert_ffn_dim)
     }
 {
     load_embedding_row(data, weights.token_embd, token, scratch.x.as_mut_slice());
@@ -169,7 +197,7 @@ pub fn forward_layers(
             cfg.rms_norm_eps,
         );
 
-        // 2. Q, K, V projections + Qwen2 Q/K/V biases
+        // 2. Q, K, V projections + optional Qwen2 Q/K/V biases
         matmul_tensor_ref(data, lw.attn_q, scratch.xb.as_slice(), scratch.q.as_mut_slice());
         if let Some(qb) = lw.attn_q_bias {
             add_1d_bias_in_place(data, qb, scratch.q.as_mut_slice(), scratch.q_bias_buf.as_mut_slice());
@@ -183,7 +211,7 @@ pub fn forward_layers(
             add_1d_bias_in_place(data, vb, scratch.v.as_mut_slice(), scratch.kv_bias_buf.as_mut_slice());
         }
 
-        // 2b. Optional per-head QK-Norm (Qwen3) before RoPE
+        // 2b. Optional per-head QK-Norm (Qwen3 / Qwen3-MoE) before RoPE
         if let Some(qn) = lw.attn_q_norm {
             read_1d_tensor_into(data, qn, scratch.head_norm_buf.as_mut_slice());
             rmsnorm_heads_in_place(
@@ -205,7 +233,7 @@ pub fn forward_layers(
             );
         }
 
-        // 3. Qwen2/Qwen3 NeoX half-split RoPE on Q and K
+        // 3. NeoX half-split RoPE on Q and K
         rope_neox(scratch.q.as_mut_slice(), cfg.n_heads, cfg.head_dim, pos, cfg.rope_theta);
         rope_neox(scratch.k.as_mut_slice(), cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta);
 
@@ -237,7 +265,7 @@ pub fn forward_layers(
         matmul_tensor_ref(data, lw.attn_output, scratch.att_out.as_slice(), scratch.xb2.as_mut_slice());
         vec_add_in_place(scratch.x.as_mut_slice(), scratch.xb2.as_slice());
 
-        // 6. FFN RMSNorm + SwiGLU MLP + residual
+        // 6. FFN RMSNorm + Dense SwiGLU or Qwen3-MoE Top-K SwiGLU + residual
         read_1d_tensor_into(data, lw.ffn_norm, scratch.norm_buf.as_mut_slice());
         rmsnorm(
             scratch.xb.as_mut_slice(),
@@ -245,18 +273,53 @@ pub fn forward_layers(
             scratch.norm_buf.as_slice(),
             cfg.rms_norm_eps,
         );
-        matmul_tensor_ref(data, lw.ffn_gate, scratch.xb.as_slice(), scratch.hb.as_mut_slice());
-        matmul_tensor_ref(data, lw.ffn_up, scratch.xb.as_slice(), scratch.hb2.as_mut_slice());
-        swiglu_in_place(scratch.hb.as_mut_slice(), scratch.hb2.as_slice());
-        matmul_tensor_ref(data, lw.ffn_down, scratch.hb.as_slice(), scratch.xb2.as_mut_slice());
-        vec_add_in_place(scratch.x.as_mut_slice(), scratch.xb2.as_slice());
+        if let Some(d) = lw.dense_ffn {
+            matmul_tensor_ref(data, d.ffn_gate, scratch.xb.as_slice(), scratch.hb.as_mut_slice());
+            matmul_tensor_ref(data, d.ffn_up, scratch.xb.as_slice(), scratch.hb2.as_mut_slice());
+            swiglu_in_place(scratch.hb.as_mut_slice(), scratch.hb2.as_slice());
+            matmul_tensor_ref(data, d.ffn_down, scratch.hb.as_slice(), scratch.xb2.as_mut_slice());
+            vec_add_in_place(scratch.x.as_mut_slice(), scratch.xb2.as_slice());
+        } else if let Some(m) = lw.moe_ffn {
+            matmul_tensor_ref(data, m.ffn_gate_inp, scratch.xb.as_slice(), scratch.router_logits.as_mut_slice());
+            let (exp_indices, exp_weights) = match moe_router_topk_softmax(
+                scratch.router_logits.as_slice(),
+                cfg.expert_used_count,
+            ) {
+                Some(pair) => pair,
+                None => return false,
+            };
+            let mut z: usize = 0;
+            'moe_zero_ref: while z < cfg.dim {
+                scratch.moe_acc[z] = 0.0f32;
+                z += 1;
+            }
+            let mut ej: usize = 0;
+            'moe_exp_ref: while ej < cfg.expert_used_count {
+                let e = exp_indices[ej];
+                let w = exp_weights[ej];
+                let gate_t = m.ffn_gate_exps.expert_slice(e);
+                let up_t = m.ffn_up_exps.expert_slice(e);
+                let down_t = m.ffn_down_exps.expert_slice(e);
+                matmul_tensor_ref(data, gate_t, scratch.xb.as_slice(), scratch.expert_hb.as_mut_slice());
+                matmul_tensor_ref(data, up_t, scratch.xb.as_slice(), scratch.expert_hb2.as_mut_slice());
+                swiglu_in_place(scratch.expert_hb.as_mut_slice(), scratch.expert_hb2.as_mut_slice());
+                matmul_tensor_ref(data, down_t, scratch.expert_hb.as_slice(), scratch.xb2.as_mut_slice());
+                vec_add_scaled_in_place(scratch.moe_acc.as_mut_slice(), scratch.xb2.as_slice(), w);
+                ej += 1;
+            }
+            vec_add_in_place(scratch.x.as_mut_slice(), scratch.moe_acc.as_slice());
+        } else {
+            return false;
+        }
 
         layer += 1;
     }
+    true
 }
 
 /// Full end-to-end forward step for `(token, pos)`: updates KV-cache, computes
-/// `scratch.logits` of length `cfg.vocab_size`, and returns greedy `next_token < cfg.vocab_size`.
+/// `scratch.logits` of length `cfg.vocab_size`, and returns `Some(next_token)` with
+/// `next_token < cfg.vocab_size` (or `None` on MoE router failure).
 pub fn forward_token(
     data: &[u8],
     cfg: &Qwen2Config,
@@ -265,7 +328,7 @@ pub fn forward_token(
     scratch: &mut ScratchBuffers,
     token: usize,
     pos: usize,
-) -> usize
+) -> Option<usize>
     requires {
         (length data.now ≡ weights.now.file_len)
         × (weights.now.dim ≡ cfg.now.dim)
@@ -275,6 +338,9 @@ pub fn forward_token(
         × (weights.now.kv_dim ≡ cfg.now.kv_dim)
         × (weights.now.vocab_size ≡ cfg.now.vocab_size)
         × (weights.now.n_layers ≡ cfg.now.n_layers)
+        × (weights.now.expert_count ≡ cfg.now.expert_count)
+        × (weights.now.expert_used_count ≡ cfg.now.expert_used_count)
+        × (weights.now.expert_ffn_dim ≡ cfg.now.expert_ffn_dim)
         × (kv.old.n_layers ≡ cfg.now.n_layers)
         × (kv.old.max_seq_len ≡ cfg.now.max_seq_len)
         × (kv.old.n_kv_heads ≡ cfg.now.n_kv_heads)
@@ -286,11 +352,16 @@ pub fn forward_token(
         × (scratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (scratch.old.max_seq_len ≡ cfg.now.max_seq_len)
         × (scratch.old.vocab_size ≡ cfg.now.vocab_size)
+        × (scratch.old.expert_count ≡ cfg.now.expert_count)
+        × (scratch.old.expert_ffn_dim ≡ cfg.now.expert_ffn_dim)
         × (token < cfg.now.vocab_size)
         × (pos < cfg.now.max_seq_len)
     }
     ensures {
-        (result < cfg.now.vocab_size)
+        (elim result [
+          | None ↦ Unit
+          | Some tok ↦ tok < cfg.now.vocab_size
+        ])
         × (length scratch.new.logits ≡ cfg.now.vocab_size)
         × (kv.new.n_layers ≡ kv.old.n_layers)
         × (kv.new.max_seq_len ≡ kv.old.max_seq_len)
@@ -303,9 +374,13 @@ pub fn forward_token(
         × (scratch.new.intermediate_size ≡ scratch.old.intermediate_size)
         × (scratch.new.max_seq_len ≡ scratch.old.max_seq_len)
         × (scratch.new.vocab_size ≡ scratch.old.vocab_size)
+        × (scratch.new.expert_count ≡ scratch.old.expert_count)
+        × (scratch.new.expert_ffn_dim ≡ scratch.old.expert_ffn_dim)
     }
 {
-    forward_layers(data, cfg, weights, kv, scratch, token, pos);
+    if !forward_layers(data, cfg, weights, kv, scratch, token, pos) {
+        return None;
+    }
     read_1d_tensor_into(data, weights.output_norm, scratch.norm_buf.as_mut_slice());
     rmsnorm(
         scratch.xb.as_mut_slice(),
@@ -314,5 +389,5 @@ pub fn forward_token(
         cfg.rms_norm_eps,
     );
     matmul_tensor_ref(data, weights.output, scratch.xb.as_slice(), scratch.logits.as_mut_slice());
-    argmax(scratch.logits.as_slice())
+    Some(argmax(scratch.logits.as_slice()))
 }

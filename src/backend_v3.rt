@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Portable x86-64-v3 (AVX2) matmul dispatch backend (100% machine-proved in //kernels/v3).
+// Zero AVX-512 instructions or dependencies; all hot inner & scaling loops live in `#![total]`.
+
+use rattle_kernels_v3::{
+    v3_q4k_batch_rows, v3_q4k_matvec_rows, v3_q6k_batch_rows, v3_q6k_matvec_rows,
+    v3_q8_0_batch_rows4, v3_q8_0_matvec_rows4,
+};
+use rattle_llm::{GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
+use rattle_llm::model::TensorRef;
+use rattle_llm::ops_fast::{
+    batch_matmul_tensor_slice_rows_preq, matmul_tensor_slice_rows_preq,
+};
+
+#[inline]
+fn ensure_dots(dots: &mut Vec<i32>, need: usize) {
+    if dots.len() < need {
+        dots.resize(need, 0i32);
+    }
+}
+
+pub fn matmul_rows_preq(
+    tensor_bytes: &[u8],
+    t: TensorRef,
+    row_start: usize,
+    row_end: usize,
+    x_f32: &[f32],
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    dots: &mut Vec<i32>,
+    out: &mut [f32],
+) -> bool {
+    let rows = row_end - row_start;
+    if rows == 0 {
+        return true;
+    }
+    if t.ggml_type == GGML_TYPE_Q4_K && t.n_cols >= 256 && t.n_cols % 256 == 0 {
+        let nb = t.n_cols / 256;
+        ensure_dots(dots, nb * 32);
+        return v3_q4k_matvec_rows(
+            tensor_bytes, row_start, row_end, t.n_cols,
+            x_scales, x_quants, x_bsums, f16_lut, dots.as_mut_slice(), out,
+        );
+    }
+    if t.ggml_type == GGML_TYPE_Q6_K && t.n_cols >= 256 && t.n_cols % 256 == 0 {
+        let nb = t.n_cols / 256;
+        ensure_dots(dots, nb * 16);
+        return v3_q6k_matvec_rows(
+            tensor_bytes, row_start, row_end, t.n_cols,
+            x_scales, x_quants, f16_lut, dots.as_mut_slice(), out,
+        );
+    }
+    if t.ggml_type == GGML_TYPE_Q8_0 && t.n_cols >= 32 && t.n_cols % 32 == 0 && rows >= 4 {
+        let nb = t.n_cols / 32;
+        ensure_dots(dots, nb * 4);
+        let done = v3_q8_0_matvec_rows4(
+            tensor_bytes, row_start, row_end, t.n_cols,
+            x_scales, x_quants, f16_lut, dots.as_mut_slice(), out,
+        );
+        if done == rows {
+            return true;
+        }
+        if done > 0 {
+            return matmul_tensor_slice_rows_preq(
+                tensor_bytes, t, row_start + done, row_end,
+                x_f32, x_scales, x_quants, x_bsums, f16_lut, &mut out[done..rows],
+            );
+        }
+    }
+    matmul_tensor_slice_rows_preq(
+        tensor_bytes, t, row_start, row_end,
+        x_f32, x_scales, x_quants, x_bsums, f16_lut, out,
+    )
+}
+
+pub fn batch_matmul_rows_preq(
+    tensor_bytes: &[u8],
+    t: TensorRef,
+    row_start: usize,
+    row_end: usize,
+    batch_len: usize,
+    x_f32_batch: &[f32],
+    x_scales_batch: &[f32],
+    x_quants_batch: &[i8],
+    x_bsums_batch: &[i32],
+    f16_lut: &[f32],
+    dots: &mut Vec<i32>,
+    out: &mut [f32],
+) -> bool {
+    let rows = row_end - row_start;
+    if rows == 0 || batch_len == 0 {
+        return true;
+    }
+    if t.ggml_type == GGML_TYPE_Q4_K && t.n_cols >= 256 && t.n_cols % 256 == 0 {
+        let nb = t.n_cols / 256;
+        ensure_dots(dots, nb * 32);
+        return v3_q4k_batch_rows(
+            tensor_bytes, row_start, row_end, t.n_cols, batch_len,
+            x_scales_batch, x_quants_batch, x_bsums_batch, f16_lut, dots.as_mut_slice(), out,
+        );
+    }
+    if t.ggml_type == GGML_TYPE_Q6_K && t.n_cols >= 256 && t.n_cols % 256 == 0 {
+        let nb = t.n_cols / 256;
+        ensure_dots(dots, nb * 64);
+        return v3_q6k_batch_rows(
+            tensor_bytes, row_start, row_end, t.n_cols, batch_len,
+            x_scales_batch, x_quants_batch, f16_lut, dots.as_mut_slice(), out,
+        );
+    }
+    if t.ggml_type == GGML_TYPE_Q8_0 && t.n_cols >= 32 && t.n_cols % 32 == 0 && batch_len >= 4 {
+        let nb = t.n_cols / 32;
+        ensure_dots(dots, nb * 4);
+        let tok_done = v3_q8_0_batch_rows4(
+            tensor_bytes, row_start, row_end, t.n_cols, batch_len,
+            x_scales_batch, x_quants_batch, f16_lut, dots.as_mut_slice(), out,
+        );
+        if tok_done == batch_len {
+            return true;
+        }
+        if tok_done > 0 {
+            let rem = batch_len - tok_done;
+            let mut tail_out = vec![0.0f32; rows * rem];
+            let ok = batch_matmul_tensor_slice_rows_preq(
+                tensor_bytes, t, row_start, row_end, rem,
+                &x_f32_batch[tok_done * t.n_cols..batch_len * t.n_cols],
+                &x_scales_batch[tok_done * nb..batch_len * nb],
+                &x_quants_batch[tok_done * t.n_cols..batch_len * t.n_cols],
+                &x_bsums_batch[tok_done * nb..batch_len * nb],
+                f16_lut,
+                &mut tail_out,
+            );
+            if !ok { return false; }
+            for i in 0..rows {
+                for j in 0..rem {
+                    out[i * batch_len + tok_done + j] = tail_out[i * rem + j];
+                }
+            }
+            return true;
+        }
+    }
+    batch_matmul_tensor_slice_rows_preq(
+        tensor_bytes, t, row_start, row_end, batch_len,
+        x_f32_batch, x_scales_batch, x_quants_batch, x_bsums_batch, f16_lut, out,
+    )
+}

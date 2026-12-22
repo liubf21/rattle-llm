@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- v0.3 Mathematical Specification Extension for rattle-llm
+--
+-- Extends frozen specs/LlmSpec.antt and specs/V2Spec.antt (both byte-for-byte
+-- unchanged) with:
+--   * 64 GiB GGUF file budget (V3_MAX_FILE_BYTES < 2^37 << 2^64) for 30B+ MoE models
+--   * Overflow-free ValidTensorSpanV3 & ValidGgufLayoutV3 predicates
+--   * Qwen3-MoE configuration invariants (ValidQwen3MoEConfig)
+--   * 3D stacked expert tensor slice addressing & bounds theorem (SpecExpertSliceInBounds)
+--   * Top-K MoE router selection contract (ValidTopKSelection)
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use get_elem?, length
+from std.List use List
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+from Rattle.rattle_llm.specs.LlmSpec use
+    GGUF_MAGIC, GGUF_VERSION_3, DEFAULT_MAX_TENSORS, DEFAULT_MAX_KV
+
+-- ============================================================================
+-- 1. 64 GiB GGUF File Budget & Overflow-Free Layout / Span Predicates
+-- ============================================================================
+
+-- 64 GiB upper bound on GGUF file size (64 * 1024^3 = 2^36 < 2^37 << 2^64).
+abbrev pub V3_MAX_FILE_BYTES : ℕ
+V3_MAX_FILE_BYTES = 68719476736
+
+-- Valid tensor span under the v0.3 64 GiB budget.
+abbrev pub ValidTensorSpanV3 : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidTensorSpanV3 data_start file_size alignment rel_offset byte_len =
+    (0 < alignment)
+    × (rel_offset % alignment ≡ 0)
+    × (data_start ≤ file_size)
+    × (data_start + rel_offset + byte_len ≤ file_size)
+    × (file_size ≤ V3_MAX_FILE_BYTES)
+
+-- Overall GGUF v3 header + data-section layout validity under the 64 GiB budget.
+abbrev pub ValidGgufLayoutV3 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidGgufLayoutV3 magic version n_tensors n_kv alignment data_start file_size =
+    (magic ≡ GGUF_MAGIC)
+    × (version ≡ GGUF_VERSION_3)
+    × (n_tensors ≤ DEFAULT_MAX_TENSORS)
+    × (n_kv ≤ DEFAULT_MAX_KV)
+    × (0 < alignment)
+    × (data_start % alignment ≡ 0)
+    × (data_start ≤ file_size)
+    × (file_size ≤ V3_MAX_FILE_BYTES)
+
+-- Overflow-freedom theorem target for v0.3 tensor spans.
+abbrev pub SpecValidTensorSpanV3NoOverflow : Type 0
+SpecValidTensorSpanV3NoOverflow =
+    (data_start file_size alignment rel_offset byte_len : ℕ)
+    → ValidTensorSpanV3 data_start file_size alignment rel_offset byte_len
+    → (data_start + rel_offset + byte_len ≤ file_size)
+      × (data_start + rel_offset + byte_len < 2 ^ 64)
+
+-- ============================================================================
+-- 2. Qwen3-MoE Configuration, 3D Expert Slice Addressing & Top-K Selection
+-- ============================================================================
+
+-- Structural well-formedness of a Qwen3-MoE routing & expert FFN configuration.
+abbrev pub ValidQwen3MoEConfig : ℕ → ℕ → ℕ → Type 0
+ValidQwen3MoEConfig expert_count expert_used_count expert_ffn_dim =
+    (0 < expert_count)
+    × (0 < expert_used_count)
+    × (expert_used_count ≤ expert_count)
+    × (0 < expert_ffn_dim)
+
+-- Absolute byte offset of expert `expert_idx` inside a contiguous 3D expert tensor
+-- starting at `base` with `expert_bytes` bytes per 2D expert matrix.
+abbrev pub expert_slice_offset : ℕ → ℕ → ℕ → ℕ
+expert_slice_offset base expert_idx expert_bytes = base + expert_idx * expert_bytes
+
+-- Core v0.3 Theorem: every valid expert slice `expert_idx < expert_count` lies
+-- strictly within `file_len` whenever the 3D tensor `[base, base + expert_count * expert_bytes)`
+-- lies within `file_len`.
+abbrev pub SpecExpertSliceInBounds : Type 0
+SpecExpertSliceInBounds =
+    (base expert_idx expert_count expert_bytes file_len : ℕ)
+    → expert_idx < expert_count
+    → base + expert_count * expert_bytes ≤ file_len
+    → expert_slice_offset base expert_idx expert_bytes + expert_bytes ≤ file_len
+
+-- Top-K MoE router selection contract: returned expert list has exact length `k`
+-- and every selected expert index satisfies `idx < expert_count`.
+abbrev pub ValidTopKSelection : List ℕ → ℕ → ℕ → Type 0
+ValidTopKSelection indices expert_count k =
+    (length indices ≡ k)
+    × ((i : ℕ) → (idx : ℕ) → get_elem? indices i ≡ Some idx → idx < expert_count)
+
+-- ============================================================================
+-- 3. Proved-Bounds Sampler Contract (M7.3)
+-- ============================================================================
+
+-- Every sampled token returned by `sample_token_verified` is strictly in-bounds
+-- (`idx < vocab_len`), or fails closed (`None`).
+abbrev pub ValidSampledToken : Option ℕ → ℕ → Type 0
+ValidSampledToken res vocab_len =
+    elim res [
+      | None ↦ Unit
+      | Some idx ↦ idx < vocab_len
+    ]

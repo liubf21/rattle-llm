@@ -6,13 +6,15 @@
 // All mathematical operators execute inside the 100% `#![total]` AnTT-proved
 // `rattle_llm` library via zero-precondition checked entrypoints.
 
-use rattle_llm::gguf::DEFAULT_MAX_FILE_BYTES;
+use rattle_llm::gguf::V3_MAX_FILE_BYTES;
 use rattle_llm::model::{Qwen2Config, TensorRef};
-use rattle_llm::ops::is_finite_f32;
+use rattle_llm::ops::{is_finite_f32, moe_router_topk_softmax};
+use crate::backend::{batch_matmul_rows_preq, matmul_rows_preq};
 use rattle_llm::ops_fast::{
     Qwen2Engine, batch_matmul_tensor_slice_rows_preq, checked_argmax, checked_quantize_q8_bsums,
     checked_rmsnorm_fast, checked_rmsnorm_heads, checked_rope_neox, checked_swiglu_fast,
-    checked_vec_add_fast, decode_embedding_row_bytes, matmul_tensor_slice_rows_preq,
+    checked_vec_add_fast, checked_vec_add_scaled_fast, decode_embedding_row_bytes,
+    matmul_tensor_slice_rows_preq,
     read_1d_tensor_slice,
 };
 use rattle_llm::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
@@ -125,8 +127,8 @@ fn embedding_row_bytes(ggml_type: u32, n_cols: usize) -> Result<usize, &'static 
 pub fn read_header_prefix_pread(path: &str, max_bytes: usize) -> Result<(Vec<u8>, usize), &'static str> {
     let meta = fs::metadata(path).map_err(|_| "cannot stat model file")?;
     let len_u64 = meta.len();
-    if len_u64 > DEFAULT_MAX_FILE_BYTES {
-        return Err("model file exceeds DEFAULT_MAX_FILE_BYTES budget");
+    if len_u64 > V3_MAX_FILE_BYTES {
+        return Err("model file exceeds V3_MAX_FILE_BYTES budget");
     }
     let total = len_u64 as usize;
     let take = if total < max_bytes { total } else { max_bytes };
@@ -143,8 +145,8 @@ pub fn read_header_prefix_pread(path: &str, max_bytes: usize) -> Result<(Vec<u8>
 pub fn load_file_parallel_pread(path: &str, threads: usize) -> Result<Vec<u8>, &'static str> {
     let meta = fs::metadata(path).map_err(|_| "cannot stat model file")?;
     let len_u64 = meta.len();
-    if len_u64 > DEFAULT_MAX_FILE_BYTES {
-        return Err("model file exceeds DEFAULT_MAX_FILE_BYTES budget");
+    if len_u64 > V3_MAX_FILE_BYTES {
+        return Err("model file exceeds V3_MAX_FILE_BYTES budget");
     }
     let total = len_u64 as usize;
     let file = File::open(path).map_err(|_| "cannot open model file")?;
@@ -197,8 +199,8 @@ pub fn load_file_parallel_pread(path: &str, threads: usize) -> Result<Vec<u8>, &
 pub fn open_streaming_store(path: &str) -> Result<WeightStore, &'static str> {
     let meta = fs::metadata(path).map_err(|_| "cannot stat model file")?;
     let len_u64 = meta.len();
-    if len_u64 > DEFAULT_MAX_FILE_BYTES {
-        return Err("model file exceeds DEFAULT_MAX_FILE_BYTES budget");
+    if len_u64 > V3_MAX_FILE_BYTES {
+        return Err("model file exceeds V3_MAX_FILE_BYTES budget");
     }
     let file = File::open(path).map_err(|_| "cannot open model file")?;
     Ok(WeightStore::Streaming {
@@ -213,7 +215,8 @@ pub fn open_streaming_store(path: &str) -> Result<WeightStore, &'static str> {
 
 struct Job {
     stop: bool,
-    tensor: TensorRef,
+    n_tensors: usize,
+    tensors: [TensorRef; 3],
     use_stream_buf: bool,
     stream_buf: Vec<u8>,
     batch_len: usize,
@@ -224,12 +227,17 @@ struct Job {
     argmax_only: bool,
 }
 
+fn needs_q8_type(ggml_type: u32) -> bool {
+    ggml_type == GGML_TYPE_Q8_0 || ggml_type == GGML_TYPE_Q4_K || ggml_type == GGML_TYPE_Q6_K
+}
+
 fn needs_q8_act(t: TensorRef) -> bool {
-    t.ggml_type == GGML_TYPE_Q8_0 || t.ggml_type == GGML_TYPE_Q4_K || t.ggml_type == GGML_TYPE_Q6_K
+    needs_q8_type(t.ggml_type)
 }
 
 struct WorkerSlot {
     out: Vec<f32>,
+    dots: Vec<i32>,
     best_idx: usize,
     best_val: f32,
     ok: bool,
@@ -271,6 +279,13 @@ struct PoolScratch {
     inter_scales: Vec<f32>,
     inter_quants: Vec<i8>,
     inter_bsums: Vec<i32>,
+    router_logits: Vec<f32>,
+    expert_hb: Vec<f32>,
+    expert_hb2: Vec<f32>,
+    moe_acc: Vec<f32>,
+    expert_scales: Vec<f32>,
+    expert_quants: Vec<i8>,
+    expert_bsums: Vec<i32>,
 }
 
 impl PoolScratch {
@@ -300,6 +315,13 @@ impl PoolScratch {
             inter_scales: vec![0.0f32; cfg.intermediate_size / 32],
             inter_quants: vec![0i8; cfg.intermediate_size],
             inter_bsums: vec![0i32; cfg.intermediate_size / 32],
+            router_logits: vec![0.0f32; cfg.expert_count],
+            expert_hb: vec![0.0f32; cfg.expert_ffn_dim],
+            expert_hb2: vec![0.0f32; cfg.expert_ffn_dim],
+            moe_acc: vec![0.0f32; cfg.dim],
+            expert_scales: vec![0.0f32; cfg.expert_ffn_dim / 32],
+            expert_quants: vec![0i8; cfg.expert_ffn_dim],
+            expert_bsums: vec![0i32; cfg.expert_ffn_dim / 32],
         }
     }
 }
@@ -335,10 +357,77 @@ fn row_partition(n_rows: usize, tid: usize, threads: usize) -> (usize, usize) {
 }
 
 fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
-    let t = job.tensor;
+    if job.n_tensors > 1 {
+        let mut total_rows: usize = 0;
+        for k in 0..job.n_tensors {
+            total_rows += job.tensors[k].n_rows;
+        }
+        let (g0, g1) = row_partition(total_rows, tid, shared.threads);
+        let rows = g1 - g0;
+        let mut slot_guard = shared.slots[tid].lock().unwrap();
+    let slot = &mut *slot_guard;
+        if rows == 0 {
+            slot.ok = true;
+            slot.has_non_finite = false;
+            return;
+        }
+        if slot.out.len() < rows {
+            slot.out.resize(rows, 0.0f32);
+        }
+        let data = match shared.store {
+            WeightStore::InMemory(d) => d.as_slice(),
+            WeightStore::Streaming { .. } => {
+                slot.ok = false;
+                return;
+            }
+        };
+        let mut ok = true;
+        let mut base: usize = 0;
+        for k in 0..job.n_tensors {
+            let t = job.tensors[k];
+            let end = base + t.n_rows;
+            let lo = if g0 > base { g0 } else { base };
+            let hi = if g1 < end { g1 } else { end };
+            if lo < hi {
+                let r0 = lo - base;
+                let r1 = hi - base;
+                let dst0 = lo - g0;
+                let dst1 = hi - g0;
+                let tensor_bytes = &data[t.abs_offset..t.abs_offset + t.byte_len];
+                let want_q8 = needs_q8_act(t);
+                let (xs, xq, xb): (&[f32], &[i8], &[i32]) = if want_q8 {
+                    (&job.x_scales[..t.n_cols / 32], &job.x_quants[..t.n_cols], &job.x_bsums[..t.n_cols / 32])
+                } else {
+                    (&[], &[], &[])
+                };
+                if !matmul_rows_preq(
+                    tensor_bytes,
+                    t,
+                    r0,
+                    r1,
+                    &job.x_f32[..t.n_cols],
+                    xs,
+                    xq,
+                    xb,
+                    shared.f16_lut,
+                    &mut slot.dots,
+                    &mut slot.out[dst0..dst1],
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            base = end;
+        }
+        slot.ok = ok;
+        slot.has_non_finite = false;
+        return;
+    }
+    let t = job.tensors[0];
     let (r0, r1) = row_partition(t.n_rows, tid, shared.threads);
     let rows = r1 - r0;
-    let mut slot = shared.slots[tid].lock().unwrap();
+    let mut slot_guard = shared.slots[tid].lock().unwrap();
+    let slot = &mut *slot_guard;
     if rows == 0 {
         slot.ok = true;
         slot.has_non_finite = false;
@@ -365,7 +454,7 @@ fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
         } else {
             (&[], &[], &[])
         };
-        matmul_tensor_slice_rows_preq(
+        matmul_rows_preq(
             tensor_bytes,
             t,
             r0,
@@ -375,6 +464,7 @@ fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
             xq,
             xb,
             shared.f16_lut,
+            &mut slot.dots,
             &mut slot.out[..rows],
         )
     } else {
@@ -385,7 +475,7 @@ fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
         } else {
             (&[], &[], &[])
         };
-        batch_matmul_tensor_slice_rows_preq(
+        batch_matmul_rows_preq(
             tensor_bytes,
             t,
             r0,
@@ -396,6 +486,7 @@ fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
             xq,
             xb,
             shared.f16_lut,
+            &mut slot.dots,
             &mut slot.out[..need],
         )
     };
@@ -437,6 +528,7 @@ fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
 pub struct PoolHandle<'a> {
     shared: &'a SharedPool<'a>,
     stream_tmp: Vec<u8>,
+    dots: Vec<i32>,
     sc: PoolScratch,
 }
 
@@ -449,8 +541,13 @@ impl<'a> PoolHandle<'a> {
         }
     }
 
+    pub fn logits(&self) -> &[f32] {
+        self.sc.logits.as_slice()
+    }
+
     fn prepare_job_tensor(&mut self, j: &mut Job, t: TensorRef) -> Result<(), &'static str> {
-        j.tensor = t;
+        j.n_tensors = 1;
+        j.tensors[0] = t;
         match self.shared.store {
             WeightStore::InMemory(_) => {
                 j.use_stream_buf = false;
@@ -489,7 +586,7 @@ impl<'a> PoolHandle<'a> {
             } else {
                 (&[], &[], &[])
             };
-            if !matmul_tensor_slice_rows_preq(
+            if !matmul_rows_preq(
                 slice,
                 t,
                 0,
@@ -499,6 +596,7 @@ impl<'a> PoolHandle<'a> {
                 xq,
                 xb,
                 self.shared.f16_lut,
+                &mut self.dots,
                 out,
             ) {
                 return Err("matmul_tensor_slice_rows_preq failed");
@@ -535,6 +633,154 @@ impl<'a> PoolHandle<'a> {
                 return Err("worker matmul failed");
             }
             out[r0..r1].copy_from_slice(&slot.out[..rows]);
+        }
+        Ok(())
+    }
+
+    fn dispatch_matmul_2_preq(
+        &mut self,
+        t0: TensorRef,
+        t1: TensorRef,
+        x: &[f32],
+        x_scales: &[f32],
+        x_quants: &[i8],
+        x_bsums: &[i32],
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let is_mem = match self.shared.store {
+            WeightStore::InMemory(_) => true,
+            WeightStore::Streaming { .. } => false,
+        };
+        if self.shared.threads <= 1 || !is_mem {
+            self.dispatch_matmul_preq(t0, x, x_scales, x_quants, x_bsums, out0)?;
+            self.dispatch_matmul_preq(t1, x, x_scales, x_quants, x_bsums, out1)?;
+            return Ok(());
+        }
+        let want_q8 = needs_q8_act(t0) || needs_q8_act(t1);
+        {
+            let mut j = self.shared.job.write().unwrap();
+            j.stop = false;
+            j.n_tensors = 2;
+            j.tensors[0] = t0;
+            j.tensors[1] = t1;
+            j.use_stream_buf = false;
+            j.batch_len = 1;
+            j.argmax_only = false;
+            j.x_f32.clear();
+            j.x_f32.extend_from_slice(x);
+            j.x_scales.clear();
+            j.x_quants.clear();
+            j.x_bsums.clear();
+            if want_q8 {
+                j.x_scales.extend_from_slice(x_scales);
+                j.x_quants.extend_from_slice(x_quants);
+                j.x_bsums.extend_from_slice(x_bsums);
+            }
+        }
+        self.shared.wake_and_wait(true);
+
+        let total_rows = t0.n_rows + t1.n_rows;
+        for tid in 0..self.shared.threads {
+            let (g0, g1) = row_partition(total_rows, tid, self.shared.threads);
+            if g0 == g1 {
+                continue;
+            }
+            let slot = self.shared.slots[tid].lock().unwrap();
+            if !slot.ok {
+                return Err("worker fused2 matmul failed");
+            }
+            let mut base: usize = 0;
+            let lo0 = if g0 > base { g0 } else { base };
+            let hi0 = if g1 < base + t0.n_rows { g1 } else { base + t0.n_rows };
+            if lo0 < hi0 {
+                out0[(lo0 - base)..(hi0 - base)].copy_from_slice(&slot.out[(lo0 - g0)..(hi0 - g0)]);
+            }
+            base += t0.n_rows;
+            let lo1 = if g0 > base { g0 } else { base };
+            let hi1 = if g1 < base + t1.n_rows { g1 } else { base + t1.n_rows };
+            if lo1 < hi1 {
+                out1[(lo1 - base)..(hi1 - base)].copy_from_slice(&slot.out[(lo1 - g0)..(hi1 - g0)]);
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_matmul_3_preq(
+        &mut self,
+        t0: TensorRef,
+        t1: TensorRef,
+        t2: TensorRef,
+        x: &[f32],
+        x_scales: &[f32],
+        x_quants: &[i8],
+        x_bsums: &[i32],
+        out0: &mut [f32],
+        out1: &mut [f32],
+        out2: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let is_mem = match self.shared.store {
+            WeightStore::InMemory(_) => true,
+            WeightStore::Streaming { .. } => false,
+        };
+        if self.shared.threads <= 1 || !is_mem {
+            self.dispatch_matmul_preq(t0, x, x_scales, x_quants, x_bsums, out0)?;
+            self.dispatch_matmul_preq(t1, x, x_scales, x_quants, x_bsums, out1)?;
+            self.dispatch_matmul_preq(t2, x, x_scales, x_quants, x_bsums, out2)?;
+            return Ok(());
+        }
+        let want_q8 = needs_q8_act(t0) || needs_q8_act(t1) || needs_q8_act(t2);
+        {
+            let mut j = self.shared.job.write().unwrap();
+            j.stop = false;
+            j.n_tensors = 3;
+            j.tensors[0] = t0;
+            j.tensors[1] = t1;
+            j.tensors[2] = t2;
+            j.use_stream_buf = false;
+            j.batch_len = 1;
+            j.argmax_only = false;
+            j.x_f32.clear();
+            j.x_f32.extend_from_slice(x);
+            j.x_scales.clear();
+            j.x_quants.clear();
+            j.x_bsums.clear();
+            if want_q8 {
+                j.x_scales.extend_from_slice(x_scales);
+                j.x_quants.extend_from_slice(x_quants);
+                j.x_bsums.extend_from_slice(x_bsums);
+            }
+        }
+        self.shared.wake_and_wait(true);
+
+        let total_rows = t0.n_rows + t1.n_rows + t2.n_rows;
+        for tid in 0..self.shared.threads {
+            let (g0, g1) = row_partition(total_rows, tid, self.shared.threads);
+            if g0 == g1 {
+                continue;
+            }
+            let slot = self.shared.slots[tid].lock().unwrap();
+            if !slot.ok {
+                return Err("worker fused3 matmul failed");
+            }
+            let mut base: usize = 0;
+            let lo0 = if g0 > base { g0 } else { base };
+            let hi0 = if g1 < base + t0.n_rows { g1 } else { base + t0.n_rows };
+            if lo0 < hi0 {
+                out0[(lo0 - base)..(hi0 - base)].copy_from_slice(&slot.out[(lo0 - g0)..(hi0 - g0)]);
+            }
+            base += t0.n_rows;
+            let lo1 = if g0 > base { g0 } else { base };
+            let hi1 = if g1 < base + t1.n_rows { g1 } else { base + t1.n_rows };
+            if lo1 < hi1 {
+                out1[(lo1 - base)..(hi1 - base)].copy_from_slice(&slot.out[(lo1 - g0)..(hi1 - g0)]);
+            }
+            base += t1.n_rows;
+            let lo2 = if g0 > base { g0 } else { base };
+            let hi2 = if g1 < base + t2.n_rows { g1 } else { base + t2.n_rows };
+            if lo2 < hi2 {
+                out2[(lo2 - base)..(hi2 - base)].copy_from_slice(&slot.out[(lo2 - g0)..(hi2 - g0)]);
+            }
         }
         Ok(())
     }
@@ -631,7 +877,7 @@ impl<'a> PoolHandle<'a> {
             } else {
                 (&[], &[], &[])
             };
-            if !batch_matmul_tensor_slice_rows_preq(
+            if !batch_matmul_rows_preq(
                 slice,
                 t,
                 0,
@@ -642,6 +888,7 @@ impl<'a> PoolHandle<'a> {
                 xq,
                 xb,
                 self.shared.f16_lut,
+                &mut self.dots,
                 &mut slot.out[..need],
             ) {
                 return Err("batch_matmul_tensor_slice_rows_preq failed");
@@ -741,6 +988,13 @@ impl<'a> PoolHandle<'a> {
             inter_scales: Vec::new(),
             inter_quants: Vec::new(),
             inter_bsums: Vec::new(),
+            router_logits: Vec::new(),
+            expert_hb: Vec::new(),
+            expert_hb2: Vec::new(),
+            moe_acc: Vec::new(),
+            expert_scales: Vec::new(),
+            expert_quants: Vec::new(),
+            expert_bsums: Vec::new(),
         };
         std::mem::swap(&mut self.sc, &mut sc);
 
@@ -777,9 +1031,11 @@ impl<'a> PoolHandle<'a> {
                     return Err("quantize failed");
                 }
             }
-            self.dispatch_matmul_preq(lw.attn_q, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.q.as_mut_slice())?;
-            self.dispatch_matmul_preq(lw.attn_k, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.k.as_mut_slice())?;
-            self.dispatch_matmul_preq(lw.attn_v, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.v.as_mut_slice())?;
+            self.dispatch_matmul_3_preq(
+                lw.attn_q, lw.attn_k, lw.attn_v,
+                sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(),
+                sc.q.as_mut_slice(), sc.k.as_mut_slice(), sc.v.as_mut_slice(),
+            )?;
 
             if let Some(qb) = lw.attn_q_bias {
                 self.load_1d_into(qb, sc.q_bias_buf.as_mut_slice())?;
@@ -821,22 +1077,74 @@ impl<'a> PoolHandle<'a> {
 
             self.load_1d_into(lw.ffn_norm, sc.norm_buf.as_mut_slice())?;
             checked_rmsnorm_fast(sc.xb.as_mut_slice(), sc.x.as_slice(), sc.norm_buf.as_slice(), cfg.rms_norm_eps);
-            if needs_q8_act(lw.ffn_gate) || needs_q8_act(lw.ffn_up) {
-                if !checked_quantize_q8_bsums(sc.xb.as_slice(), sc.dim_scales.as_mut_slice(), sc.dim_quants.as_mut_slice(), sc.dim_bsums.as_mut_slice()) {
-                    return Err("quantize ffn failed");
+            if let Some(d) = lw.dense_ffn {
+                if needs_q8_act(d.ffn_gate) || needs_q8_act(d.ffn_up) {
+                    if !checked_quantize_q8_bsums(sc.xb.as_slice(), sc.dim_scales.as_mut_slice(), sc.dim_quants.as_mut_slice(), sc.dim_bsums.as_mut_slice()) {
+                        return Err("quantize ffn failed");
+                    }
                 }
-            }
-            self.dispatch_matmul_preq(lw.ffn_gate, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.hb.as_mut_slice())?;
-            self.dispatch_matmul_preq(lw.ffn_up, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.hb2.as_mut_slice())?;
-            checked_swiglu_fast(sc.hb.as_mut_slice(), sc.hb2.as_slice());
+                self.dispatch_matmul_2_preq(
+                    d.ffn_gate, d.ffn_up,
+                    sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(),
+                    sc.hb.as_mut_slice(), sc.hb2.as_mut_slice(),
+                )?;
+                checked_swiglu_fast(sc.hb.as_mut_slice(), sc.hb2.as_mut_slice());
 
-            if needs_q8_act(lw.ffn_down) {
-                if !checked_quantize_q8_bsums(sc.hb.as_slice(), sc.inter_scales.as_mut_slice(), sc.inter_quants.as_mut_slice(), sc.inter_bsums.as_mut_slice()) {
-                    return Err("quantize ffn_down failed");
+                if needs_q8_act(d.ffn_down) {
+                    if !checked_quantize_q8_bsums(sc.hb.as_slice(), sc.inter_scales.as_mut_slice(), sc.inter_quants.as_mut_slice(), sc.inter_bsums.as_mut_slice()) {
+                        return Err("quantize ffn_down failed");
+                    }
                 }
+                self.dispatch_matmul_preq(d.ffn_down, sc.hb.as_slice(), sc.inter_scales.as_slice(), sc.inter_quants.as_slice(), sc.inter_bsums.as_slice(), sc.xb2.as_mut_slice())?;
+                checked_vec_add_fast(sc.x.as_mut_slice(), sc.xb2.as_slice());
+            } else if let Some(m) = lw.moe_ffn {
+                if needs_q8_act(m.ffn_gate_inp) || needs_q8_type(m.ffn_gate_exps.ggml_type) || needs_q8_type(m.ffn_up_exps.ggml_type) {
+                    if !checked_quantize_q8_bsums(sc.xb.as_slice(), sc.dim_scales.as_mut_slice(), sc.dim_quants.as_mut_slice(), sc.dim_bsums.as_mut_slice()) {
+                        return Err("quantize moe ffn failed");
+                    }
+                }
+                self.dispatch_matmul_preq(
+                    m.ffn_gate_inp,
+                    sc.xb.as_slice(),
+                    sc.dim_scales.as_slice(),
+                    sc.dim_quants.as_slice(),
+                    sc.dim_bsums.as_slice(),
+                    sc.router_logits.as_mut_slice(),
+                )?;
+                let (exp_indices, exp_weights) = moe_router_topk_softmax(
+                    sc.router_logits.as_slice(),
+                    cfg.expert_used_count,
+                )
+                .ok_or("non-finite or invalid MoE router logits")?;
+                for v in sc.moe_acc.iter_mut() {
+                    *v = 0.0f32;
+                }
+                for ej in 0..cfg.expert_used_count {
+                    let e = exp_indices[ej];
+                    let w = exp_weights[ej];
+                    let gate_t = m.ffn_gate_exps.checked_expert_slice(e).ok_or("expert slice OOB")?;
+                    let up_t = m.ffn_up_exps.checked_expert_slice(e).ok_or("expert slice OOB")?;
+                    let down_t = m.ffn_down_exps.checked_expert_slice(e).ok_or("expert slice OOB")?;
+                    self.dispatch_matmul_2_preq(
+                        gate_t, up_t,
+                        sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(),
+                        sc.expert_hb.as_mut_slice(), sc.expert_hb2.as_mut_slice(),
+                    )?;
+                    checked_swiglu_fast(sc.expert_hb.as_mut_slice(), sc.expert_hb2.as_mut_slice());
+                    if needs_q8_act(down_t) {
+                        if !checked_quantize_q8_bsums(sc.expert_hb.as_slice(), sc.expert_scales.as_mut_slice(), sc.expert_quants.as_mut_slice(), sc.expert_bsums.as_mut_slice()) {
+                            return Err("quantize moe ffn_down failed");
+                        }
+                    }
+                    self.dispatch_matmul_preq(down_t, sc.expert_hb.as_slice(), sc.expert_scales.as_slice(), sc.expert_quants.as_slice(), sc.expert_bsums.as_slice(), sc.xb2.as_mut_slice())?;
+                    if !checked_vec_add_scaled_fast(sc.moe_acc.as_mut_slice(), sc.xb2.as_slice(), w) {
+                        return Err("moe_acc scaled add failed");
+                    }
+                }
+                checked_vec_add_fast(sc.x.as_mut_slice(), sc.moe_acc.as_slice());
+            } else {
+                return Err("layer missing FFN weights");
             }
-            self.dispatch_matmul_preq(lw.ffn_down, sc.hb.as_slice(), sc.inter_scales.as_slice(), sc.inter_quants.as_slice(), sc.inter_bsums.as_slice(), sc.xb2.as_mut_slice())?;
-            checked_vec_add_fast(sc.x.as_mut_slice(), sc.xb2.as_slice());
         }
 
         if !compute_logits {
@@ -875,7 +1183,13 @@ impl<'a> PoolHandle<'a> {
         if total_toks == 0 || pos_start + total_toks > cfg.max_seq_len {
             return Err("invalid prefill token range");
         }
-        if total_toks == 1 || tile_size <= 1 || cfg.dim % 32 != 0 || cfg.q_dim % 32 != 0 || cfg.intermediate_size % 32 != 0 {
+        let is_moe_cfg = cfg.expert_count > 0;
+        let ffn_align_bad = if is_moe_cfg {
+            cfg.expert_ffn_dim % 32 != 0
+        } else {
+            cfg.intermediate_size % 32 != 0
+        };
+        if total_toks == 1 || tile_size <= 1 || cfg.dim % 32 != 0 || cfg.q_dim % 32 != 0 || ffn_align_bad {
             let mut last = (0usize, 0.0f32);
             for i in 0..total_toks {
                 last = self.step_decode(engine, tokens[i], pos_start + i, i + 1 == total_toks, need_full_logits)?;
@@ -888,6 +1202,9 @@ impl<'a> PoolHandle<'a> {
         let q_dim = cfg.q_dim;
         let kv_dim = cfg.kv_dim;
         let inter = cfg.intermediate_size;
+        let n_exp = cfg.expert_count;
+        let top_k = cfg.expert_used_count;
+        let effn = cfg.expert_ffn_dim;
 
         let mut x_batch = vec![0.0f32; max_b * dim];
         let mut xb_batch = vec![0.0f32; max_b * dim];
@@ -896,8 +1213,8 @@ impl<'a> PoolHandle<'a> {
         let mut k_batch = vec![0.0f32; max_b * kv_dim];
         let mut v_batch = vec![0.0f32; max_b * kv_dim];
         let mut att_batch = vec![0.0f32; max_b * q_dim];
-        let mut hb_batch = vec![0.0f32; max_b * inter];
-        let mut hb2_batch = vec![0.0f32; max_b * inter];
+        let mut hb_batch = if is_moe_cfg { Vec::new() } else { vec![0.0f32; max_b * inter] };
+        let mut hb2_batch = if is_moe_cfg { Vec::new() } else { vec![0.0f32; max_b * inter] };
 
         let mut dim_sc = vec![0.0f32; max_b * (dim / 32)];
         let mut dim_q = vec![0i8; max_b * dim];
@@ -907,9 +1224,24 @@ impl<'a> PoolHandle<'a> {
         let mut qd_q = vec![0i8; max_b * q_dim];
         let mut qd_bs = vec![0i32; max_b * (q_dim / 32)];
 
-        let mut int_sc = vec![0.0f32; max_b * (inter / 32)];
-        let mut int_q = vec![0i8; max_b * inter];
-        let mut int_bs = vec![0i32; max_b * (inter / 32)];
+        let mut int_sc = if is_moe_cfg { Vec::new() } else { vec![0.0f32; max_b * (inter / 32)] };
+        let mut int_q = if is_moe_cfg { Vec::new() } else { vec![0i8; max_b * inter] };
+        let mut int_bs = if is_moe_cfg { Vec::new() } else { vec![0i32; max_b * (inter / 32)] };
+
+        let mut router_batch = if is_moe_cfg { vec![0.0f32; max_b * n_exp] } else { Vec::new() };
+        let mut moe_hb_sub = if is_moe_cfg { vec![0.0f32; max_b * effn] } else { Vec::new() };
+        let mut moe_hb2_sub = if is_moe_cfg { vec![0.0f32; max_b * effn] } else { Vec::new() };
+        let mut moe_xb_sub = if is_moe_cfg { vec![0.0f32; max_b * dim] } else { Vec::new() };
+        let mut moe_sc_sub = if is_moe_cfg { vec![0.0f32; max_b * (dim / 32)] } else { Vec::new() };
+        let mut moe_q_sub = if is_moe_cfg { vec![0i8; max_b * dim] } else { Vec::new() };
+        let mut moe_bs_sub = if is_moe_cfg { vec![0i32; max_b * (dim / 32)] } else { Vec::new() };
+        let mut moe_esc_sub = if is_moe_cfg { vec![0.0f32; max_b * (effn / 32)] } else { Vec::new() };
+        let mut moe_eq_sub = if is_moe_cfg { vec![0i8; max_b * effn] } else { Vec::new() };
+        let mut moe_ebs_sub = if is_moe_cfg { vec![0i32; max_b * (effn / 32)] } else { Vec::new() };
+        let mut moe_out_sub = if is_moe_cfg { vec![0.0f32; max_b * dim] } else { Vec::new() };
+        let mut moe_slot_out = if is_moe_cfg { vec![0.0f32; max_b * top_k * dim] } else { Vec::new() };
+        let mut moe_tok_weights = if is_moe_cfg { vec![0.0f32; max_b * top_k] } else { Vec::new() };
+        let mut moe_acc_buf = if is_moe_cfg { vec![0.0f32; dim] } else { Vec::new() };
 
         let mut norm_buf = vec![0.0f32; dim];
         let mut q_bias_buf = vec![0.0f32; q_dim];
@@ -1022,42 +1354,222 @@ impl<'a> PoolHandle<'a> {
                 }
 
                 self.load_1d_into(lw.ffn_norm, norm_buf.as_mut_slice())?;
-                let ffn_q8 = needs_q8_act(lw.ffn_gate) || needs_q8_act(lw.ffn_up);
-                for t in 0..b {
-                    checked_rmsnorm_fast(&mut xb_batch[t * dim..(t + 1) * dim], &x_batch[t * dim..(t + 1) * dim], norm_buf.as_slice(), cfg.rms_norm_eps);
-                    if ffn_q8 {
-                        if !checked_quantize_q8_bsums(
-                            &xb_batch[t * dim..(t + 1) * dim],
-                            &mut dim_sc[t * (dim / 32)..(t + 1) * (dim / 32)],
-                            &mut dim_q[t * dim..(t + 1) * dim],
-                            &mut dim_bs[t * (dim / 32)..(t + 1) * (dim / 32)],
-                        ) {
-                            return Err("batch quantize ffn failed");
+                if let Some(d) = lw.dense_ffn {
+                    let ffn_q8 = needs_q8_act(d.ffn_gate) || needs_q8_act(d.ffn_up);
+                    for t in 0..b {
+                        checked_rmsnorm_fast(&mut xb_batch[t * dim..(t + 1) * dim], &x_batch[t * dim..(t + 1) * dim], norm_buf.as_slice(), cfg.rms_norm_eps);
+                        if ffn_q8 {
+                            if !checked_quantize_q8_bsums(
+                                &xb_batch[t * dim..(t + 1) * dim],
+                                &mut dim_sc[t * (dim / 32)..(t + 1) * (dim / 32)],
+                                &mut dim_q[t * dim..(t + 1) * dim],
+                                &mut dim_bs[t * (dim / 32)..(t + 1) * (dim / 32)],
+                            ) {
+                                return Err("batch quantize ffn failed");
+                            }
                         }
                     }
-                }
 
-                self.dispatch_batch_matmul(lw.ffn_gate, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut hb_batch[..b * inter])?;
-                self.dispatch_batch_matmul(lw.ffn_up, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut hb2_batch[..b * inter])?;
+                    self.dispatch_batch_matmul(d.ffn_gate, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut hb_batch[..b * inter])?;
+                    self.dispatch_batch_matmul(d.ffn_up, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut hb2_batch[..b * inter])?;
 
-                let down_q8 = needs_q8_act(lw.ffn_down);
-                for t in 0..b {
-                    checked_swiglu_fast(&mut hb_batch[t * inter..(t + 1) * inter], &hb2_batch[t * inter..(t + 1) * inter]);
-                    if down_q8 {
-                        if !checked_quantize_q8_bsums(
-                            &hb_batch[t * inter..(t + 1) * inter],
-                            &mut int_sc[t * (inter / 32)..(t + 1) * (inter / 32)],
-                            &mut int_q[t * inter..(t + 1) * inter],
-                            &mut int_bs[t * (inter / 32)..(t + 1) * (inter / 32)],
-                        ) {
-                            return Err("batch quantize ffn_down failed");
+                    let down_q8 = needs_q8_act(d.ffn_down);
+                    for t in 0..b {
+                        checked_swiglu_fast(&mut hb_batch[t * inter..(t + 1) * inter], &hb2_batch[t * inter..(t + 1) * inter]);
+                        if down_q8 {
+                            if !checked_quantize_q8_bsums(
+                                &hb_batch[t * inter..(t + 1) * inter],
+                                &mut int_sc[t * (inter / 32)..(t + 1) * (inter / 32)],
+                                &mut int_q[t * inter..(t + 1) * inter],
+                                &mut int_bs[t * (inter / 32)..(t + 1) * (inter / 32)],
+                            ) {
+                                return Err("batch quantize ffn_down failed");
+                            }
                         }
                     }
-                }
 
-                self.dispatch_batch_matmul(lw.ffn_down, b, &hb_batch[..b * inter], &int_sc[..b * (inter / 32)], &int_q[..b * inter], &int_bs[..b * (inter / 32)], &mut xb2_batch[..b * dim])?;
-                for t in 0..b {
-                    checked_vec_add_fast(&mut x_batch[t * dim..(t + 1) * dim], &xb2_batch[t * dim..(t + 1) * dim]);
+                    self.dispatch_batch_matmul(d.ffn_down, b, &hb_batch[..b * inter], &int_sc[..b * (inter / 32)], &int_q[..b * inter], &int_bs[..b * (inter / 32)], &mut xb2_batch[..b * dim])?;
+                    for t in 0..b {
+                        checked_vec_add_fast(&mut x_batch[t * dim..(t + 1) * dim], &xb2_batch[t * dim..(t + 1) * dim]);
+                    }
+                } else if let Some(m) = lw.moe_ffn {
+                    let moe_in_q8 = needs_q8_act(m.ffn_gate_inp)
+                        || needs_q8_type(m.ffn_gate_exps.ggml_type)
+                        || needs_q8_type(m.ffn_up_exps.ggml_type);
+                    let dim_blk = dim / 32;
+                    let effn_blk = effn / 32;
+                    for t in 0..b {
+                        checked_rmsnorm_fast(&mut xb_batch[t * dim..(t + 1) * dim], &x_batch[t * dim..(t + 1) * dim], norm_buf.as_slice(), cfg.rms_norm_eps);
+                        if moe_in_q8 {
+                            if !checked_quantize_q8_bsums(
+                                &xb_batch[t * dim..(t + 1) * dim],
+                                &mut dim_sc[t * dim_blk..(t + 1) * dim_blk],
+                                &mut dim_q[t * dim..(t + 1) * dim],
+                                &mut dim_bs[t * dim_blk..(t + 1) * dim_blk],
+                            ) {
+                                return Err("batch quantize moe ffn failed");
+                            }
+                        }
+                    }
+
+                    self.dispatch_batch_matmul(
+                        m.ffn_gate_inp,
+                        b,
+                        &xb_batch[..b * dim],
+                        &dim_sc[..b * dim_blk],
+                        &dim_q[..b * dim],
+                        &dim_bs[..b * dim_blk],
+                        &mut router_batch[..b * n_exp],
+                    )?;
+
+                    let mut buckets: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n_exp);
+                    for _ in 0..n_exp {
+                        buckets.push(Vec::new());
+                    }
+                    for t in 0..b {
+                        let (exp_indices, exp_weights) = moe_router_topk_softmax(
+                            &router_batch[t * n_exp..(t + 1) * n_exp],
+                            top_k,
+                        )
+                        .ok_or("non-finite or invalid MoE router logits")?;
+                        for slot in 0..top_k {
+                            let e = exp_indices[slot];
+                            if e >= n_exp {
+                                return Err("router expert index OOB");
+                            }
+                            moe_tok_weights[t * top_k + slot] = exp_weights[slot];
+                            buckets[e].push((t, slot));
+                        }
+                    }
+
+                    let down_q8 = needs_q8_type(m.ffn_down_exps.ggml_type);
+                    for e in 0..n_exp {
+                        let hits = &buckets[e];
+                        let m_cnt = hits.len();
+                        if m_cnt == 0 {
+                            continue;
+                        }
+                        let gate_t = m.ffn_gate_exps.checked_expert_slice(e).ok_or("expert slice OOB")?;
+                        let up_t = m.ffn_up_exps.checked_expert_slice(e).ok_or("expert slice OOB")?;
+                        let down_t = m.ffn_down_exps.checked_expert_slice(e).ok_or("expert slice OOB")?;
+                        if m_cnt == 1 {
+                            let (t, slot) = hits[0];
+                            self.dispatch_matmul_preq(
+                                gate_t,
+                                &xb_batch[t * dim..(t + 1) * dim],
+                                &dim_sc[t * dim_blk..(t + 1) * dim_blk],
+                                &dim_q[t * dim..(t + 1) * dim],
+                                &dim_bs[t * dim_blk..(t + 1) * dim_blk],
+                                &mut moe_hb_sub[..effn],
+                            )?;
+                            self.dispatch_matmul_preq(
+                                up_t,
+                                &xb_batch[t * dim..(t + 1) * dim],
+                                &dim_sc[t * dim_blk..(t + 1) * dim_blk],
+                                &dim_q[t * dim..(t + 1) * dim],
+                                &dim_bs[t * dim_blk..(t + 1) * dim_blk],
+                                &mut moe_hb2_sub[..effn],
+                            )?;
+                            checked_swiglu_fast(&mut moe_hb_sub[..effn], &moe_hb2_sub[..effn]);
+                            if down_q8 {
+                                if !checked_quantize_q8_bsums(
+                                    &moe_hb_sub[..effn],
+                                    &mut moe_esc_sub[..effn_blk],
+                                    &mut moe_eq_sub[..effn],
+                                    &mut moe_ebs_sub[..effn_blk],
+                                ) {
+                                    return Err("batch quantize moe down failed");
+                                }
+                            }
+                            let dst_off = (t * top_k + slot) * dim;
+                            self.dispatch_matmul_preq(
+                                down_t,
+                                &moe_hb_sub[..effn],
+                                &moe_esc_sub[..effn_blk],
+                                &moe_eq_sub[..effn],
+                                &moe_ebs_sub[..effn_blk],
+                                &mut moe_slot_out[dst_off..dst_off + dim],
+                            )?;
+                        } else {
+                            for idx in 0..m_cnt {
+                                let (t, _) = hits[idx];
+                                moe_xb_sub[idx * dim..(idx + 1) * dim].copy_from_slice(&xb_batch[t * dim..(t + 1) * dim]);
+                                if moe_in_q8 {
+                                    moe_sc_sub[idx * dim_blk..(idx + 1) * dim_blk].copy_from_slice(&dim_sc[t * dim_blk..(t + 1) * dim_blk]);
+                                    moe_q_sub[idx * dim..(idx + 1) * dim].copy_from_slice(&dim_q[t * dim..(t + 1) * dim]);
+                                    moe_bs_sub[idx * dim_blk..(idx + 1) * dim_blk].copy_from_slice(&dim_bs[t * dim_blk..(t + 1) * dim_blk]);
+                                }
+                            }
+                            self.dispatch_batch_matmul(
+                                gate_t,
+                                m_cnt,
+                                &moe_xb_sub[..m_cnt * dim],
+                                &moe_sc_sub[..m_cnt * dim_blk],
+                                &moe_q_sub[..m_cnt * dim],
+                                &moe_bs_sub[..m_cnt * dim_blk],
+                                &mut moe_hb_sub[..m_cnt * effn],
+                            )?;
+                            self.dispatch_batch_matmul(
+                                up_t,
+                                m_cnt,
+                                &moe_xb_sub[..m_cnt * dim],
+                                &moe_sc_sub[..m_cnt * dim_blk],
+                                &moe_q_sub[..m_cnt * dim],
+                                &moe_bs_sub[..m_cnt * dim_blk],
+                                &mut moe_hb2_sub[..m_cnt * effn],
+                            )?;
+                            for idx in 0..m_cnt {
+                                checked_swiglu_fast(
+                                    &mut moe_hb_sub[idx * effn..(idx + 1) * effn],
+                                    &moe_hb2_sub[idx * effn..(idx + 1) * effn],
+                                );
+                                if down_q8 {
+                                    if !checked_quantize_q8_bsums(
+                                        &moe_hb_sub[idx * effn..(idx + 1) * effn],
+                                        &mut moe_esc_sub[idx * effn_blk..(idx + 1) * effn_blk],
+                                        &mut moe_eq_sub[idx * effn..(idx + 1) * effn],
+                                        &mut moe_ebs_sub[idx * effn_blk..(idx + 1) * effn_blk],
+                                    ) {
+                                        return Err("batch quantize moe down sub failed");
+                                    }
+                                }
+                            }
+                            self.dispatch_batch_matmul(
+                                down_t,
+                                m_cnt,
+                                &moe_hb_sub[..m_cnt * effn],
+                                &moe_esc_sub[..m_cnt * effn_blk],
+                                &moe_eq_sub[..m_cnt * effn],
+                                &moe_ebs_sub[..m_cnt * effn_blk],
+                                &mut moe_out_sub[..m_cnt * dim],
+                            )?;
+                            for idx in 0..m_cnt {
+                                let (t, slot) = hits[idx];
+                                let dst_off = (t * top_k + slot) * dim;
+                                moe_slot_out[dst_off..dst_off + dim].copy_from_slice(&moe_out_sub[idx * dim..(idx + 1) * dim]);
+                            }
+                        }
+                    }
+
+                    for t in 0..b {
+                        for v in moe_acc_buf.iter_mut() {
+                            *v = 0.0f32;
+                        }
+                        for slot in 0..top_k {
+                            let src_off = (t * top_k + slot) * dim;
+                            let w = moe_tok_weights[t * top_k + slot];
+                            if !checked_vec_add_scaled_fast(
+                                moe_acc_buf.as_mut_slice(),
+                                &moe_slot_out[src_off..src_off + dim],
+                                w,
+                            ) {
+                                return Err("batch moe_acc scaled add failed");
+                            }
+                        }
+                        checked_vec_add_fast(&mut x_batch[t * dim..(t + 1) * dim], moe_acc_buf.as_slice());
+                    }
+                } else {
+                    return Err("layer missing FFN weights in batch");
                 }
             }
 
@@ -1117,6 +1629,7 @@ where
     for _ in 0..n_threads {
         slots.push(Mutex::new(WorkerSlot {
             out: Vec::new(),
+            dots: Vec::new(),
             best_idx: 0,
             best_val: 0.0f32,
             ok: true,
@@ -1131,7 +1644,8 @@ where
         done: AtomicUsize::new(0),
         job: RwLock::new(Job {
             stop: false,
-            tensor: dummy_tensor,
+            n_tensors: 1,
+            tensors: [dummy_tensor, dummy_tensor, dummy_tensor],
             use_stream_buf: false,
             stream_buf: Vec::new(),
             batch_len: 1,
@@ -1148,6 +1662,7 @@ where
         let mut handle = PoolHandle {
             shared: &shared,
             stream_tmp: Vec::new(),
+            dots: Vec::new(),
             sc: PoolScratch::new(cfg),
         };
         return body(&mut handle);
@@ -1189,6 +1704,7 @@ where
         let mut handle = PoolHandle {
             shared: shared_ref,
             stream_tmp: Vec::new(),
+            dots: Vec::new(),
             sc: PoolScratch::new(cfg),
         };
         let result = body(&mut handle);
