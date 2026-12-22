@@ -14,7 +14,7 @@ ghost {
 };
 
 use crate::gguf::{GgufFile, slice_eq};
-use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
 
 pub const MAX_LAYERS: usize = 256;
 pub const MAX_DIM: usize = 65536;
@@ -37,8 +37,16 @@ pub enum ModelError {
 // 1. Validated Qwen2Config (`specs.ValidQwen2Config`)
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchKind {
+    Qwen2,
+    Qwen3,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Qwen2Config {
+    pub arch_kind: ArchKind,
+    pub q_dim: usize,
     pub dim: usize,
     pub intermediate_size: usize,
     pub n_layers: usize,
@@ -51,11 +59,15 @@ pub struct Qwen2Config {
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
     ghost valid: {
-        specs.ValidQwen2Config dim intermediate_size n_layers n_heads n_kv_heads head_dim max_seq_len vocab_size
+        specs.ValidQwenConfig dim q_dim intermediate_size n_layers n_heads n_kv_heads head_dim max_seq_len vocab_size
         × (kv_dim ≡ specs.kv_dim n_kv_heads head_dim)
         × (n_layers ≤ 256)
         × (0 < dim)
         × (dim ≤ 65536)
+        × (q_dim ≤ 65536)
+        × (kv_dim ≤ 65536)
+        × (head_dim ≤ 65536)
+        × (n_kv_heads ≤ 65536)
         × (intermediate_size ≤ 262144)
         × (max_seq_len ≤ 131072)
         × (vocab_size ≤ 1048576)
@@ -67,12 +79,16 @@ impl Qwen2Config {
     /// Extracts and validates a `Qwen2Config` from parsed GGUF metadata,
     /// clamping `max_seq_len` to `max_seq_cap` when `max_seq_cap > 0`.
     pub fn from_gguf(data: &[u8], gguf: &GgufFile, max_seq_cap: usize) -> Result<Qwen2Config, ModelError>
-        requires { length data.now ≡ gguf.now.file_len }
+        requires { gguf.now.header_len ≤ length data.now }
     {
         let arch = &data[gguf.meta.arch.start..(gguf.meta.arch.start + gguf.meta.arch.len)];
-        if !slice_eq(arch, b"qwen2") {
+        let arch_kind = if slice_eq(arch, b"qwen2") {
+            ArchKind::Qwen2
+        } else if slice_eq(arch, b"qwen3") {
+            ArchKind::Qwen3
+        } else {
             return Err(ModelError::UnsupportedArchitecture);
-        }
+        };
         let dim = gguf.meta.embedding_length as usize;
         let intermediate_size = gguf.meta.feed_forward_length as usize;
         let n_layers = gguf.meta.block_count as usize;
@@ -84,7 +100,7 @@ impl Qwen2Config {
         if n_layers == 0 || n_layers > MAX_LAYERS {
             return Err(ModelError::InvalidConfig);
         }
-        if n_heads == 0 || n_kv_heads == 0 || n_heads > dim {
+        if n_heads == 0 || n_kv_heads == 0 || n_heads > MAX_DIM || n_kv_heads > MAX_DIM {
             return Err(ModelError::InvalidConfig);
         }
         if dim == 0 || dim > MAX_DIM {
@@ -96,17 +112,48 @@ impl Qwen2Config {
         if ctx_len == 0 || vocab_size == 0 || vocab_size > MAX_VOCAB {
             return Err(ModelError::InvalidConfig);
         }
-        if dim % n_heads != 0 {
+        let has_kl = gguf.meta.has_key_length;
+        let has_vl = gguf.meta.has_value_length;
+        let kl = gguf.meta.key_length as usize;
+        let vl = gguf.meta.value_length as usize;
+        if (has_kl && kl == 0) || (has_vl && vl == 0) {
             return Err(ModelError::InvalidConfig);
         }
-        let head_dim = dim / n_heads;
-        if head_dim == 0 || head_dim % 2 != 0 {
+        if has_kl && has_vl && kl != vl {
+            return Err(ModelError::InvalidConfig);
+        }
+        let head_dim = if has_kl {
+            kl
+        } else {
+            if arch_kind == ArchKind::Qwen3 || dim % n_heads != 0 {
+                return Err(ModelError::InvalidConfig);
+            }
+            let derived = dim / n_heads;
+            if has_vl && vl != derived {
+                return Err(ModelError::InvalidConfig);
+            }
+            derived
+        };
+        if head_dim == 0 || head_dim > MAX_DIM || head_dim % 2 != 0 {
+            return Err(ModelError::InvalidConfig);
+        }
+        let q_dim = match n_heads.checked_mul(head_dim) {
+            Some(qd) => qd,
+            None => return Err(ModelError::InvalidConfig),
+        };
+        if q_dim == 0 || q_dim > MAX_DIM {
             return Err(ModelError::InvalidConfig);
         }
         if n_heads % n_kv_heads != 0 {
             return Err(ModelError::InvalidConfig);
         }
-        let kv_dim = n_kv_heads * head_dim;
+        let kv_dim = match n_kv_heads.checked_mul(head_dim) {
+            Some(kd) => kd,
+            None => return Err(ModelError::InvalidConfig),
+        };
+        if kv_dim == 0 || kv_dim > MAX_DIM {
+            return Err(ModelError::InvalidConfig);
+        }
 
         let max_seq_len = if max_seq_cap > 0 && max_seq_cap < ctx_len {
             max_seq_cap
@@ -143,6 +190,8 @@ impl Qwen2Config {
         };
 
         Ok(Qwen2Config {
+            arch_kind,
+            q_dim,
             dim,
             intermediate_size,
             n_layers,
@@ -415,9 +464,15 @@ pub struct TensorRef {
     ghost valid: {
         ((ggml_type ≡ specs.GGML_TYPE_F32) × (byte_len ≡ n_rows * n_cols * 4))
         ⊎ (((ggml_type ≡ specs.GGML_TYPE_F16) × (byte_len ≡ n_rows * n_cols * 2))
-           ⊎ ((ggml_type ≡ specs.GGML_TYPE_Q8_0)
-              × (n_cols % specs.Q8_0_BLOCK_ELEMS ≡ 0)
-              × (byte_len ≡ specs.q8_0_matrix_bytes n_rows n_cols)))
+           ⊎ (((ggml_type ≡ specs.GGML_TYPE_Q8_0)
+               × (n_cols % specs.Q8_0_BLOCK_ELEMS ≡ 0)
+               × (byte_len ≡ specs.q8_0_matrix_bytes n_rows n_cols))
+              ⊎ (((ggml_type ≡ specs.GGML_TYPE_Q4_K)
+                  × (n_cols % specs.QK_K ≡ 0)
+                  × (byte_len ≡ specs.q4_k_matrix_bytes n_rows n_cols))
+                 ⊎ ((ggml_type ≡ specs.GGML_TYPE_Q6_K)
+                    × (n_cols % specs.QK_K ≡ 0)
+                    × (byte_len ≡ specs.q6_k_matrix_bytes n_rows n_cols)))))
     },
 }
 
@@ -426,8 +481,10 @@ pub struct LayerWeights {
     pub attn_norm: TensorRef,
     pub attn_q: TensorRef,
     pub attn_q_bias: Option<TensorRef>,
+    pub attn_q_norm: Option<TensorRef>,
     pub attn_k: TensorRef,
     pub attn_k_bias: Option<TensorRef>,
+    pub attn_k_norm: Option<TensorRef>,
     pub attn_v: TensorRef,
     pub attn_v_bias: Option<TensorRef>,
     pub attn_output: TensorRef,
@@ -441,6 +498,8 @@ pub struct LayerWeights {
 pub struct Qwen2Weights {
     pub file_len: usize,
     pub dim: usize,
+    pub q_dim: usize,
+    pub head_dim: usize,
     pub intermediate_size: usize,
     pub kv_dim: usize,
     pub vocab_size: usize,
@@ -456,13 +515,15 @@ pub struct Qwen2Weights {
         × (output.n_cols ≡ dim) × (output.n_rows ≡ vocab_size) × (output.abs_offset + output.byte_len ≤ file_len)
         × ((l : ℕ) → (lw : _) → get_elem? layers l ≡ Some lw
            → (lw.attn_norm.n_cols ≡ dim) × (lw.attn_norm.n_rows ≡ 1) × (lw.attn_norm.abs_offset + lw.attn_norm.byte_len ≤ file_len)
-             × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
-             × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ q_dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
+             × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim lw.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
              × (lw.attn_k.n_cols ≡ dim) × (lw.attn_k.n_rows ≡ kv_dim) × (lw.attn_k.abs_offset + lw.attn_k.byte_len ≤ file_len)
              × (elim lw.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim lw.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
              × (lw.attn_v.n_cols ≡ dim) × (lw.attn_v.n_rows ≡ kv_dim) × (lw.attn_v.abs_offset + lw.attn_v.byte_len ≤ file_len)
              × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-             × (lw.attn_output.n_cols ≡ dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
+             × (lw.attn_output.n_cols ≡ q_dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
              × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
              × (lw.ffn_gate.n_cols ≡ dim) × (lw.ffn_gate.n_rows ≡ intermediate_size) × (lw.ffn_gate.abs_offset + lw.ffn_gate.byte_len ≤ file_len)
              × (lw.ffn_up.n_cols ≡ dim) × (lw.ffn_up.n_rows ≡ intermediate_size) × (lw.ffn_up.abs_offset + lw.ffn_up.byte_len ≤ file_len)
@@ -504,7 +565,7 @@ fn bind_tensor_exact(
     expect_rows: usize,
     expect_1d: bool,
 ) -> Result<TensorRef, ModelError>
-    requires { length data.now ≡ gguf.now.file_len }
+    requires { gguf.now.header_len ≤ length data.now }
     ensures {
         elim result [
           | Err _ ↦ Unit
@@ -594,6 +655,50 @@ fn bind_tensor_exact(
             n_cols: expect_cols,
             n_rows: expect_rows,
         })
+    } else if ggml_type == GGML_TYPE_Q4_K {
+        if expect_cols % 256 != 0 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        let row_bytes = match (expect_cols / 256).checked_mul(144) {
+            Some(rb) => rb,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_rows.checked_mul(row_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(TensorRef {
+            abs_offset,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+        })
+    } else if ggml_type == GGML_TYPE_Q6_K {
+        if expect_cols % 256 != 0 {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        let row_bytes = match (expect_cols / 256).checked_mul(210) {
+            Some(rb) => rb,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        let expected_bytes = match expect_rows.checked_mul(row_bytes) {
+            Some(b) => b,
+            None => return Err(ModelError::TensorShapeMismatch),
+        };
+        if byte_len != expected_bytes {
+            return Err(ModelError::TensorShapeMismatch);
+        }
+        Ok(TensorRef {
+            abs_offset,
+            byte_len,
+            ggml_type,
+            n_cols: expect_cols,
+            n_rows: expect_rows,
+        })
     } else {
         Err(ModelError::UnsupportedTensorType)
     }
@@ -605,7 +710,7 @@ fn bind_optional_1d(
     name: &[u8],
     expect_cols: usize,
 ) -> Result<Option<TensorRef>, ModelError>
-    requires { length data.now ≡ gguf.now.file_len }
+    requires { gguf.now.header_len ≤ length data.now }
     ensures {
         elim result [
           | Err _ ↦ Unit
@@ -635,32 +740,38 @@ fn push_layer_weights(
     lw: LayerWeights,
     file_len: usize,
     dim: usize,
+    q_dim: usize,
+    head_dim: usize,
     kv_dim: usize,
     intermediate_size: usize,
 )
     requires {
         ((l : ℕ) → (w : _) → get_elem? layers.old l ≡ Some w
          → (w.attn_norm.n_cols ≡ dim) × (w.attn_norm.n_rows ≡ 1) × (w.attn_norm.abs_offset + w.attn_norm.byte_len ≤ file_len)
-           × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
-           × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+           × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ q_dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
+           × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim w.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
            × (w.attn_k.n_cols ≡ dim) × (w.attn_k.n_rows ≡ kv_dim) × (w.attn_k.abs_offset + w.attn_k.byte_len ≤ file_len)
            × (elim w.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim w.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
            × (w.attn_v.n_cols ≡ dim) × (w.attn_v.n_rows ≡ kv_dim) × (w.attn_v.abs_offset + w.attn_v.byte_len ≤ file_len)
            × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-           × (w.attn_output.n_cols ≡ dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
+           × (w.attn_output.n_cols ≡ q_dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
            × (w.ffn_norm.n_cols ≡ dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ file_len)
            × (w.ffn_gate.n_cols ≡ dim) × (w.ffn_gate.n_rows ≡ intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ file_len)
            × (w.ffn_up.n_cols ≡ dim) × (w.ffn_up.n_rows ≡ intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ file_len)
            × (w.ffn_down.n_cols ≡ intermediate_size) × (w.ffn_down.n_rows ≡ dim) × (w.ffn_down.abs_offset + w.ffn_down.byte_len ≤ file_len))
         × (
 (lw.attn_norm.n_cols ≡ dim) × (lw.attn_norm.n_rows ≡ 1) × (lw.attn_norm.abs_offset + lw.attn_norm.byte_len ≤ file_len)
-        × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
-        × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+        × (lw.attn_q.n_cols ≡ dim) × (lw.attn_q.n_rows ≡ q_dim) × (lw.attn_q.abs_offset + lw.attn_q.byte_len ≤ file_len)
+        × (elim lw.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim lw.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
         × (lw.attn_k.n_cols ≡ dim) × (lw.attn_k.n_rows ≡ kv_dim) × (lw.attn_k.abs_offset + lw.attn_k.byte_len ≤ file_len)
         × (elim lw.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim lw.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
         × (lw.attn_v.n_cols ≡ dim) × (lw.attn_v.n_rows ≡ kv_dim) × (lw.attn_v.abs_offset + lw.attn_v.byte_len ≤ file_len)
         × (elim lw.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-        × (lw.attn_output.n_cols ≡ dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
+        × (lw.attn_output.n_cols ≡ q_dim) × (lw.attn_output.n_rows ≡ dim) × (lw.attn_output.abs_offset + lw.attn_output.byte_len ≤ file_len)
         × (lw.ffn_norm.n_cols ≡ dim) × (lw.ffn_norm.n_rows ≡ 1) × (lw.ffn_norm.abs_offset + lw.ffn_norm.byte_len ≤ file_len)
         × (lw.ffn_gate.n_cols ≡ dim) × (lw.ffn_gate.n_rows ≡ intermediate_size) × (lw.ffn_gate.abs_offset + lw.ffn_gate.byte_len ≤ file_len)
         × (lw.ffn_up.n_cols ≡ dim) × (lw.ffn_up.n_rows ≡ intermediate_size) × (lw.ffn_up.abs_offset + lw.ffn_up.byte_len ≤ file_len)
@@ -671,13 +782,15 @@ fn push_layer_weights(
         (length layers.new ≡ length layers.old + 1)
         × ((l : ℕ) → (w : _) → get_elem? layers.new l ≡ Some w
            → (w.attn_norm.n_cols ≡ dim) × (w.attn_norm.n_rows ≡ 1) × (w.attn_norm.abs_offset + w.attn_norm.byte_len ≤ file_len)
-             × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
-             × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (w.attn_q.n_cols ≡ dim) × (w.attn_q.n_rows ≡ q_dim) × (w.attn_q.abs_offset + w.attn_q.byte_len ≤ file_len)
+             × (elim w.attn_q_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ q_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim w.attn_q_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
              × (w.attn_k.n_cols ≡ dim) × (w.attn_k.n_rows ≡ kv_dim) × (w.attn_k.abs_offset + w.attn_k.byte_len ≤ file_len)
              × (elim w.attn_k_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
+             × (elim w.attn_k_norm [ None ↦ Unit | Some b ↦ (b.n_cols ≡ head_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
              × (w.attn_v.n_cols ≡ dim) × (w.attn_v.n_rows ≡ kv_dim) × (w.attn_v.abs_offset + w.attn_v.byte_len ≤ file_len)
              × (elim w.attn_v_bias [ None ↦ Unit | Some b ↦ (b.n_cols ≡ kv_dim) × (b.n_rows ≡ 1) × (b.abs_offset + b.byte_len ≤ file_len) ])
-             × (w.attn_output.n_cols ≡ dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
+             × (w.attn_output.n_cols ≡ q_dim) × (w.attn_output.n_rows ≡ dim) × (w.attn_output.abs_offset + w.attn_output.byte_len ≤ file_len)
              × (w.ffn_norm.n_cols ≡ dim) × (w.ffn_norm.n_rows ≡ 1) × (w.ffn_norm.abs_offset + w.ffn_norm.byte_len ≤ file_len)
              × (w.ffn_gate.n_cols ≡ dim) × (w.ffn_gate.n_rows ≡ intermediate_size) × (w.ffn_gate.abs_offset + w.ffn_gate.byte_len ≤ file_len)
              × (w.ffn_up.n_cols ≡ dim) × (w.ffn_up.n_rows ≡ intermediate_size) × (w.ffn_up.abs_offset + w.ffn_up.byte_len ≤ file_len)
@@ -693,13 +806,15 @@ impl Qwen2Weights {
         gguf: &GgufFile,
         cfg: &Qwen2Config,
     ) -> Result<Qwen2Weights, ModelError>
-        requires { length data.now ≡ gguf.now.file_len }
+        requires { gguf.now.header_len ≤ length data.now }
         ensures {
             elim result [
               | Err _ ↦ Unit
               | Ok w ↦
                   (w.file_len ≡ gguf.now.file_len)
                   × (w.dim ≡ cfg.now.dim)
+                  × (w.q_dim ≡ cfg.now.q_dim)
+                  × (w.head_dim ≡ cfg.now.head_dim)
                   × (w.intermediate_size ≡ cfg.now.intermediate_size)
                   × (w.kv_dim ≡ cfg.now.kv_dim)
                   × (w.vocab_size ≡ cfg.now.vocab_size)
@@ -720,8 +835,10 @@ impl Qwen2Weights {
             let n_an = format_layer_name(l, b".attn_norm.weight");
             let n_q = format_layer_name(l, b".attn_q.weight");
             let n_qb = format_layer_name(l, b".attn_q.bias");
+            let n_qn = format_layer_name(l, b".attn_q_norm.weight");
             let n_k = format_layer_name(l, b".attn_k.weight");
             let n_kb = format_layer_name(l, b".attn_k.bias");
+            let n_kn = format_layer_name(l, b".attn_k_norm.weight");
             let n_v = format_layer_name(l, b".attn_v.weight");
             let n_vb = format_layer_name(l, b".attn_v.bias");
             let n_o = format_layer_name(l, b".attn_output.weight");
@@ -731,13 +848,23 @@ impl Qwen2Weights {
             let n_fd = format_layer_name(l, b".ffn_down.weight");
 
             let attn_norm = bind_tensor_exact(data, gguf, n_an.as_slice(), cfg.dim, 1, true)?;
-            let attn_q = bind_tensor_exact(data, gguf, n_q.as_slice(), cfg.dim, cfg.dim, false)?;
-            let attn_q_bias = bind_optional_1d(data, gguf, n_qb.as_slice(), cfg.dim)?;
+            let attn_q = bind_tensor_exact(data, gguf, n_q.as_slice(), cfg.dim, cfg.q_dim, false)?;
+            let attn_q_bias = bind_optional_1d(data, gguf, n_qb.as_slice(), cfg.q_dim)?;
+            let attn_q_norm = if cfg.arch_kind == ArchKind::Qwen3 {
+                Some(bind_tensor_exact(data, gguf, n_qn.as_slice(), cfg.head_dim, 1, true)?)
+            } else {
+                bind_optional_1d(data, gguf, n_qn.as_slice(), cfg.head_dim)?
+            };
             let attn_k = bind_tensor_exact(data, gguf, n_k.as_slice(), cfg.dim, cfg.kv_dim, false)?;
             let attn_k_bias = bind_optional_1d(data, gguf, n_kb.as_slice(), cfg.kv_dim)?;
+            let attn_k_norm = if cfg.arch_kind == ArchKind::Qwen3 {
+                Some(bind_tensor_exact(data, gguf, n_kn.as_slice(), cfg.head_dim, 1, true)?)
+            } else {
+                bind_optional_1d(data, gguf, n_kn.as_slice(), cfg.head_dim)?
+            };
             let attn_v = bind_tensor_exact(data, gguf, n_v.as_slice(), cfg.dim, cfg.kv_dim, false)?;
             let attn_v_bias = bind_optional_1d(data, gguf, n_vb.as_slice(), cfg.kv_dim)?;
-            let attn_output = bind_tensor_exact(data, gguf, n_o.as_slice(), cfg.dim, cfg.dim, false)?;
+            let attn_output = bind_tensor_exact(data, gguf, n_o.as_slice(), cfg.q_dim, cfg.dim, false)?;
             let ffn_norm = bind_tensor_exact(data, gguf, n_fn.as_slice(), cfg.dim, 1, true)?;
             let ffn_gate = bind_tensor_exact(data, gguf, n_fg.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
             let ffn_up = bind_tensor_exact(data, gguf, n_fu.as_slice(), cfg.dim, cfg.intermediate_size, false)?;
@@ -747,8 +874,10 @@ impl Qwen2Weights {
                 attn_norm,
                 attn_q,
                 attn_q_bias,
+                attn_q_norm,
                 attn_k,
                 attn_k_bias,
+                attn_k_norm,
                 attn_v,
                 attn_v_bias,
                 attn_output,
@@ -757,13 +886,15 @@ impl Qwen2Weights {
                 ffn_up,
                 ffn_down,
             };
-            push_layer_weights(&mut layers, lw, gguf.file_len, cfg.dim, cfg.kv_dim, cfg.intermediate_size);
+            push_layer_weights(&mut layers, lw, gguf.file_len, cfg.dim, cfg.q_dim, cfg.head_dim, cfg.kv_dim, cfg.intermediate_size);
             l += 1;
         }
 
         Ok(Qwen2Weights {
             file_len: gguf.file_len,
             dim: cfg.dim,
+            q_dim: cfg.q_dim,
+            head_dim: cfg.head_dim,
             intermediate_size: cfg.intermediate_size,
             kv_dim: cfg.kv_dim,
             vocab_size: cfg.vocab_size,

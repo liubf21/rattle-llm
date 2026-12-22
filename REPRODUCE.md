@@ -12,20 +12,23 @@
 - **Optional (for Real-Model Verification & Benchmarks)**:
   - `gcc` with OpenMP (`-fopenmp`) for `bench/c_qwen2_bench.c`
   - `python3` + `numpy` for `tests/verify_m1_real.py`, `tests/verify_m2_ref.py`, and `bench/validate_results.py`
-  - `llama-cpp-python` (wrapping upstream `llama.cpp`) for strict 4-engine benchmark comparison
-  - Official Qwen2.5-0.5B-Instruct Q8_0 GGUF model (stored **outside** this repository):
-    - File: `qwen2.5-0.5b-instruct-q8_0.gguf` (`675,710,816` bytes)
-    - SHA-256: `ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e`
-    - Download: `https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf`
+  - `llama-cpp-python` (wrapping upstream `llama.cpp`) for strict 4-engine benchmark & Coder-3B cross-verification
+  - Official GGUF models (stored **outside** this repository):
+    - **Qwen2.5-0.5B-Instruct Q8_0**: `qwen2.5-0.5b-instruct-q8_0.gguf` (`675,710,816` bytes, SHA-256 `ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e`)
+      - Download: `https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf`
+    - **Qwen3-1.7B Q4_K_M**: `Qwen3-1.7B-Q4_K_M.gguf` (`1,107,409,472` bytes, SHA-256 `b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897`)
+      - Download: `https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf`
+    - **Qwen2.5-Coder-3B-Instruct Q4_K_M**: `qwen2.5-coder-3b-instruct-q4_k_m.gguf` (`2,104,932,800` bytes, SHA-256 `724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7`)
+      - Download: `https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf`
 
 ---
 
-## 1. Verify Frozen Spec Integrity & Zero-Escape Audit (No Rattle Needed)
+## 1. Verify Spec Integrity & Zero-Escape Audit (No Rattle Needed)
 
 ```bash
-# Frozen spec SHA-256 must match exactly:
-printf '%s  specs/LlmSpec.antt\n' 019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290 \
-  | sha256sum -c -
+# Frozen v0.1 spec and v0.2 spec extension SHA-256 must match exactly:
+printf '%s  specs/LlmSpec.antt\n' 019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290 | sha256sum -c -
+printf '%s  specs/V2Spec.antt\n' 7f8fa1c1b95275cb7dd66e38944c664cfeb9df155b331d1c8861873853653448 | sha256sum -c -
 
 # Zero proof escapes / unsafe / #[partial] / proved = False / unproved / axioms across code & BUILD files:
 python3 - << 'PY'
@@ -48,7 +51,7 @@ assert not hits, "\n".join(hits)
 print("Zero-escape audit passed.")
 PY
 
-# Fail-closed benchmark validator & strict 4-engine regression suite (9 positive/negative tests):
+# Fail-closed benchmark validator & deterministic strict 4-engine regression suite (9 positive/negative tests):
 bash bench/test_gate.sh
 ```
 
@@ -92,36 +95,92 @@ echo "GGUF bomb cleanly rejected with exit code $RC under 320 MiB RLIMIT_AS"
 
 ---
 
-## 4. Real Qwen2.5-0.5B-Instruct Inference & Differential Cross-Verification
+## 4. Real Qwen2.5-0.5B-Instruct (Q8_0) Verification & 4-Engine Benchmark
 
-Set `MODEL=/path/to/qwen2.5-0.5b-instruct-q8_0.gguf`:
+Set `Q8_MODEL=/path/to/qwen2.5-0.5b-instruct-q8_0.gguf`:
 
 ```bash
 # Inspect model structure, budgets & Qwen2/GPT-2 metadata compatibility:
-./bazel-bin/rattle_llm_cli inspect "$MODEL"
+./bazel-bin/rattle_llm_cli inspect "$Q8_MODEL"
 
 # Generate English & Chinese responses:
-./bazel-bin/rattle_llm_cli generate "$MODEL" \
+./bazel-bin/rattle_llm_cli generate "$Q8_MODEL" \
   --prompt "What is 2+2? Answer in one sentence." --chat --max-tokens 32 --threads 16
-./bazel-bin/rattle_llm_cli generate "$MODEL" \
+./bazel-bin/rattle_llm_cli generate "$Q8_MODEL" \
   --prompt "用一句话介绍什么是形式化验证。" --chat --max-tokens 48 --threads 16
 
 # M1 GGUF/tokenizer + adversarial 320 MiB RLIMIT_AS Python verification:
-python3 tests/verify_m1_real.py --probe ./bazel-bin/tests/m1_probe --model "$MODEL"
+python3 tests/verify_m1_real.py --probe ./bazel-bin/tests/m1_probe --model "$Q8_MODEL"
 
 # M2 independent NumPy reference forward-pass cross-verification (EN + ZH logits & greedy tokens):
-python3 tests/verify_m2_ref.py --cli ./bazel-bin/rattle_llm_cli --model "$MODEL"
+python3 tests/verify_m2_ref.py --cli ./bazel-bin/rattle_llm_cli --model "$Q8_MODEL"
+
+# Strict 4-engine benchmark (default fail-closed if llama_cpp is unavailable):
+bash bench/run.sh "$Q8_MODEL"
+
+# Optional non-release 3-engine subset when llama-cpp-python is not installed:
+bash bench/run.sh --allow-missing-llama-cpp "$Q8_MODEL"
 ```
 
 ---
 
-## 5. Apples-to-Apples Benchmark vs. Native C11 OpenMP & `llama.cpp`
+## 5. Real Qwen3-1.7B (`Q4_K_M`, QK-Norm) Multi-Mode Parity & Benchmarks
+
+Set `QWEN3_MODEL=/path/to/Qwen3-1.7B-Q4_K_M.gguf`:
 
 ```bash
-# Strict 4-engine mode (default): runs rattle_llm_ref (t=1), rattle_llm_fast (t=1,8,16),
-# c_q8 (t=1,8,16), and llama_cpp (t=1,8,16), failing closed if llama_cpp is unavailable:
-bash bench/run.sh "$MODEL"
+# Inspect Qwen3 metadata (head_dim, q_dim, QK-Norm tensors) using header-only pread64:
+./bazel-bin/rattle_llm_cli inspect "$QWEN3_MODEL"
 
-# Optional non-release 3-engine subset when llama-cpp-python is not installed:
-bash bench/run.sh --allow-missing-llama-cpp "$MODEL"
+# Compare batched prefill (16T), single-token prefill (--no-batch-prefill), streaming (--stream),
+# and scalar reference (--ref):
+PROMPT="What is 2+2? Answer in one sentence."
+./bazel-bin/rattle_llm_cli bench "$QWEN3_MODEL" --prompt "$PROMPT" --chat --no-think --gen-tokens 32 -t 16
+./bazel-bin/rattle_llm_cli bench "$QWEN3_MODEL" --prompt "$PROMPT" --chat --no-think --gen-tokens 32 -t 16 --no-batch-prefill
+./bazel-bin/rattle_llm_cli bench "$QWEN3_MODEL" --prompt "$PROMPT" --chat --no-think --gen-tokens 32 -t 16 --stream
+./bazel-bin/rattle_llm_cli bench "$QWEN3_MODEL" --prompt "$PROMPT" --chat --no-think --gen-tokens 4 --ref
+```
+
+---
+
+## 6. Real Qwen2.5-Coder-3B (`Q4_K_M`) Cross-Verification vs. `llama.cpp`, `--stream` RSS & Logits Parity
+
+Set `CODER_MODEL=/path/to/qwen2.5-coder-3b-instruct-q4_k_m.gguf`:
+
+```bash
+PROMPT="Write a concise Python function to check if a number is prime."
+
+# 1. Run rattle-llm (16T) and capture exact prompt_ids & gen_ids:
+OUT_RT="$(./bazel-bin/rattle_llm_cli bench "$CODER_MODEL" --prompt "$PROMPT" --chat --gen-tokens 32 -t 16)"
+printf '%s\n' "$OUT_RT"
+PROMPT_IDS="$(printf '%s\n' "$OUT_RT" | awk -F= '$1=="prompt_ids"{print $2}')"
+GEN_RT="$(printf '%s\n' "$OUT_RT" | awk -F= '$1=="gen_ids"{print $2}')"
+
+# 2. Cross-verify 32/32 greedy tokens against llama.cpp on the exact same prompt_ids:
+OUT_LLAMA="$(python3 bench/llama_cpp_bench.py --model "$CODER_MODEL" --prompt-ids "$PROMPT_IDS" --gen-tokens 32 -t 16)"
+printf '%s\n' "$OUT_LLAMA"
+GEN_LLAMA="$(printf '%s\n' "$OUT_LLAMA" | awk -F= '$1=="gen_ids"{print $2}')"
+test "$GEN_RT" = "$GEN_LLAMA" && echo "32/32 greedy token match vs llama.cpp!"
+
+# 3. Compare in-RAM vs --stream logits summary (STEP0_TOP_ID, STEP0_TOP_BITS, STEP0_FIRST8, GEN_IDS):
+# Note: --dump-logits reports step-0 top logit bits and the first 8 logits (summary check, not full vocab dump).
+./bazel-bin/rattle_llm_cli generate "$CODER_MODEL" --prompt "Hello world" --max-tokens 4 -t 16 --dump-logits 2> /tmp/ram_logits.err >/dev/null
+./bazel-bin/rattle_llm_cli generate "$CODER_MODEL" --prompt "Hello world" --max-tokens 4 -t 16 --stream --dump-logits 2> /tmp/stream_logits.err >/dev/null
+diff -u /tmp/ram_logits.err /tmp/stream_logits.err && echo "RAM vs --stream summary logits & GEN_IDS identical!"
+rm -f /tmp/ram_logits.err /tmp/stream_logits.err
+
+# 4. Measure Peak RSS (inspect vs --stream vs in-RAM) via Python wait4().ru_maxrss:
+python3 - "$CODER_MODEL" << 'PY'
+import os, subprocess, sys
+cli, model = "./bazel-bin/rattle_llm_cli", sys.argv[1]
+for label, args in [
+    ("inspect", [cli, "inspect", model]),
+    ("stream",  [cli, "generate", model, "--prompt", "Hello", "--max-tokens", "4", "-t", "16", "--stream"]),
+    ("in-RAM",  [cli, "generate", model, "--prompt", "Hello", "--max-tokens", "4", "-t", "16"]),
+]:
+    p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _, status, ru = os.wait4(p.pid, 0)
+    assert status == 0, f"{label} failed: {status}"
+    print(f"{label:8s} peak_rss={ru.ru_maxrss / 1024:.2f} MiB")
+PY
 ```

@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- v0.2 Mathematical Specification Extension for rattle-llm
+--
+-- Extends frozen specs/LlmSpec.antt (which remains byte-for-byte unchanged) with:
+--   * K-Quant super-block geometry: Q4_K (GGML type 12) and Q6_K (GGML type 14)
+--   * Generalized Qwen2 / Qwen3 Transformer configuration (decoupled q_dim = n_heads * head_dim
+--     and optional per-head QK-Norm tensors)
+--   * Batched Prefill matrix indexing bounds (t * width + width <= batch_len * width)
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌/◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, true
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+from Rattle.rattle_llm.specs.LlmSpec use
+    GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0,
+    F32_BYTES, F16_BYTES, Q8_0_BLOCK_ELEMS, q8_0_row_bytes,
+    kv_dim, kv_cache_len
+
+-- ============================================================================
+-- 1. K-Quant (Q4_K / Q6_K) Super-Block Geometry Specification
+-- ============================================================================
+
+abbrev pub GGML_TYPE_Q4_K : ℕ
+GGML_TYPE_Q4_K = 12
+
+abbrev pub GGML_TYPE_Q6_K : ℕ
+GGML_TYPE_Q6_K = 14
+
+abbrev pub QK_K : ℕ
+QK_K = 256
+
+abbrev pub Q4_K_BLOCK_BYTES : ℕ
+Q4_K_BLOCK_BYTES = 144
+
+abbrev pub Q6_K_BLOCK_BYTES : ℕ
+Q6_K_BLOCK_BYTES = 210
+
+abbrev pub q4_k_row_bytes : ℕ → ℕ
+q4_k_row_bytes n_cols = (n_cols / QK_K) * Q4_K_BLOCK_BYTES
+
+abbrev pub q4_k_matrix_bytes : ℕ → ℕ → ℕ
+q4_k_matrix_bytes n_rows n_cols = n_rows * q4_k_row_bytes n_cols
+
+abbrev pub q6_k_row_bytes : ℕ → ℕ
+q6_k_row_bytes n_cols = (n_cols / QK_K) * Q6_K_BLOCK_BYTES
+
+abbrev pub q6_k_matrix_bytes : ℕ → ℕ → ℕ
+q6_k_matrix_bytes n_rows n_cols = n_rows * q6_k_row_bytes n_cols
+
+-- Exact tensor payload byte size across all v0.1 + v0.2 supported GGML types:
+-- F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q6_K (14).
+abbrev pub tensor_byte_size_v2 : ℕ → ℕ → Option ℕ
+tensor_byte_size_v2 ggml_type n_elems =
+    cond (eqb ggml_type GGML_TYPE_F32)
+      (Some (n_elems * F32_BYTES))
+      (cond (eqb ggml_type GGML_TYPE_F16)
+        (Some (n_elems * F16_BYTES))
+        (cond (eqb ggml_type GGML_TYPE_Q8_0)
+          (cond (eqb (n_elems % Q8_0_BLOCK_ELEMS) 0)
+            (Some (q8_0_row_bytes n_elems))
+            None)
+          (cond (eqb ggml_type GGML_TYPE_Q4_K)
+            (cond (eqb (n_elems % QK_K) 0)
+              (Some (q4_k_row_bytes n_elems))
+              None)
+            (cond (eqb ggml_type GGML_TYPE_Q6_K)
+              (cond (eqb (n_elems % QK_K) 0)
+                (Some (q6_k_row_bytes n_elems))
+                None)
+              None))))
+
+-- Per-row block-alignment contract for quantized tensors (dim0 must divide block size).
+abbrev pub tensor_row_aligned_v2 : ℕ → ℕ → Bool
+tensor_row_aligned_v2 ggml_type dim0 =
+    cond (eqb ggml_type GGML_TYPE_Q8_0)
+      (eqb (dim0 % Q8_0_BLOCK_ELEMS) 0)
+      (cond (eqb ggml_type GGML_TYPE_Q4_K)
+        (eqb (dim0 % QK_K) 0)
+        (cond (eqb ggml_type GGML_TYPE_Q6_K)
+          (eqb (dim0 % QK_K) 0)
+          true))
+
+-- ============================================================================
+-- 2. Generalized Qwen2 / Qwen3 Configuration (Decoupled q_dim & QK-Norm)
+-- ============================================================================
+
+abbrev pub q_dim_of : ℕ → ℕ → ℕ
+q_dim_of n_heads head_dim = n_heads * head_dim
+
+-- Valid configuration for Qwen2 and Qwen3 models:
+-- Unlike v0.1 Qwen2, Qwen3 allows q_dim = n_heads * head_dim != dim
+-- (e.g., Qwen3-4B: dim=2560, n_heads=32, head_dim=128, q_dim=4096).
+abbrev pub ValidQwenConfig : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidQwenConfig dim q_dim intermediate_size n_layers n_heads n_kv_heads head_dim max_seq_len vocab_size =
+    (0 < dim)
+    × (0 < q_dim)
+    × (0 < intermediate_size)
+    × (0 < n_layers)
+    × (0 < n_heads)
+    × (0 < n_kv_heads)
+    × (0 < head_dim)
+    × (0 < max_seq_len)
+    × (0 < vocab_size)
+    × (q_dim ≡ q_dim_of n_heads head_dim)
+    × (n_heads % n_kv_heads ≡ 0)
+    × (head_dim % 2 ≡ 0)
+
+-- ============================================================================
+-- 3. Batched Prefill Matrix Addressing
+-- ============================================================================
+
+abbrev pub batch_slice_start : ℕ → ℕ → ℕ
+batch_slice_start t width = t * width

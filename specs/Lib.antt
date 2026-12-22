@@ -3,3 +3,5 @@
 -- Root specification module for rattle_llm.
 pub mod LlmSpec
 pub from LlmSpec use *
+pub mod V2Spec
+pub from V2Spec use *

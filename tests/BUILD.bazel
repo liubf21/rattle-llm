@@ -1,4 +1,5 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load(":cli_test.bzl", "cli_py_test")
 
 rattle_library(
     name = "conformance",
@@ -27,4 +28,11 @@ rattle_binary(
         "//:rattle_llm",
         "@rattle//library/std",
     ],
+)
+
+cli_py_test(
+    name = "cli_regression_test",
+    cli = "//:rattle_llm_cli",
+    script = "verify_cli_regressions.py",
+    size = "small",
 )

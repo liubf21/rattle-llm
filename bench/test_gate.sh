@@ -81,15 +81,35 @@ done
 echo "[9/9] Strict fail-closed check: bench/run.sh rejects missing llama_cpp by default"
 FAKE_MODEL="$TMPDIR_GATE/fake.gguf"
 FAKE_CLI="$TMPDIR_GATE/fake_cli"
+BLOCK_DIR="$TMPDIR_GATE/block_llama"
+mkdir -p "$BLOCK_DIR"
 printf 'GGUF' > "$FAKE_MODEL"
 printf '#!/bin/sh\nexit 0\n' > "$FAKE_CLI"
 chmod +x "$FAKE_CLI"
-if PYTHONPATH="$TMPDIR_GATE" CLI="$FAKE_CLI" bash "$RUN_SH" "$FAKE_MODEL" >/dev/null 2>&1; then
-  # Only fail if llama_cpp is NOT installed globally in default python3
-  if ! PYTHONPATH="$TMPDIR_GATE" python3 -c "import llama_cpp" >/dev/null 2>&1; then
-    echo "ERROR: bench/run.sh unexpectedly succeeded without llama_cpp!" >&2
-    exit 1
-  fi
+cat > "$BLOCK_DIR/llama_cpp.py" << 'BLOCK_PY'
+raise ModuleNotFoundError("No module named 'llama_cpp' (deterministically blocked by bench/test_gate.sh)")
+BLOCK_PY
+
+# Fail loudly if we cannot establish an environment where `import llama_cpp` fails.
+if PYTHONPATH="$BLOCK_DIR" PYTHONNOUSERSITE=1 python3 -c "import llama_cpp" >/dev/null 2>&1; then
+  echo "ERROR: [9/9] could not isolate missing llama_cpp environment (test NOT skipped)" >&2
+  exit 1
+fi
+
+set +e
+ERR_OUT="$(
+  unset REQUIRE_LLAMA_CPP ALLOW_MISSING_LLAMA_CPP MODEL OUT_JSON PROMPT GEN_TOKENS
+  PYTHONPATH="$BLOCK_DIR" PYTHONNOUSERSITE=1 CLI="$FAKE_CLI" bash "$RUN_SH" "$FAKE_MODEL" 2>&1
+)"
+RC=$?
+set -e
+if [ "$RC" -ne 2 ]; then
+  echo "ERROR: expected exit code 2 for missing llama_cpp, got $RC: $ERR_OUT" >&2
+  exit 1
+fi
+if ! printf '%s' "$ERR_OUT" | grep -qiE "strict 4-engine benchmark requires|required dependency"; then
+  echo "ERROR: exit 2 did not report strict missing llama_cpp dependency: $ERR_OUT" >&2
+  exit 1
 fi
 
 echo "ALL 9 BENCHMARK GATE REGRESSION TESTS PASSED."

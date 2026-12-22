@@ -1,8 +1,8 @@
 # rattle-llm
 
-A machine-verified **Qwen2.5 CPU inference engine** written in [Rattle](https://rattle-lang.org) 0.2.0 and formally verified in **AnTT** (`#![total]`, zero `unsafe`, zero proof escapes), shipping as a **485.8 KiB (`497,440` bytes) static-PIE x86-64 Linux executable** with zero external runtime dependencies.
+A machine-verified **Qwen2.5 & Qwen3 CPU inference engine** written in [Rattle](https://rattle-lang.org) 0.2.0 and formally verified in **AnTT** (`#![total]` core library, zero `unsafe`, zero proof escapes), shipping as a **633.0 KiB (`648,176` bytes) static-PIE x86-64 Linux executable** with zero external runtime dependencies.
 
-It parses untrusted GGUF v3 model files with overflow-safe budget guards, validates model/tokenizer compatibility fail-closed, embeds a proved byte-level Qwen2 BPE tokenizer, executes Q8_0 / F16 / F32 Qwen2 Transformer layers with AVX2 SIMD and `#![total]` structured multi-threading, and runs real **Qwen2.5-0.5B-Instruct (Q8_0)** inference cross-verified token-for-token against both a native C11 OpenMP baseline and upstream `llama.cpp`.
+It parses untrusted GGUF v3 model files with overflow-safe budget guards (including `O(header)`-RAM `pread64` inspection), validates model/tokenizer compatibility fail-closed, embeds a proved byte-level Qwen2/Qwen3 BPE tokenizer, executes **`Q4_K` / `Q6_K` (`Q4_K_M`) / `Q8_0` / `F16` / `F32`** Qwen2.5 & Qwen3 Transformer layers (including Qwen3 decoupled `q_dim` and per-head `QK-Norm`, as well as non-32-aligned `F32`/`F16` dimensions) with AVX2 SIMD, **Batched Prefill GEMM**, a zero-`unsafe` **persistent spin-barrier worker pool**, fail-closed non-finite logit detection, and parallel / `--stream` `pread64` weight loading.
 
 ---
 
@@ -10,103 +10,82 @@ It parses untrusted GGUF v3 model files with overflow-safe budget guards, valida
 
 We strictly separate machine-checked AnTT theorems from algorithmic design properties, empirical measurements, and tests.
 
-### 1. Machine-Proved in AnTT (`#![total]`, zero `unsafe`, zero `.unproved` / `.axioms`)
-Every core library module under `src/` (except the thin CLI entrypoint `src/main.rt`) is compiled under `#![total]` with all proof obligations discharged against the frozen specification [`specs/LlmSpec.antt`](specs/LlmSpec.antt) (SHA-256 `019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290`):
+### 1. Machine-Proved in AnTT (`#![total]` `rattle_llm` library, zero `unsafe`, zero `.unproved` / `.axioms`)
+Every core library module under `src/` (outside the `#![dialect(Rust)]` CLI and worker-pool shell `src/main.rt` + `src/pool.rt`) is compiled under `#![total]` with all proof obligations discharged against frozen [`specs/LlmSpec.antt`](specs/LlmSpec.antt) (SHA-256 `019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290`, unchanged since v0.1) and [`specs/V2Spec.antt`](specs/V2Spec.antt) (SHA-256 `7f8fa1c1b95275cb7dd66e38944c664cfeb9df155b331d1c8861873853653448`):
 
 - **Safe GGUF v3 Binary Parser (`src/gguf.rt`, `proofs/Gguf.antt`)**:
-  - Rejects malformed, truncated, overflowing, or over-budget files before allocating tensor/KV/string/array structures against frozen spec budgets (`DEFAULT_MAX_TENSORS = 4,096`, `DEFAULT_MAX_KV = 4,096`, `DEFAULT_MAX_STRING_BYTES = 1 MiB` (`1,048,576` bytes), `DEFAULT_MAX_ARRAY_LEN = 1,048,576`, `DEFAULT_MAX_FILE_BYTES = 16 GiB`).
-  - Proves `ValidGgufLayout`, `ValidTensorSpan`, and `check_array_len` / `read_string_span` budget bounds directly against `specs/LlmSpec.antt`: every returned `GgufTensorMeta` has an overflow-free, alignment-checked byte span strictly within `[data_offset, file_len]`.
-- **Quantization & IEEE-754 Float Conversion (`src/quant.rt`, `proofs/Quant.antt`, `src/ops_fast.rt`, `proofs/OpsFast.antt`)**:
-  - `f16_bits_to_f32_bits` is machine-proved identical to `specs.f16_to_f32_bits` across all 65,536 IEEE-754 binary16 bit patterns (normals, subnormals, ±0, ±Inf, NaN).
-  - `build_f16_lut` is machine-proved to have length `65,536` **and** entrywise equality `lut[k] == to_f32(specs.f16_to_f32_bits k)` for every `k < 65,536`.
-  - Proved overflow-free `Q8_0` row/block indexing (`34` bytes per `32`-element block), `F16`/`F32` little-endian slice decoding, and scalar `dot_q8_block_i32_ref` bounded in `[-524,288, +524,288]` (zero `i32` overflow).
-- **Embedded Qwen2 GGUF-BPE Tokenizer (`src/tokenizer.rt`, `proofs/Tokenizer.antt`)**:
-  - Fail-closed validation of `tokenizer.ggml.model == "gpt2"` and `tokenizer.ggml.pre == "qwen2"` before loading vocabulary and merge ranks.
-  - Proves `ValidTokenId(id, vocab_size)` (`id < vocab_size`) for every emitted token, bounded expansion `encode(text).len() <= text.len()`, and panic-free byte decoding.
-- **Qwen2 Model Binding & KV-Cache (`src/model.rt`, `proofs/Model.antt`)**:
-  - Fail-closed validation of `general.architecture == "qwen2"` and `specs.ValidQwen2Config` (`dim = n_heads * head_dim`, `n_kv_heads | n_heads`, `2 | head_dim`, positive dimensions, bounded KV-cache size).
-  - Proves exact tensor shapes, storage types (`F32`/`F16`/`Q8_0`), and file-span bounds for all layer weights/biases and tied/untied output head.
-  - Proves `kv_offset(layer, pos, kv_head, d) < kv_cache_len` (`SpecTheorems.kv_offset_in_bounds`) for every KV-cache read, write, and contiguous head slice.
-- **Transformer Operators, Forward Pass & AVX2/Multi-Threaded Fast Path (`src/ops.rt`, `src/forward.rt`, `src/ops_fast.rt`, `proofs/{Ops,Forward,OpsFast}.antt`)**:
-  - Proves memory/index safety (zero OOB accesses), zero scalar integer overflow/division-by-zero, `argmax < logits.len()`, and `forward_token[_fast] < cfg.vocab_size`.
-  - Proves `#![total]` termination and multi-threaded row-parallel GEMV data-race freedom & deadlock freedom (`std::thread::join` over disjoint `split_at`/`split_at_mut` slices + `exit_limit 0 + depth <= lock_limit`) for `#![total]` library code, conditioned on fair thread scheduling, responsive Linux runtime syscalls, and sufficient OS resources (see [`THREAT_MODEL.md`](THREAT_MODEL.md)).
-  - Zero-precondition `inspect_model_bytes` and `Qwen2Engine` encapsulate all cross-structure invariants for safe callers.
+  - Validates resource budgets before allocating the corresponding tensor/KV/string/array structures against frozen spec budgets (`DEFAULT_MAX_TENSORS = 4,096`, `DEFAULT_MAX_KV = 4,096`, `DEFAULT_MAX_STRING_BYTES = 1 MiB`, `DEFAULT_MAX_ARRAY_LEN = 1,048,576`, `DEFAULT_MAX_FILE_BYTES = 16 GiB`).
+  - Supports both full-file `parse_gguf` and header-prefix `parse_gguf_header(header, total_file_len)`, proving `ValidGgufLayout`, `ValidTensorSpan`, and per-row quantized block alignment (`specs.tensor_row_aligned_v2`) across all 5 storage types (`F32`, `F16`, `Q8_0`, `Q4_K`, `Q6_K`).
+- **Quantization & IEEE-754 Float Conversion (`src/quant.rt`, `src/quant_k.rt`, `proofs/Quant.antt`, `proofs/OpsFast.antt`)**:
+  - `f16_bits_to_f32_bits` is machine-proved identical to `specs.f16_to_f32_bits` across all 65,536 IEEE-754 binary16 bit patterns; `build_f16_lut` is machine-proved to have length `65,536` and entrywise equality `lut[k] == to_f32(specs.f16_to_f32_bits k)`.
+  - Proved overflow-free indexing, bounds safety, and `specs.batch_slice_start` addressing for `Q8_0` (34 B / 32 elems), `Q4_K` (144 B / 256 elems), `Q6_K` (210 B / 256 elems), `F16`, and `F32`, including single-token row-range kernels and Batched Prefill GEMM kernels (`q4_k_batch_rows_q8`, `q6_k_batch_rows_q8`, `q8_0_batch_rows_q8`, `f16_batch_rows`, `f32_batch_rows`).
+- **Embedded Qwen2/Qwen3 GGUF-BPE Tokenizer (`src/tokenizer.rt`, `proofs/Tokenizer.antt`)**:
+  - Fail-closed validation of `tokenizer.ggml.model == "gpt2"` and `tokenizer.ggml.pre == "qwen2"`, proved `ValidTokenId(id, vocab_size)` (`id < vocab_size`), bounded expansion `encode(text).len() <= text.len()`, and panic-free byte decoding.
+- **Qwen2.5 & Qwen3 Model Binding, QK-Norm & KV-Cache (`src/model.rt`, `proofs/Model.antt`)**:
+  - Fail-closed validation of `general.architecture` (`"qwen2"` or `"qwen3"`), explicit `key_length`/`value_length` positivity and equality checks (distinguishing absent metadata from explicit `0`), `specs.ValidQwenConfig` supporting decoupled `q_dim = n_heads * head_dim != dim` (verified on synthetic decoupled Qwen3 fixtures; real Qwen3-4B weights are not part of the tested benchmark set), mandatory per-head `attn_q_norm` / `attn_k_norm` on Qwen3, tied or untied `output.weight`, and `kv_offset(layer, pos, kv_head, d) < kv_cache_len`.
+- **Transformer Operators & Fast Path (`src/ops.rt`, `src/forward.rt`, `src/ops_fast.rt`)**:
+  - Proves zero out-of-bounds accesses, zero scalar integer overflow/division-by-zero, `argmax < logits.len()` and `argmax_finite` (`Some(idx) => idx < logits.len()`) index-bounds safety, and `#![total]` termination for all library kernels.
 
-### 2. Algorithmic Design & Measured Properties (Not Machine-Proved in AnTT)
-- **SIMD integer exactness & non-wraparound (`dot_q8_block_i16_simd`)**: Rattle 0.2.0's `Simd` integer operations use wrapping semantics, so AnTT proves memory safety, zero-OOB, and termination of `dot_q8_block_i16_simd`, not arithmetic equivalence to `dot_q8_block_i32_ref`. Overflow-freedom and exactness for all valid `(w_q: &[u8], x_q: &[i8])` inputs follow from **algorithmic range design** (each `i8 × i8` product lies in `[-16,256, +16,384]`, strictly within `i16`, and products are widened to `i32` before any addition) and are **verified by conformance tests** (including the extreme all-`-128 × -128 = +524,288` case).
-- **Floating-point numerical closeness & multi-thread repeatability**: Numerical closeness across `rattle_llm_fast` (Q8_0×Q8_0), `rattle_llm_ref` (Q8_0×F32), native C11, and `llama.cpp` is empirically cross-verified (reassociated IEEE-754 reductions and activation quantization introduce small finite rounding differences). On the tested benchmark prompts and synthetic matvec tests, `rattle_llm_fast` produces identical greedy token sequences and identical printed step-0 top logits across `t=1, 8, 16` threads; this is an empirical property of the tested inputs rather than a machine-proved universal bit-equality theorem for all logits on arbitrary inputs.
-- **Inference throughput, SIMD instruction selection, and thread scaling** are empirical measurements, not formal complexity proofs.
-- **OS resource exhaustion** (stack overflow, heap OOM, or `clone()`/`mmap` failure under tight `RLIMIT_AS`/`RLIMIT_NPROC`) is outside `#![total]` proofs (see [`THREAT_MODEL.md`](THREAT_MODEL.md)).
-
-### 3. Tested (`#![dialect(Rust)]`, Outside `#![total]` Proof Boundary)
-- Thin static-PIE CLI wrapper (`src/main.rt`, zero `unsafe`, delegates all parsing/validation/inference to `#![total]` `rattle_llm`).
-- Conformance test suite (`tests/src/lib.rt`: GGUF independent literal budgets, fail-closed model/tokenizer compatibility, quantization, tokenizer, M2 reference ops, M3 SIMD `-128 × -128` exactness, f16 LUT checks, and multi-thread matvec repeatability).
-- End-to-end real-model verification (`tests/verify_m1_real.py`, `tests/verify_m2_ref.py`) and fail-closed benchmark suite (`bench/`).
+### 2. Designed & Tested Execution Shell (Not Claimed as AnTT-Proved Arithmetic/Runtime Theorems)
+- **Fail-Closed Non-Finite Logits Semantics**: AnTT proves index-bounds safety and termination for `argmax_finite`, while IEEE-754 `NaN`/`±Inf` rejection semantics and deterministic lowest-index tie-breaking (unified across `--ref`, single-threaded, partitioned multi-threaded, `--dump-logits`, and `--stream` paths) are enforced by implementation and verified by conformance and CLI regression tests.
+- **AVX2 SIMD Integer Arithmetic Exactness**: `Q8_0` (`i8 × i8 → i16 → i32`), `Q4_K` (`u4 × i8 → i16 → i32` via native AVX2 `vpsraw`), and `Q6_K` (`i6 × i8 → i16 → i32`) keep all products strictly inside `i16` before widening to `i32` with zero wraparound, verified by conformance tests and real-model cross-checks.
+- **CLI, Persistent Spin-Barrier Thread Pool & `pread64` Loader (`src/main.rt`, `src/pool.rt`, `#![dialect(Rust)]`, zero `unsafe`)**:
+  - Machine proofs cover the `#![total]` core library kernels and their contracts; CLI orchestration, cross-thread dispatch, `pread64` I/O, outer batched-prefill buffer slicing, and partitioned argmax reduction form a tested trusted execution shell.
+  - Spawns `threads - 1` OS workers once per run via `std::thread::scope` and dispatches row ranges into the `#![total]` library kernels using an atomic `epoch`/`done` spin-barrier with yield fallback (consistent non-finite logit rejection across `-t 1`, multi-threaded argmax, `--dump-logits`, `--stream`, and `--ref`).
+  - Because Rattle 0.2.0 `os::linux` does not expose the `mmap(2)` syscall (per Rattle `docs/REFERENCE.md`), `rattle_llm_cli` uses zero-`unsafe` `FileExt::read_exact_at` (`pread64`) for: (a) `O(header)`-RAM `inspect`, (b) single-allocation parallel `pread64` loading (eliminating `fs::read` 2× realloc peaks), and (c) `--stream` on-demand tensor streaming with memory complexity `O(max_tensor_bytes + KV_cache + batch_scratch + tokenizer_state)`.
 
 ---
 
-## Real Qwen2.5-0.5B-Instruct Output & Benchmarks
+## Real-Model Benchmarks & Cross-Verification (Intel Xeon Platinum 8582C, Linux x86-64)
 
-Tested on official **`Qwen2.5-0.5B-Instruct-Q8_0`** (`qwen2.5-0.5b-instruct-q8_0.gguf`, `675,710,816` bytes, 24 layers, `dim=896`, `inter=4864`, 14 Q heads / 2 KV heads, `vocab=151,936`, SHA-256 `ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e`) on Intel Xeon Platinum 8582C (x86-64, 64 vCPU, Linux):
+### 1. Strict Four-Engine Benchmark: `Qwen2.5-0.5B-Instruct-Q8_0` (41 prompt / 16 gen tokens, 16/16 exact greedy match across all 10 rows)
 
-### Qualitative ChatML Output (`rattle_llm_cli generate --chat`)
-- **English** (`"What is 2+2? Answer in one sentence."`):
-  > `2+2 equals 4.`
-  (7/7 greedy token match with M2 reference, NumPy reference, native C11, and `llama.cpp`.)
-- **Chinese** (`"用一句话介绍什么是形式化验证。"`):
-  > Reference (`--ref`): `形式化验证是一种通过数学和逻辑方法来验证软件或系统功能和性能的验证方法。` (21/21 exact match with NumPy reference, max step-0 logit diff `6.10e-06`)
-  > Fast (`Q8_0×Q8_0`): `形式化验证是一种基于数学和逻辑的验证方法，用于验证软件或系统的设计、实现和运行是否符合预期的规范和标准。`
-
-### Apples-to-Apples Benchmark (`bench/run.sh --require-llama-cpp`, 41 prompt tokens, 16 generated tokens)
-
-| Engine | Threads | Prefill (tok/s) | Decode (tok/s) | Binary / Lib Size | Step-0 Top (ID / Logit) | Greedy Token Match |
+| Engine | Threads | Prefill (tok/s) | Decode (tok/s) | Binary / Lib Size | Step-0 Top (ID / Logit) | Greedy Match |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
-| `rattle_llm_ref` (M2 scalar `#![total]`) | 1 | 5.31 | 3.90 | **485.8 KiB** (static-PIE) | `17` (24.6081) | 16/16 (reference) |
-| `rattle_llm_fast` (AVX2 `#![total]`) | 1 | **16.53** | **12.18** | **485.8 KiB** (static-PIE) | `17` (24.3617) | **16/16 exact** |
-| `rattle_llm_fast` (AVX2 + `thread::join`) | 8 | 16.68 | 15.60 | **485.8 KiB** (static-PIE) | `17` (24.3617) | **16/16 exact** |
-| `rattle_llm_fast` (AVX2 + `thread::join`) | 16 | **20.75** | **18.54** | **485.8 KiB** (static-PIE) | `17` (24.3617) | **16/16 exact** |
-| `c_q8` (`gcc -O3 -march=native -fopenmp`) | 1 | 15.15 | 11.40 | 37.6 KiB (+glibc/libgomp) | `17` (24.5639) | **16/16 exact** |
-| `c_q8` (`gcc -O3 -march=native -fopenmp`) | 8 | 90.03 | 69.05 | 37.6 KiB (+glibc/libgomp) | `17` (24.5639) | **16/16 exact** |
-| `c_q8` (`gcc -O3 -march=native -fopenmp`) | 16 | 145.27 | 108.13 | 37.6 KiB (+glibc/libgomp) | `17` (24.5639) | **16/16 exact** |
-| `llama_cpp` (`0.3.16`, `-DGGML_NATIVE=ON`) | 1 | 307.61 | 36.28 | 4,603.8 KiB (shared libs) | `17` (24.5261) | **16/16 exact** |
-| `llama_cpp` (`0.3.16`, `-DGGML_NATIVE=ON`) | 8 | 926.75 | 129.52 | 4,603.8 KiB (shared libs) | `17` (24.5261) | **16/16 exact** |
-| `llama_cpp` (`0.3.16`, `-DGGML_NATIVE=ON`) | 16 | 1,193.83 | 240.44 | 4,603.8 KiB (shared libs) | `17` (24.5261) | **16/16 exact** |
+| `rattle_llm_ref` (`#![total]` scalar) | 1 | 4.53 | 3.32 | **633.0 KiB** (static-PIE) | `17` (24.6081) | 16/16 (ref) |
+| `rattle_llm_fast` (v0.2 pool + batched) | 1 | **20.20** | **12.00** | **633.0 KiB** (static-PIE) | `17` (24.3617) | **16/16 exact** |
+| `rattle_llm_fast` (v0.2 pool + batched) | 8 | **127.70** | **80.22** | **633.0 KiB** (static-PIE) | `17` (24.3617) | **16/16 exact** |
+| `rattle_llm_fast` (v0.2 pool + batched) | 16 | **214.82** | **125.37** | **633.0 KiB** (static-PIE) | `17` (24.3617) | **16/16 exact** |
+| `c_q8` (`gcc -O3 -march=native -fopenmp`) | 1 / 8 / 16 | 15.60 / 90.29 / 136.74 | 11.42 / 65.31 / 103.27 | 37.6 KiB (+glibc/libgomp) | `17` (24.5639) | **16/16 exact** |
+| `llama_cpp` (`0.3.16`, `-DGGML_NATIVE=ON`) | 1 / 8 / 16 | 337.93 / 1031.24 / 1232.09 | 36.24 / 198.81 / 237.20 | 4,603.8 KiB (shared libs) | `17` (24.5261) | **16/16 exact** |
 
-**Key Engineering Takeaways (Honest Analysis):**
-1. **Single-thread win over `-O3 -march=native` C**: On 1 core, `rattle_llm_fast` (**16.53 / 12.18 tok/s**) beats our native C11 baseline (**15.15 / 11.40 tok/s**) by **+9.1% prefill / +6.8% decode** and is **3.1× faster** than M2 scalar, using proof-erased bounds checks, overflow-free `i8 × i8 → i16 → i32` AVX2 SIMD dot products, and the machine-proved 65,536-entry `f16` LUT.
-2. **Why multi-thread scaling saturates around ~18.5 tok/s vs. OpenMP / `llama.cpp`**: To keep the entire inference kernel **100% `#![total]`** with machine-proved deadlock-freedom and termination, `rattle-llm` uses Rattle's total structured `std::thread::join` rather than a persistent partial worker thread pool. Spawning/joining OS threads per GEMV amortizes on the `151,936 × 896` LM head, but pays Linux `clone()`/`munmap()` latency on smaller 0.65 ms FFN projections where OpenMP and `llama.cpp` reuse persistent spin/futex workers.
-3. **Why `llama.cpp` prefill & decode are faster**: `llama.cpp` batches all 41 prompt tokens into a single GEMM (instead of sequential GEMV) and dispatches hand-written AVX-512 VNNI (`vpdpbusd`) assembly on Xeon 8582C, whereas Rattle 0.2.0 targets portable `x86-64-v3` (AVX2 + FMA).
-4. **Compact static-PIE deployment**: `rattle_llm_cli` is **485.8 KiB (`497,440` bytes)** statically linked (zero `libc`/`libstdc++`/`libgomp` runtime dependencies) vs. **4.5 MiB** of shared libraries for `llama.cpp`. On the benchmarked prompt and tested matvec workloads, `rattle_llm_fast` produces identical greedy outputs and matching printed step-0 top logits across `t=1, 8, 16`.
+Compared to v0.1 (`20.96` prefill / `22.49` decode at 16T), v0.2 achieves ~10× faster prefill and ~5.5× faster decode, outperforming our `-O3 -march=native -fopenmp` C11 baseline at 1, 8, and 16 threads on both prefill and decode, and reaching roughly half to two-thirds of AVX-512 VNNI `llama.cpp` 16T decode depending on host load (`llama.cpp` throughput varies noticeably across runs, so single-run ratios are illustrative measurements rather than fixed guarantees).
+
+### 2. Real `Q4_K_M` Models: `Qwen3-1.7B` & `Qwen2.5-Coder-3B-Instruct`
+
+| Model | Arch / Features | Threads | Prefill (tok/s) | Decode (tok/s) | Cross-Verification |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`Qwen3-1.7B-Q4_K_M`** (1.1 GB) | `qwen3`, 28L, `QK-Norm`, `Q4_K`+`Q6_K` | 1 / 8 / **16** | 4.24 / 28.80 / **50.82** | 3.01 / 21.49 / **37.44** | 32/32 exact across `t=1/8/16`, `--no-batch-prefill`, `--stream`; 4/4 match vs `--ref` |
+| **`Qwen2.5-Coder-3B-Instruct-Q4_K_M`** (2.1 GB) | `qwen2`, 36L, untied `output`, `Q4_K`+`Q6_K` | 1 / 8 / **16** | 2.22 / 15.76 / **29.51** | 1.81 / 12.86 / **23.46** | **32/32 exact greedy token match vs `llama.cpp 0.3.16`** |
+
+### 3. `pread64` Peak Memory Footprint (`Qwen2.5-Coder-3B-Instruct-Q4_K_M`, 2,104,932,800 bytes)
+
+| Mode | Wall Time | Peak RSS | Memory Complexity / Notes |
+| --- | ---: | ---: | --- |
+| `inspect` (header-only `pread64`) | **0.056 s** | **37.0 MiB** | `O(header_bytes)` RAM; reads header prefix only |
+| `generate --stream` (on-demand `pread64`, 16T) | 1.525 s | **317.6 MiB** | `O(max_tensor_bytes + KV_cache + batch_scratch + tokenizer_state)` (~6.5× less peak RSS than in-RAM on Coder-3B) |
+| `generate` in-RAM (parallel single-alloc `pread64`, 16T) | **0.611 s** | 2,067.4 MiB | `O(file_bytes + KV_cache + batch_scratch + tokenizer_state)`; no 2× `fs::read` reallocation spike |
 
 ---
 
-## CLI Usage
+## Quick Start
 
 ```bash
-# 1. Inspect and validate a GGUF model (exits non-zero on malformed/over-budget/incompatible files)
-./bazel-bin/rattle_llm_cli inspect /path/to/qwen2.5-0.5b-instruct-q8_0.gguf
+bazel build //...
+bazel test //... --nocache_test_results --test_output=all
 
-# 2. Run Qwen2.5 ChatML generation (fast AVX2 + multi-thread path)
-./bazel-bin/rattle_llm_cli generate /path/to/qwen2.5-0.5b-instruct-q8_0.gguf \
-  --prompt "What is 2+2? Answer in one sentence." --chat --max-tokens 32 --threads 16
+# Instant O(header)-RAM GGUF inspection
+./bazel-bin/rattle_llm_cli inspect Qwen3-1.7B-Q4_K_M.gguf
 
-# 3. Run M2 scalar reference forward pass for differential verification
-./bazel-bin/rattle_llm_cli generate /path/to/qwen2.5-0.5b-instruct-q8_0.gguf \
-  --prompt "What is 2+2? Answer in one sentence." --chat --max-tokens 32 --ref --dump-logits
+# Fast Qwen3-1.7B Q4_K_M generation (16 threads, persistent pool + batched prefill)
+./bazel-bin/rattle_llm_cli generate Qwen3-1.7B-Q4_K_M.gguf \
+  --prompt "Write a concise Python function to check if a number is prime." \
+  --chat --no-think --max-tokens 64 --threads 16
 
-# 4. Run built-in prefill/decode benchmark
-./bazel-bin/rattle_llm_cli bench /path/to/qwen2.5-0.5b-instruct-q8_0.gguf \
-  --prompt-tokens 32 --gen-tokens 32 --threads 16
+# Low-memory on-demand pread64 streaming mode: O(max_tensor_bytes + KV_cache + batch_scratch + tokenizer_state)
+./bazel-bin/rattle_llm_cli generate qwen2.5-coder-3b-instruct-q4_k_m.gguf \
+  --prompt "Write a concise Python function to check if a number is prime." \
+  --chat --max-tokens 64 --threads 16 --stream
 ```
 
----
-
-## Trusted Computing Base (TCB) & Security
-
-See [`THREAT_MODEL.md`](THREAT_MODEL.md) for the full adversary model, Rattle 0.2.0-aligned TCB inventory (AnTT kernel/elaborator/cache, front end, semantic definitions & stdlib contracts, x86-64-v3/Linux machine model, driver, Rattle's own x86-64-v3 bootstrap — **not LLVM**, and Bazel build caches; excluding the borrow checker and proof generator), resource-exhaustion caveats, and adversarial GGUF bomb mitigation (`320 MiB RLIMIT_AS`).
-
-See [`REPRODUCE.md`](REPRODUCE.md) for step-by-step build, proof-check, model download, and strict 4-engine benchmark reproduction instructions.
-
-## License
-
-Apache-2.0 — see [`LICENSE`](LICENSE).
+See [`THREAT_MODEL.md`](THREAT_MODEL.md) for the exact TCB & verification scope, and [`REPRODUCE.md`](REPRODUCE.md) for full benchmark & test reproduction instructions.

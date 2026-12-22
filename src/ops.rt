@@ -20,7 +20,8 @@ use crate::quant::{
     dequantize_q8_0_row, q8_0_matvec_ref, read_f16_le_at, read_f16_slice_into, read_f32_le_at,
     read_f32_slice_into,
 };
-use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+use crate::quant_k::{dequantize_q4_k_row, dequantize_q6_k_row, q4_k_matvec_ref, q6_k_matvec_ref};
+use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
 
 #[inline]
 fn usize_to_mn32(v: usize) -> MaybeNan<f32> {
@@ -347,6 +348,10 @@ pub fn matmul_tensor_ref(data: &[u8], tr: TensorRef, x: &[f32], out: &mut [f32])
     let bytes = &data[tr.abs_offset..(tr.abs_offset + tr.byte_len)];
     if tr.ggml_type == GGML_TYPE_Q8_0 {
         matmul_q8_0_ref(bytes, tr.n_rows, tr.n_cols, x, out);
+    } else if tr.ggml_type == GGML_TYPE_Q4_K {
+        q4_k_matvec_ref(bytes, tr.n_rows, tr.n_cols, x, out);
+    } else if tr.ggml_type == GGML_TYPE_Q6_K {
+        q6_k_matvec_ref(bytes, tr.n_rows, tr.n_cols, x, out);
     } else if tr.ggml_type == GGML_TYPE_F16 {
         matmul_f16_ref(bytes, tr.n_rows, tr.n_cols, x, out);
     } else {
@@ -368,8 +373,12 @@ pub fn read_1d_tensor_into(data: &[u8], tr: TensorRef, out: &mut [f32])
         read_f32_slice_into(bytes, out);
     } else if tr.ggml_type == GGML_TYPE_F16 {
         read_f16_slice_into(bytes, out);
-    } else {
+    } else if tr.ggml_type == GGML_TYPE_Q8_0 {
         dequantize_q8_0_row(bytes, out);
+    } else if tr.ggml_type == GGML_TYPE_Q4_K {
+        dequantize_q4_k_row(bytes, out);
+    } else {
+        dequantize_q6_k_row(bytes, out);
     }
 }
 
@@ -401,6 +410,14 @@ pub fn load_embedding_row(data: &[u8], embd: TensorRef, token: usize, out: &mut 
         let row_bytes = (embd.n_cols / 32) * 34;
         let start = token * row_bytes;
         dequantize_q8_0_row(&bytes[start..(start + row_bytes)], out);
+    } else if embd.ggml_type == GGML_TYPE_Q4_K {
+        let row_bytes = (embd.n_cols / 256) * 144;
+        let start = token * row_bytes;
+        dequantize_q4_k_row(&bytes[start..(start + row_bytes)], out);
+    } else if embd.ggml_type == GGML_TYPE_Q6_K {
+        let row_bytes = (embd.n_cols / 256) * 210;
+        let start = token * row_bytes;
+        dequantize_q6_k_row(&bytes[start..(start + row_bytes)], out);
     } else if embd.ggml_type == GGML_TYPE_F16 {
         let row_bytes = embd.n_cols * 2;
         let start = token * row_bytes;
@@ -410,6 +427,12 @@ pub fn load_embedding_row(data: &[u8], embd: TensorRef, token: usize, out: &mut 
         let start = token * row_bytes;
         read_f32_slice_into(&bytes[start..(start + row_bytes)], out);
     }
+}
+
+/// Returns `true` iff `v` is a finite IEEE-754 binary32 number (neither NaN nor ±Inf).
+pub fn is_finite_f32(v: f32) -> bool {
+    let bits = v.to_bits();
+    (bits & 0x7f80_0000u32) != 0x7f80_0000u32
 }
 
 /// Greedy argmax over a non-empty `f32` slice, machine-proved `result < logits.len()`.
@@ -430,4 +453,80 @@ pub fn argmax(logits: &[f32]) -> usize
         i += 1;
     }
     best_idx
+}
+
+/// Fail-closed greedy argmax over an `f32` slice: rejects empty slices or any non-finite
+/// (NaN / ±Inf) logit, guaranteeing identical semantics across single-threaded,
+/// partitioned multi-threaded, and `--dump-logits` execution paths.
+pub fn argmax_finite(logits: &[f32]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx < length logits.now
+          | None ↦ Unit
+        ]
+    }
+{
+    let n = logits.len();
+    if n == 0 {
+        return None;
+    }
+    let first = logits[0];
+    if !is_finite_f32(first) {
+        return None;
+    }
+    let mut best_idx: usize = 0;
+    let mut best_val = first;
+    let mut i: usize = 1;
+    'argmax_finite_loop: while i < n {
+        let v = logits[i];
+        if !is_finite_f32(v) {
+            return None;
+        }
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+        i += 1;
+    }
+    Some(best_idx)
+}
+
+/// Per-head RMSNorm in place (Qwen3 QK-Norm): applies `rmsnorm` to each of `n_heads`
+/// contiguous slices of length `head_dim` in `v` using shared `weight[head_dim]`.
+pub fn rmsnorm_heads_in_place(
+    v: &mut [f32],
+    weight: &[f32],
+    n_heads: usize,
+    head_dim: usize,
+    eps: f32,
+)
+    requires {
+        (0 < head_dim)
+        × (length weight.now ≡ head_dim)
+        × (length v.old ≡ n_heads * head_dim)
+    }
+    ensures { length v.new ≡ length v.old }
+{
+    let mut h: usize = 0;
+    'qk_norm_head: while h < n_heads {
+        let base = h * head_dim;
+        let mut ss = MaybeNan::<f32>::new(0.0f32);
+        let mut d: usize = 0;
+        'qk_norm_ss: while d < head_dim {
+            let x = MaybeNan::<f32>::new(v[base + d]);
+            ss = ss + x * x;
+            d += 1;
+        }
+        let mean = ss / usize_to_mn32(head_dim);
+        let denom = (mean + MaybeNan::<f32>::new(eps)).sqrt();
+        let inv = MaybeNan::<f32>::new(1.0f32) / denom;
+        let mut d2: usize = 0;
+        'qk_norm_scale: while d2 < head_dim {
+            let x = MaybeNan::<f32>::new(v[base + d2]);
+            let w = MaybeNan::<f32>::new(weight[d2]);
+            v[base + d2] = to_f32(x * inv * w);
+            d2 += 1;
+        }
+        h += 1;
+    }
 }

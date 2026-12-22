@@ -9,7 +9,7 @@
 use crate::model::{KvCache, Qwen2Config, Qwen2Weights};
 use crate::ops::{
     add_1d_bias_in_place, argmax, gqa_attention, load_embedding_row, matmul_tensor_ref,
-    read_1d_tensor_into, rmsnorm, rope_neox, swiglu_in_place, vec_add_in_place,
+    read_1d_tensor_into, rmsnorm, rmsnorm_heads_in_place, rope_neox, swiglu_in_place, vec_add_in_place,
 };
 
 fn zero_vec(len: usize) -> Vec<f32>
@@ -27,6 +27,8 @@ fn zero_vec(len: usize) -> Vec<f32>
 #[derive(Drop)]
 pub struct ScratchBuffers {
     pub dim: usize,
+    pub q_dim: usize,
+    pub head_dim: usize,
     pub kv_dim: usize,
     pub intermediate_size: usize,
     pub max_seq_len: usize,
@@ -35,8 +37,11 @@ pub struct ScratchBuffers {
     pub xb: Vec<f32>,
     pub xb2: Vec<f32>,
     pub norm_buf: Vec<f32>,
+    pub q_bias_buf: Vec<f32>,
+    pub head_norm_buf: Vec<f32>,
     pub kv_bias_buf: Vec<f32>,
     pub q: Vec<f32>,
+    pub att_out: Vec<f32>,
     pub k: Vec<f32>,
     pub v: Vec<f32>,
     pub hb: Vec<f32>,
@@ -48,8 +53,11 @@ pub struct ScratchBuffers {
         × (length xb ≡ dim)
         × (length xb2 ≡ dim)
         × (length norm_buf ≡ dim)
+        × (length q_bias_buf ≡ q_dim)
+        × (length head_norm_buf ≡ head_dim)
         × (length kv_bias_buf ≡ kv_dim)
-        × (length q ≡ dim)
+        × (length q ≡ q_dim)
+        × (length att_out ≡ q_dim)
         × (length k ≡ kv_dim)
         × (length v ≡ kv_dim)
         × (length hb ≡ intermediate_size)
@@ -63,6 +71,8 @@ impl ScratchBuffers {
     pub fn new(cfg: &Qwen2Config) -> ScratchBuffers
         ensures {
             (result.dim ≡ cfg.now.dim)
+            × (result.q_dim ≡ cfg.now.q_dim)
+            × (result.head_dim ≡ cfg.now.head_dim)
             × (result.kv_dim ≡ cfg.now.kv_dim)
             × (result.intermediate_size ≡ cfg.now.intermediate_size)
             × (result.max_seq_len ≡ cfg.now.max_seq_len)
@@ -71,6 +81,8 @@ impl ScratchBuffers {
     {
         ScratchBuffers {
             dim: cfg.dim,
+            q_dim: cfg.q_dim,
+            head_dim: cfg.head_dim,
             kv_dim: cfg.kv_dim,
             intermediate_size: cfg.intermediate_size,
             max_seq_len: cfg.max_seq_len,
@@ -79,8 +91,11 @@ impl ScratchBuffers {
             xb: zero_vec(cfg.dim),
             xb2: zero_vec(cfg.dim),
             norm_buf: zero_vec(cfg.dim),
+            q_bias_buf: zero_vec(cfg.q_dim),
+            head_norm_buf: zero_vec(cfg.head_dim),
             kv_bias_buf: zero_vec(cfg.kv_dim),
-            q: zero_vec(cfg.dim),
+            q: zero_vec(cfg.q_dim),
+            att_out: zero_vec(cfg.q_dim),
             k: zero_vec(cfg.kv_dim),
             v: zero_vec(cfg.kv_dim),
             hb: zero_vec(cfg.intermediate_size),
@@ -105,6 +120,8 @@ pub fn forward_layers(
     requires {
         (length data.now ≡ weights.now.file_len)
         × (weights.now.dim ≡ cfg.now.dim)
+        × (weights.now.q_dim ≡ cfg.now.q_dim)
+        × (weights.now.head_dim ≡ cfg.now.head_dim)
         × (weights.now.intermediate_size ≡ cfg.now.intermediate_size)
         × (weights.now.kv_dim ≡ cfg.now.kv_dim)
         × (weights.now.vocab_size ≡ cfg.now.vocab_size)
@@ -114,6 +131,8 @@ pub fn forward_layers(
         × (kv.old.n_kv_heads ≡ cfg.now.n_kv_heads)
         × (kv.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.dim ≡ cfg.now.dim)
+        × (scratch.old.q_dim ≡ cfg.now.q_dim)
+        × (scratch.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.kv_dim ≡ cfg.now.kv_dim)
         × (scratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (scratch.old.max_seq_len ≡ cfg.now.max_seq_len)
@@ -127,6 +146,8 @@ pub fn forward_layers(
         × (kv.new.n_kv_heads ≡ kv.old.n_kv_heads)
         × (kv.new.head_dim ≡ kv.old.head_dim)
         × (scratch.new.dim ≡ scratch.old.dim)
+        × (scratch.new.q_dim ≡ scratch.old.q_dim)
+        × (scratch.new.head_dim ≡ scratch.old.head_dim)
         × (scratch.new.kv_dim ≡ scratch.old.kv_dim)
         × (scratch.new.intermediate_size ≡ scratch.old.intermediate_size)
         × (scratch.new.max_seq_len ≡ scratch.old.max_seq_len)
@@ -151,7 +172,7 @@ pub fn forward_layers(
         // 2. Q, K, V projections + Qwen2 Q/K/V biases
         matmul_tensor_ref(data, lw.attn_q, scratch.xb.as_slice(), scratch.q.as_mut_slice());
         if let Some(qb) = lw.attn_q_bias {
-            add_1d_bias_in_place(data, qb, scratch.q.as_mut_slice(), scratch.norm_buf.as_mut_slice());
+            add_1d_bias_in_place(data, qb, scratch.q.as_mut_slice(), scratch.q_bias_buf.as_mut_slice());
         }
         matmul_tensor_ref(data, lw.attn_k, scratch.xb.as_slice(), scratch.k.as_mut_slice());
         if let Some(kb) = lw.attn_k_bias {
@@ -162,7 +183,29 @@ pub fn forward_layers(
             add_1d_bias_in_place(data, vb, scratch.v.as_mut_slice(), scratch.kv_bias_buf.as_mut_slice());
         }
 
-        // 3. Qwen2 NeoX half-split RoPE on Q and K
+        // 2b. Optional per-head QK-Norm (Qwen3) before RoPE
+        if let Some(qn) = lw.attn_q_norm {
+            read_1d_tensor_into(data, qn, scratch.head_norm_buf.as_mut_slice());
+            rmsnorm_heads_in_place(
+                scratch.q.as_mut_slice(),
+                scratch.head_norm_buf.as_slice(),
+                cfg.n_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+            );
+        }
+        if let Some(kn) = lw.attn_k_norm {
+            read_1d_tensor_into(data, kn, scratch.head_norm_buf.as_mut_slice());
+            rmsnorm_heads_in_place(
+                scratch.k.as_mut_slice(),
+                scratch.head_norm_buf.as_slice(),
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+            );
+        }
+
+        // 3. Qwen2/Qwen3 NeoX half-split RoPE on Q and K
         rope_neox(scratch.q.as_mut_slice(), cfg.n_heads, cfg.head_dim, pos, cfg.rope_theta);
         rope_neox(scratch.k.as_mut_slice(), cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta);
 
@@ -181,7 +224,7 @@ pub fn forward_layers(
 
         // 5. Grouped-Query Attention + output projection + residual
         gqa_attention(
-            scratch.xb.as_mut_slice(),
+            scratch.att_out.as_mut_slice(),
             scratch.att.as_mut_slice(),
             scratch.q.as_slice(),
             kv,
@@ -191,7 +234,7 @@ pub fn forward_layers(
             cfg.n_kv_heads,
             cfg.head_dim,
         );
-        matmul_tensor_ref(data, lw.attn_output, scratch.xb.as_slice(), scratch.xb2.as_mut_slice());
+        matmul_tensor_ref(data, lw.attn_output, scratch.att_out.as_slice(), scratch.xb2.as_mut_slice());
         vec_add_in_place(scratch.x.as_mut_slice(), scratch.xb2.as_slice());
 
         // 6. FFN RMSNorm + SwiGLU MLP + residual
@@ -226,6 +269,8 @@ pub fn forward_token(
     requires {
         (length data.now ≡ weights.now.file_len)
         × (weights.now.dim ≡ cfg.now.dim)
+        × (weights.now.q_dim ≡ cfg.now.q_dim)
+        × (weights.now.head_dim ≡ cfg.now.head_dim)
         × (weights.now.intermediate_size ≡ cfg.now.intermediate_size)
         × (weights.now.kv_dim ≡ cfg.now.kv_dim)
         × (weights.now.vocab_size ≡ cfg.now.vocab_size)
@@ -235,6 +280,8 @@ pub fn forward_token(
         × (kv.old.n_kv_heads ≡ cfg.now.n_kv_heads)
         × (kv.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.dim ≡ cfg.now.dim)
+        × (scratch.old.q_dim ≡ cfg.now.q_dim)
+        × (scratch.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.kv_dim ≡ cfg.now.kv_dim)
         × (scratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (scratch.old.max_seq_len ≡ cfg.now.max_seq_len)
@@ -250,6 +297,8 @@ pub fn forward_token(
         × (kv.new.n_kv_heads ≡ kv.old.n_kv_heads)
         × (kv.new.head_dim ≡ kv.old.head_dim)
         × (scratch.new.dim ≡ scratch.old.dim)
+        × (scratch.new.q_dim ≡ scratch.old.q_dim)
+        × (scratch.new.head_dim ≡ scratch.old.head_dim)
         × (scratch.new.kv_dim ≡ scratch.old.kv_dim)
         × (scratch.new.intermediate_size ≡ scratch.old.intermediate_size)
         × (scratch.new.max_seq_len ≡ scratch.old.max_seq_len)

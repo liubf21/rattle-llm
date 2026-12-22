@@ -756,7 +756,7 @@ pub struct Qwen2Tokenizer {
 impl Qwen2Tokenizer {
     /// Builds a verified Qwen2 GGUF-BPE tokenizer directly from a parsed `GgufFile`.
     pub fn from_gguf(data: &[u8], gguf: &GgufFile) -> Result<Qwen2Tokenizer, TokenizerError>
-        requires { length data.now ≡ gguf.now.file_len }
+        requires { gguf.now.header_len ≤ length data.now }
     {
         let tok_model = &data[gguf.meta.tok_model.start..(gguf.meta.tok_model.start + gguf.meta.tok_model.len)];
         let tok_pre = &data[gguf.meta.tok_pre.start..(gguf.meta.tok_pre.start + gguf.meta.tok_pre.len)];

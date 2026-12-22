@@ -23,15 +23,20 @@ use core::simd::Simd;
 use std::thread;
 
 use crate::forward::{ScratchBuffers, forward_layers, forward_token};
-use crate::gguf::{GgufError, GgufFile, parse_gguf};
-use crate::model::{KvCache, ModelError, Qwen2Config, Qwen2Weights, TensorRef};
+use crate::gguf::{GgufError, GgufFile, parse_gguf, parse_gguf_header};
+use crate::model::{ArchKind, KvCache, ModelError, Qwen2Config, Qwen2Weights, TensorRef};
 use crate::ops::{
-    add_1d_bias_in_place, argmax, gqa_head_idx, load_embedding_row, read_1d_tensor_into,
-    rope_neox, softmax_in_place,
+    add_1d_bias_in_place, argmax, argmax_finite, gqa_head_idx, load_embedding_row, read_1d_tensor_into,
+    rmsnorm_heads_in_place, rope_neox, softmax_in_place,
 };
 use crate::quant::{f16_to_f32, read_f16_le_at, read_f32_le_at, u8_to_i8_twos};
 use crate::tokenizer::{Qwen2Tokenizer, TokenizerError};
-use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+use crate::quant_k::{
+    batch_slice_index, dot_q4_k_q8_0_simd, dot_q4_k_ref, dot_q6_k_q8_0_simd, dot_q6_k_ref, q4_k_batch_rows_q8,
+    q4_k_matvec_q8_rows, q4_k_matvec_ref, q6_k_batch_rows_q8, q6_k_matvec_q8_rows,
+    q6_k_matvec_ref, quantize_f32_to_q8_0_i8_with_bsums,
+};
+use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
 
 ghost {
     from RattleIntegers.Integer use magnitude
@@ -1358,6 +1363,7 @@ pub fn matmul_tensor_fast_preq(
     x: &[f32],
     x_scales: &[f32],
     x_quants: &[i8],
+    x_bsums: &[i32],
     f16_lut: &[f32],
     out: &mut [f32],
     threads: usize,
@@ -1368,6 +1374,7 @@ pub fn matmul_tensor_fast_preq(
         × (length out.old ≡ t.n_rows)
         × (length x_quants.now ≡ t.n_cols)
         × (length x_scales.now ≡ t.n_cols / 32)
+        × (length x_bsums.now ≡ t.n_cols / 32)
         × (length f16_lut.now ≡ 65536)
         × (1 ≤ threads)
         × (threads ≤ 64)
@@ -1378,6 +1385,10 @@ pub fn matmul_tensor_fast_preq(
     let slice = &data[t.abs_offset..t.abs_offset + t.byte_len];
     if t.ggml_type == GGML_TYPE_Q8_0 {
         q8_0_matvec_q8_par(slice, t.n_rows, t.n_cols, x_scales, x_quants, f16_lut, out, threads);
+    } else if t.ggml_type == GGML_TYPE_Q4_K {
+        q4_k_matvec_q8_rows(slice, 0, t.n_rows, t.n_rows, t.n_cols, x_scales, x_quants, x_bsums, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_Q6_K {
+        q6_k_matvec_q8_rows(slice, 0, t.n_rows, t.n_rows, t.n_cols, x_scales, x_quants, f16_lut, out);
     } else if t.ggml_type == GGML_TYPE_F16 {
         f16_matvec_par(slice, t.n_rows, t.n_cols, x, out, threads);
     } else {
@@ -1407,6 +1418,10 @@ pub fn matmul_tensor_fast_f32(
     let slice = &data[t.abs_offset..t.abs_offset + t.byte_len];
     if t.ggml_type == GGML_TYPE_Q8_0 {
         q8_0_matvec_f32_par(slice, t.n_rows, t.n_cols, x, f16_lut, out, threads);
+    } else if t.ggml_type == GGML_TYPE_Q4_K {
+        q4_k_matvec_ref(slice, t.n_rows, t.n_cols, x, out);
+    } else if t.ggml_type == GGML_TYPE_Q6_K {
+        q6_k_matvec_ref(slice, t.n_rows, t.n_cols, x, out);
     } else if t.ggml_type == GGML_TYPE_F16 {
         f16_matvec_par(slice, t.n_rows, t.n_cols, x, out, threads);
     } else {
@@ -1421,19 +1436,42 @@ pub fn matmul_tensor_fast_f32(
 #[derive(Drop)]
 pub struct FastQuantScratch {
     pub dim: usize,
+    pub q_dim: usize,
     pub intermediate_size: usize,
     pub f16_lut: Vec<f32>,
     pub dim_scales: Vec<f32>,
     pub dim_quants: Vec<i8>,
+    pub dim_bsums: Vec<i32>,
+    pub q_dim_scales: Vec<f32>,
+    pub q_dim_quants: Vec<i8>,
+    pub q_dim_bsums: Vec<i32>,
     pub inter_scales: Vec<f32>,
     pub inter_quants: Vec<i8>,
+    pub inter_bsums: Vec<i32>,
     ghost valid: {
         (length f16_lut ≡ 65536)
         × (length dim_scales ≡ dim / 32)
         × (length dim_quants ≡ dim)
+        × (length dim_bsums ≡ dim / 32)
+        × (length q_dim_scales ≡ q_dim / 32)
+        × (length q_dim_quants ≡ q_dim)
+        × (length q_dim_bsums ≡ q_dim / 32)
         × (length inter_scales ≡ intermediate_size / 32)
         × (length inter_quants ≡ intermediate_size)
+        × (length inter_bsums ≡ intermediate_size / 32)
     },
+}
+
+fn alloc_zeros_i32(n: usize) -> Vec<i32>
+    ensures { length result ≡ n }
+{
+    let mut v: Vec<i32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'az_i32: while i < n {
+        v.push(0i32);
+        i += 1;
+    }
+    v
 }
 
 fn alloc_zeros_f32(n: usize) -> Vec<f32>
@@ -1464,17 +1502,24 @@ impl FastQuantScratch {
     pub fn new(cfg: &Qwen2Config) -> FastQuantScratch
         ensures {
             (result.dim ≡ cfg.now.dim)
+            × (result.q_dim ≡ cfg.now.q_dim)
             × (result.intermediate_size ≡ cfg.now.intermediate_size)
         }
     {
         FastQuantScratch {
             dim: cfg.dim,
+            q_dim: cfg.q_dim,
             intermediate_size: cfg.intermediate_size,
             f16_lut: build_f16_lut(),
             dim_scales: alloc_zeros_f32(cfg.dim / 32),
             dim_quants: alloc_zeros_i8(cfg.dim),
+            dim_bsums: alloc_zeros_i32(cfg.dim / 32),
+            q_dim_scales: alloc_zeros_f32(cfg.q_dim / 32),
+            q_dim_quants: alloc_zeros_i8(cfg.q_dim),
+            q_dim_bsums: alloc_zeros_i32(cfg.q_dim / 32),
             inter_scales: alloc_zeros_f32(cfg.intermediate_size / 32),
             inter_quants: alloc_zeros_i8(cfg.intermediate_size),
+            inter_bsums: alloc_zeros_i32(cfg.intermediate_size / 32),
         }
     }
 }
@@ -1493,6 +1538,8 @@ pub fn forward_layers_fast(
     requires {
         (length data.now ≡ weights.now.file_len)
         × (weights.now.dim ≡ cfg.now.dim)
+        × (weights.now.q_dim ≡ cfg.now.q_dim)
+        × (weights.now.head_dim ≡ cfg.now.head_dim)
         × (weights.now.intermediate_size ≡ cfg.now.intermediate_size)
         × (weights.now.kv_dim ≡ cfg.now.kv_dim)
         × (weights.now.vocab_size ≡ cfg.now.vocab_size)
@@ -1502,11 +1549,14 @@ pub fn forward_layers_fast(
         × (kv.old.n_kv_heads ≡ cfg.now.n_kv_heads)
         × (kv.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.dim ≡ cfg.now.dim)
+        × (scratch.old.q_dim ≡ cfg.now.q_dim)
+        × (scratch.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.kv_dim ≡ cfg.now.kv_dim)
         × (scratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (scratch.old.max_seq_len ≡ cfg.now.max_seq_len)
         × (scratch.old.vocab_size ≡ cfg.now.vocab_size)
         × (qscratch.old.dim ≡ cfg.now.dim)
+        × (qscratch.old.q_dim ≡ cfg.now.q_dim)
         × (qscratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (token < cfg.now.vocab_size)
         × (pos < cfg.now.max_seq_len)
@@ -1519,11 +1569,14 @@ pub fn forward_layers_fast(
         × (kv.new.n_kv_heads ≡ kv.old.n_kv_heads)
         × (kv.new.head_dim ≡ kv.old.head_dim)
         × (scratch.new.dim ≡ scratch.old.dim)
+        × (scratch.new.q_dim ≡ scratch.old.q_dim)
+        × (scratch.new.head_dim ≡ scratch.old.head_dim)
         × (scratch.new.kv_dim ≡ scratch.old.kv_dim)
         × (scratch.new.intermediate_size ≡ scratch.old.intermediate_size)
         × (scratch.new.max_seq_len ≡ scratch.old.max_seq_len)
         × (scratch.new.vocab_size ≡ scratch.old.vocab_size)
         × (qscratch.new.dim ≡ qscratch.old.dim)
+        × (qscratch.new.q_dim ≡ qscratch.old.q_dim)
         × (qscratch.new.intermediate_size ≡ qscratch.old.intermediate_size)
     }
     total_if { exit_limit 0 + 6 ≤ this-call.lock_limit }
@@ -1531,6 +1584,7 @@ pub fn forward_layers_fast(
     load_embedding_row(data, weights.token_embd, token, scratch.x.as_mut_slice());
 
     let dim_q8_ok = (cfg.dim % 32) == 0;
+    let qdim_q8_ok = (cfg.q_dim % 32) == 0;
     let inter_q8_ok = (cfg.intermediate_size % 32) == 0;
     // Adaptive thread budgets per projection size to amortize OS thread join latency:
     // small projections (896x896) cap at 2 threads, FFN down (896x4864) caps at 8,
@@ -1552,10 +1606,11 @@ pub fn forward_layers_fast(
         );
 
         if dim_q8_ok {
-            quantize_f32_to_q8_0_i8(
+            quantize_f32_to_q8_0_i8_with_bsums(
                 scratch.xb.as_slice(),
                 qscratch.dim_scales.as_mut_slice(),
                 qscratch.dim_quants.as_mut_slice(),
+                qscratch.dim_bsums.as_mut_slice(),
             );
             matmul_tensor_fast_preq(
                 data,
@@ -1563,6 +1618,7 @@ pub fn forward_layers_fast(
                 scratch.xb.as_slice(),
                 qscratch.dim_scales.as_slice(),
                 qscratch.dim_quants.as_slice(),
+                qscratch.dim_bsums.as_slice(),
                 qscratch.f16_lut.as_slice(),
                 scratch.q.as_mut_slice(),
                 t_small,
@@ -1573,6 +1629,7 @@ pub fn forward_layers_fast(
                 scratch.xb.as_slice(),
                 qscratch.dim_scales.as_slice(),
                 qscratch.dim_quants.as_slice(),
+                qscratch.dim_bsums.as_slice(),
                 qscratch.f16_lut.as_slice(),
                 scratch.k.as_mut_slice(),
                 1,
@@ -1583,6 +1640,7 @@ pub fn forward_layers_fast(
                 scratch.xb.as_slice(),
                 qscratch.dim_scales.as_slice(),
                 qscratch.dim_quants.as_slice(),
+                qscratch.dim_bsums.as_slice(),
                 qscratch.f16_lut.as_slice(),
                 scratch.v.as_mut_slice(),
                 1,
@@ -1594,7 +1652,7 @@ pub fn forward_layers_fast(
         }
 
         if let Some(qb) = lw.attn_q_bias {
-            add_1d_bias_in_place(data, qb, scratch.q.as_mut_slice(), scratch.norm_buf.as_mut_slice());
+            add_1d_bias_in_place(data, qb, scratch.q.as_mut_slice(), scratch.q_bias_buf.as_mut_slice());
         }
         if let Some(kb) = lw.attn_k_bias {
             add_1d_bias_in_place(data, kb, scratch.k.as_mut_slice(), scratch.kv_bias_buf.as_mut_slice());
@@ -1603,6 +1661,26 @@ pub fn forward_layers_fast(
             add_1d_bias_in_place(data, vb, scratch.v.as_mut_slice(), scratch.kv_bias_buf.as_mut_slice());
         }
 
+        if let Some(qn) = lw.attn_q_norm {
+            read_1d_tensor_into(data, qn, scratch.head_norm_buf.as_mut_slice());
+            rmsnorm_heads_in_place(
+                scratch.q.as_mut_slice(),
+                scratch.head_norm_buf.as_slice(),
+                cfg.n_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+            );
+        }
+        if let Some(kn) = lw.attn_k_norm {
+            read_1d_tensor_into(data, kn, scratch.head_norm_buf.as_mut_slice());
+            rmsnorm_heads_in_place(
+                scratch.k.as_mut_slice(),
+                scratch.head_norm_buf.as_slice(),
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+            );
+        }
         rope_neox(scratch.q.as_mut_slice(), cfg.n_heads, cfg.head_dim, pos, cfg.rope_theta);
         rope_neox(scratch.k.as_mut_slice(), cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta);
 
@@ -1619,7 +1697,7 @@ pub fn forward_layers_fast(
         }
 
         gqa_attention_fast(
-            scratch.xb.as_mut_slice(),
+            scratch.att_out.as_mut_slice(),
             scratch.att.as_mut_slice(),
             scratch.q.as_slice(),
             kv,
@@ -1629,24 +1707,26 @@ pub fn forward_layers_fast(
             cfg.n_kv_heads,
             cfg.head_dim,
         );
-        if dim_q8_ok {
-            quantize_f32_to_q8_0_i8(
-                scratch.xb.as_slice(),
-                qscratch.dim_scales.as_mut_slice(),
-                qscratch.dim_quants.as_mut_slice(),
+        if qdim_q8_ok {
+            quantize_f32_to_q8_0_i8_with_bsums(
+                scratch.att_out.as_slice(),
+                qscratch.q_dim_scales.as_mut_slice(),
+                qscratch.q_dim_quants.as_mut_slice(),
+                qscratch.q_dim_bsums.as_mut_slice(),
             );
             matmul_tensor_fast_preq(
                 data,
                 lw.attn_output,
-                scratch.xb.as_slice(),
-                qscratch.dim_scales.as_slice(),
-                qscratch.dim_quants.as_slice(),
+                scratch.att_out.as_slice(),
+                qscratch.q_dim_scales.as_slice(),
+                qscratch.q_dim_quants.as_slice(),
+                qscratch.q_dim_bsums.as_slice(),
                 qscratch.f16_lut.as_slice(),
                 scratch.xb2.as_mut_slice(),
                 t_small,
             );
         } else {
-            matmul_tensor_fast_f32(data, lw.attn_output, scratch.xb.as_slice(), qscratch.f16_lut.as_slice(), scratch.xb2.as_mut_slice(), t_small);
+            matmul_tensor_fast_f32(data, lw.attn_output, scratch.att_out.as_slice(), qscratch.f16_lut.as_slice(), scratch.xb2.as_mut_slice(), t_small);
         }
         vec_add_fast(scratch.x.as_mut_slice(), scratch.xb2.as_slice());
 
@@ -1658,10 +1738,11 @@ pub fn forward_layers_fast(
             cfg.rms_norm_eps,
         );
         if dim_q8_ok {
-            quantize_f32_to_q8_0_i8(
+            quantize_f32_to_q8_0_i8_with_bsums(
                 scratch.xb.as_slice(),
                 qscratch.dim_scales.as_mut_slice(),
                 qscratch.dim_quants.as_mut_slice(),
+                qscratch.dim_bsums.as_mut_slice(),
             );
             if t_ffn >= 2 {
                 let left_t = t_ffn / 2;
@@ -1669,6 +1750,7 @@ pub fn forward_layers_fast(
                 let xb_ref = scratch.xb.as_slice();
                 let sc_ref = qscratch.dim_scales.as_slice();
                 let q_ref = qscratch.dim_quants.as_slice();
+                let bs_ref = qscratch.dim_bsums.as_slice();
                 let lut_ref = qscratch.f16_lut.as_slice();
                 let hb_mut = scratch.hb.as_mut_slice();
                 let hb2_mut = scratch.hb2.as_mut_slice();
@@ -1682,13 +1764,14 @@ pub fn forward_layers_fast(
                             × (length hb_mut.old ≡ gate_t.n_rows)
                             × (length q_ref.now ≡ gate_t.n_cols)
                             × (length sc_ref.now ≡ gate_t.n_cols / 32)
+                            × (length bs_ref.now ≡ gate_t.n_cols / 32)
                             × (length lut_ref.now ≡ 65536)
                             × (1 ≤ left_t)
                             × (left_t ≤ 64)
                         }
                         total_if { exit_limit 0 + 5 ≤ this-call.lock_limit }
                     {
-                        matmul_tensor_fast_preq(data, gate_t, xb_ref, sc_ref, q_ref, lut_ref, hb_mut, left_t);
+                        matmul_tensor_fast_preq(data, gate_t, xb_ref, sc_ref, q_ref, bs_ref, lut_ref, hb_mut, left_t);
                     },
                     move ||
                         requires {
@@ -1697,13 +1780,14 @@ pub fn forward_layers_fast(
                             × (length hb2_mut.old ≡ up_t.n_rows)
                             × (length q_ref.now ≡ up_t.n_cols)
                             × (length sc_ref.now ≡ up_t.n_cols / 32)
+                            × (length bs_ref.now ≡ up_t.n_cols / 32)
                             × (length lut_ref.now ≡ 65536)
                             × (1 ≤ right_t)
                             × (right_t ≤ 64)
                         }
                         total_if { exit_limit 0 + 5 ≤ this-call.lock_limit }
                     {
-                        matmul_tensor_fast_preq(data, up_t, xb_ref, sc_ref, q_ref, lut_ref, hb2_mut, right_t);
+                        matmul_tensor_fast_preq(data, up_t, xb_ref, sc_ref, q_ref, bs_ref, lut_ref, hb2_mut, right_t);
                     },
                 );
             } else {
@@ -1713,6 +1797,7 @@ pub fn forward_layers_fast(
                     scratch.xb.as_slice(),
                     qscratch.dim_scales.as_slice(),
                     qscratch.dim_quants.as_slice(),
+                    qscratch.dim_bsums.as_slice(),
                     qscratch.f16_lut.as_slice(),
                     scratch.hb.as_mut_slice(),
                     1,
@@ -1723,6 +1808,7 @@ pub fn forward_layers_fast(
                     scratch.xb.as_slice(),
                     qscratch.dim_scales.as_slice(),
                     qscratch.dim_quants.as_slice(),
+                    qscratch.dim_bsums.as_slice(),
                     qscratch.f16_lut.as_slice(),
                     scratch.hb2.as_mut_slice(),
                     1,
@@ -1736,10 +1822,11 @@ pub fn forward_layers_fast(
         swiglu_fast(scratch.hb.as_mut_slice(), scratch.hb2.as_slice());
 
         if inter_q8_ok {
-            quantize_f32_to_q8_0_i8(
+            quantize_f32_to_q8_0_i8_with_bsums(
                 scratch.hb.as_slice(),
                 qscratch.inter_scales.as_mut_slice(),
                 qscratch.inter_quants.as_mut_slice(),
+                qscratch.inter_bsums.as_mut_slice(),
             );
             matmul_tensor_fast_preq(
                 data,
@@ -1747,6 +1834,7 @@ pub fn forward_layers_fast(
                 scratch.hb.as_slice(),
                 qscratch.inter_scales.as_slice(),
                 qscratch.inter_quants.as_slice(),
+                qscratch.inter_bsums.as_slice(),
                 qscratch.f16_lut.as_slice(),
                 scratch.xb2.as_mut_slice(),
                 t_mid,
@@ -1774,6 +1862,8 @@ pub fn forward_token_fast(
     requires {
         (length data.now ≡ weights.now.file_len)
         × (weights.now.dim ≡ cfg.now.dim)
+        × (weights.now.q_dim ≡ cfg.now.q_dim)
+        × (weights.now.head_dim ≡ cfg.now.head_dim)
         × (weights.now.intermediate_size ≡ cfg.now.intermediate_size)
         × (weights.now.kv_dim ≡ cfg.now.kv_dim)
         × (weights.now.vocab_size ≡ cfg.now.vocab_size)
@@ -1783,11 +1873,14 @@ pub fn forward_token_fast(
         × (kv.old.n_kv_heads ≡ cfg.now.n_kv_heads)
         × (kv.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.dim ≡ cfg.now.dim)
+        × (scratch.old.q_dim ≡ cfg.now.q_dim)
+        × (scratch.old.head_dim ≡ cfg.now.head_dim)
         × (scratch.old.kv_dim ≡ cfg.now.kv_dim)
         × (scratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (scratch.old.max_seq_len ≡ cfg.now.max_seq_len)
         × (scratch.old.vocab_size ≡ cfg.now.vocab_size)
         × (qscratch.old.dim ≡ cfg.now.dim)
+        × (qscratch.old.q_dim ≡ cfg.now.q_dim)
         × (qscratch.old.intermediate_size ≡ cfg.now.intermediate_size)
         × (token < cfg.now.vocab_size)
         × (pos < cfg.now.max_seq_len)
@@ -1802,11 +1895,14 @@ pub fn forward_token_fast(
         × (kv.new.n_kv_heads ≡ kv.old.n_kv_heads)
         × (kv.new.head_dim ≡ kv.old.head_dim)
         × (scratch.new.dim ≡ scratch.old.dim)
+        × (scratch.new.q_dim ≡ scratch.old.q_dim)
+        × (scratch.new.head_dim ≡ scratch.old.head_dim)
         × (scratch.new.kv_dim ≡ scratch.old.kv_dim)
         × (scratch.new.intermediate_size ≡ scratch.old.intermediate_size)
         × (scratch.new.max_seq_len ≡ scratch.old.max_seq_len)
         × (scratch.new.vocab_size ≡ scratch.old.vocab_size)
         × (qscratch.new.dim ≡ qscratch.old.dim)
+        × (qscratch.new.q_dim ≡ qscratch.old.q_dim)
         × (qscratch.new.intermediate_size ≡ qscratch.old.intermediate_size)
     }
     total_if { exit_limit 0 + 6 ≤ this-call.lock_limit }
@@ -1820,10 +1916,11 @@ pub fn forward_token_fast(
         cfg.rms_norm_eps,
     );
     if (cfg.dim % 32) == 0 {
-        quantize_f32_to_q8_0_i8(
+        quantize_f32_to_q8_0_i8_with_bsums(
             scratch.xb.as_slice(),
             qscratch.dim_scales.as_mut_slice(),
             qscratch.dim_quants.as_mut_slice(),
+            qscratch.dim_bsums.as_mut_slice(),
         );
         matmul_tensor_fast_preq(
             data,
@@ -1831,6 +1928,7 @@ pub fn forward_token_fast(
             scratch.xb.as_slice(),
             qscratch.dim_scales.as_slice(),
             qscratch.dim_quants.as_slice(),
+            qscratch.dim_bsums.as_slice(),
             qscratch.f16_lut.as_slice(),
             scratch.logits.as_mut_slice(),
             threads,
@@ -1861,6 +1959,7 @@ pub enum EngineError {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ModelInspectSummary {
+    pub arch_kind: ArchKind,
     pub file_bytes: usize,
     pub gguf_version: u32,
     pub tensor_count: u64,
@@ -1868,6 +1967,7 @@ pub struct ModelInspectSummary {
     pub alignment: u64,
     pub data_offset: usize,
     pub dim: usize,
+    pub q_dim: usize,
     pub intermediate_size: usize,
     pub n_layers: usize,
     pub n_heads: usize,
@@ -1883,31 +1983,36 @@ pub struct ModelInspectSummary {
     pub output_type: u32,
 }
 
-pub fn inspect_model_bytes(data: &[u8]) -> Result<ModelInspectSummary, EngineError> {
-    let gguf = match parse_gguf(data) {
+pub fn inspect_model_header(header: &[u8], total_file_len: usize) -> Result<ModelInspectSummary, EngineError> {
+    if header.len() > total_file_len {
+        return Err(EngineError::Gguf(GgufError::Truncated));
+    }
+    let gguf = match parse_gguf_header(header, total_file_len) {
         Ok(g) => g,
         Err(e) => return Err(EngineError::Gguf(e)),
     };
-    let cfg = match Qwen2Config::from_gguf(data, &gguf, 512) {
+    let cfg = match Qwen2Config::from_gguf(header, &gguf, 512) {
         Ok(c) => c,
         Err(e) => return Err(EngineError::Model(e)),
     };
-    let weights = match Qwen2Weights::bind_from_gguf(data, &gguf, &cfg) {
+    let weights = match Qwen2Weights::bind_from_gguf(header, &gguf, &cfg) {
         Ok(w) => w,
         Err(e) => return Err(EngineError::Model(e)),
     };
-    let _tok = match Qwen2Tokenizer::from_gguf(data, &gguf) {
+    let _tok = match Qwen2Tokenizer::from_gguf(header, &gguf) {
         Ok(t) => t,
         Err(e) => return Err(EngineError::Tokenizer(e)),
     };
     Ok(ModelInspectSummary {
-        file_bytes: data.len(),
+        arch_kind: cfg.arch_kind,
+        file_bytes: total_file_len,
         gguf_version: gguf.version,
         tensor_count: gguf.tensor_count,
         kv_count: gguf.kv_count,
         alignment: gguf.alignment,
         data_offset: gguf.data_offset,
         dim: cfg.dim,
+        q_dim: cfg.q_dim,
         intermediate_size: cfg.intermediate_size,
         n_layers: cfg.n_layers,
         n_heads: cfg.n_heads,
@@ -1924,6 +2029,10 @@ pub fn inspect_model_bytes(data: &[u8]) -> Result<ModelInspectSummary, EngineErr
     })
 }
 
+pub fn inspect_model_bytes(data: &[u8]) -> Result<ModelInspectSummary, EngineError> {
+    inspect_model_header(data, data.len())
+}
+
 #[derive(Drop)]
 pub struct Qwen2Engine {
     pub cfg: Qwen2Config,
@@ -1935,6 +2044,8 @@ pub struct Qwen2Engine {
     pub qscratch: FastQuantScratch,
     ghost valid: {
         (weights.dim ≡ cfg.dim)
+        × (weights.q_dim ≡ cfg.q_dim)
+        × (weights.head_dim ≡ cfg.head_dim)
         × (weights.intermediate_size ≡ cfg.intermediate_size)
         × (weights.kv_dim ≡ cfg.kv_dim)
         × (weights.vocab_size ≡ cfg.vocab_size)
@@ -1944,18 +2055,32 @@ pub struct Qwen2Engine {
         × (kv.n_kv_heads ≡ cfg.n_kv_heads)
         × (kv.head_dim ≡ cfg.head_dim)
         × (scratch.dim ≡ cfg.dim)
+        × (scratch.q_dim ≡ cfg.q_dim)
+        × (scratch.head_dim ≡ cfg.head_dim)
         × (scratch.kv_dim ≡ cfg.kv_dim)
         × (scratch.intermediate_size ≡ cfg.intermediate_size)
         × (scratch.max_seq_len ≡ cfg.max_seq_len)
         × (scratch.vocab_size ≡ cfg.vocab_size)
         × (qscratch.dim ≡ cfg.dim)
+        × (qscratch.q_dim ≡ cfg.q_dim)
         × (qscratch.intermediate_size ≡ cfg.intermediate_size)
     },
 }
 
 impl Qwen2Engine {
     pub fn from_gguf_bytes(data: &[u8], max_seq_cap: usize) -> Result<Qwen2Engine, EngineError> {
-        let gguf: GgufFile = match parse_gguf(data) {
+        Qwen2Engine::from_gguf_header(data, data.len(), max_seq_cap)
+    }
+
+    pub fn from_gguf_header(
+        data: &[u8],
+        total_file_len: usize,
+        max_seq_cap: usize,
+    ) -> Result<Qwen2Engine, EngineError> {
+        if data.len() > total_file_len {
+            return Err(EngineError::Gguf(GgufError::Truncated));
+        }
+        let gguf: GgufFile = match parse_gguf_header(data, total_file_len) {
             Ok(g) => g,
             Err(e) => return Err(EngineError::Gguf(e)),
         };
@@ -2006,7 +2131,7 @@ impl Qwen2Engine {
             threads
         };
         if compute_logits {
-            let next = forward_token_fast(
+            let _ = forward_token_fast(
                 data,
                 &self.cfg,
                 &self.weights,
@@ -2017,7 +2142,7 @@ impl Qwen2Engine {
                 pos,
                 t,
             );
-            Some(next)
+            argmax_finite(self.scratch.logits.as_slice())
         } else {
             forward_layers_fast(
                 data,
@@ -2045,7 +2170,7 @@ impl Qwen2Engine {
             return None;
         }
         if compute_logits {
-            let next = forward_token(
+            let _ = forward_token(
                 data,
                 &self.cfg,
                 &self.weights,
@@ -2054,7 +2179,7 @@ impl Qwen2Engine {
                 token,
                 pos,
             );
-            Some(next)
+            argmax_finite(self.scratch.logits.as_slice())
         } else {
             forward_layers(
                 data,
@@ -2076,4 +2201,557 @@ impl Qwen2Engine {
             None
         }
     }
+
+    pub fn store_kv(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> bool {
+        if layer >= self.kv.n_layers || pos >= self.kv.max_seq_len {
+            return false;
+        }
+        if k.len() != self.cfg.kv_dim || v.len() != self.cfg.kv_dim {
+            return false;
+        }
+        let mut idx: usize = 0;
+        let mut kvh: usize = 0;
+        'eng_skv_h: while kvh < self.kv.n_kv_heads {
+            let mut d: usize = 0;
+            'eng_skv_d: while d < self.kv.head_dim {
+                if idx < k.len() && idx < v.len() {
+                    self.kv.set_k(layer, pos, kvh, d, k[idx]);
+                    self.kv.set_v(layer, pos, kvh, d, v[idx]);
+                    idx += 1;
+                }
+                d += 1;
+            }
+            kvh += 1;
+        }
+        true
+    }
+
+    pub fn run_gqa_attention(
+        &self,
+        out: &mut [f32],
+        att: &mut [f32],
+        q: &[f32],
+        layer: usize,
+        pos: usize,
+    ) -> bool {
+        if layer >= self.kv.n_layers || pos >= self.kv.max_seq_len {
+            return false;
+        }
+        if q.len() != self.cfg.q_dim || out.len() != self.cfg.q_dim || att.len() <= pos {
+            return false;
+        }
+        gqa_attention_fast(
+            out,
+            att,
+            q,
+            &self.kv,
+            layer,
+            pos,
+            self.cfg.n_heads,
+            self.cfg.n_kv_heads,
+            self.cfg.head_dim,
+        );
+        true
+    }
+}
+
+// ============================================================================
+// 6. Proved Row-Range & Batched GEMM Kernels for Persistent Pool & Streaming
+// ============================================================================
+
+pub fn q8_0_matvec_q8_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    f16_lut: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (n_cols % 32 ≡ 0)
+        × (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_quants.now ≡ n_cols)
+        × (length x_scales.now ≡ n_cols / 32)
+        × (length weight_bytes.now ≡ specs.q8_0_matrix_bytes n_rows n_cols)
+        × (length f16_lut.now ≡ 65536)
+        × (length out.old ≡ row_end - row_start)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let row_stride = (n_cols / 32) * 34;
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'q8_rows_q8: while i < count {
+        let r = row_start + i;
+        let off = r * row_stride;
+        out[i] = dot_q8_0_q8_0_simd(&weight_bytes[off..off + row_stride], x_scales, x_quants, f16_lut);
+        i += 1;
+    }
+}
+
+pub fn f16_matvec_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x.now ≡ n_cols)
+        × (length weight_bytes.now ≡ n_rows * n_cols * 2)
+        × (length out.old ≡ row_end - row_start)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'f16_rows_r: while i < count {
+        let r = row_start + i;
+        let row_off = r * n_cols;
+        let mut acc = MaybeNan::<f32>::new(0.0f32);
+        let mut c: usize = 0;
+        'f16_rows_c: while c < n_cols {
+            let wv = MaybeNan::<f32>::new(read_f16_le_at(weight_bytes, row_off + c));
+            acc = acc + wv * MaybeNan::<f32>::new(x[c]);
+            c += 1;
+        }
+        out[i] = to_f32(acc);
+        i += 1;
+    }
+}
+
+pub fn f32_matvec_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x.now ≡ n_cols)
+        × (length weight_bytes.now ≡ n_rows * n_cols * 4)
+        × (length out.old ≡ row_end - row_start)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'f32_rows_r: while i < count {
+        let r = row_start + i;
+        let row_off = r * n_cols;
+        let mut acc = MaybeNan::<f32>::new(0.0f32);
+        let mut c: usize = 0;
+        'f32_rows_c: while c < n_cols {
+            let wv = MaybeNan::<f32>::new(read_f32_le_at(weight_bytes, row_off + c));
+            acc = acc + wv * MaybeNan::<f32>::new(x[c]);
+            c += 1;
+        }
+        out[i] = to_f32(acc);
+        i += 1;
+    }
+}
+
+pub fn q8_0_batch_rows_q8(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_scales_batch: &[f32],
+    x_quants_batch: &[i8],
+    f16_lut: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (n_cols % 32 ≡ 0)
+        × (n_cols ≤ 1048576)
+        × (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_quants_batch.now ≡ specs.batch_slice_start batch_len n_cols)
+        × (length x_scales_batch.now ≡ specs.batch_slice_start batch_len (n_cols / 32))
+        × (length weight_bytes.now ≡ specs.q8_0_matrix_bytes n_rows n_cols)
+        × (length f16_lut.now ≡ 65536)
+        × (length out.old ≡ specs.batch_slice_start (row_end - row_start) batch_len)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let row_stride = (n_cols / 32) * 34;
+    let n_q8_blocks = n_cols / 32;
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'q8_batch_r: while i < count {
+        let r = row_start + i;
+        let w_off = r * row_stride;
+        let w_row = &weight_bytes[w_off..w_off + row_stride];
+        let out_row_base = batch_slice_index(i, count, batch_len, out.len());
+        let mut t: usize = 0;
+        'q8_batch_t: while t < batch_len {
+            let s_off = batch_slice_index(t, batch_len, n_q8_blocks, x_scales_batch.len());
+            let q_off = batch_slice_index(t, batch_len, n_cols, x_quants_batch.len());
+            out[out_row_base + t] = dot_q8_0_q8_0_simd(
+                w_row,
+                &x_scales_batch[s_off..s_off + n_q8_blocks],
+                &x_quants_batch[q_off..q_off + n_cols],
+                f16_lut,
+            );
+            t += 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn f16_batch_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_batch: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_batch.now ≡ specs.batch_slice_start batch_len n_cols)
+        × (length weight_bytes.now ≡ n_rows * n_cols * 2)
+        × (length out.old ≡ specs.batch_slice_start (row_end - row_start) batch_len)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'f16_batch_r: while i < count {
+        let r = row_start + i;
+        let row_off = r * n_cols;
+        let out_row_base = batch_slice_index(i, count, batch_len, out.len());
+        let mut t: usize = 0;
+        'f16_batch_t: while t < batch_len {
+            let x_off = batch_slice_index(t, batch_len, n_cols, x_batch.len());
+            let mut acc = MaybeNan::<f32>::new(0.0f32);
+            let mut c: usize = 0;
+            'f16_batch_c: while c < n_cols {
+                let wv = MaybeNan::<f32>::new(read_f16_le_at(weight_bytes, row_off + c));
+                acc = acc + wv * MaybeNan::<f32>::new(x_batch[x_off + c]);
+                c += 1;
+            }
+            out[out_row_base + t] = to_f32(acc);
+            t += 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn f32_batch_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_batch: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_batch.now ≡ specs.batch_slice_start batch_len n_cols)
+        × (length weight_bytes.now ≡ n_rows * n_cols * 4)
+        × (length out.old ≡ specs.batch_slice_start (row_end - row_start) batch_len)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'f32_batch_r: while i < count {
+        let r = row_start + i;
+        let row_off = r * n_cols;
+        let out_row_base = batch_slice_index(i, count, batch_len, out.len());
+        let mut t: usize = 0;
+        'f32_batch_t: while t < batch_len {
+            let x_off = batch_slice_index(t, batch_len, n_cols, x_batch.len());
+            let mut acc = MaybeNan::<f32>::new(0.0f32);
+            let mut c: usize = 0;
+            'f32_batch_c: while c < n_cols {
+                let wv = MaybeNan::<f32>::new(read_f32_le_at(weight_bytes, row_off + c));
+                acc = acc + wv * MaybeNan::<f32>::new(x_batch[x_off + c]);
+                c += 1;
+            }
+            out[out_row_base + t] = to_f32(acc);
+            t += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Zero-precondition-checked row-range matrix-vector multiply on an exact tensor byte slice.
+/// Works identically for both in-RAM (`&data[t.abs_offset..t.abs_offset + t.byte_len]`)
+/// and `--stream` (`pread64`) tensor buffers across all 5 GGML types.
+pub fn matmul_tensor_slice_rows_preq(
+    tensor_bytes: &[u8],
+    t: TensorRef,
+    row_start: usize,
+    row_end: usize,
+    x: &[f32],
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    out: &mut [f32],
+) -> bool {
+    if tensor_bytes.len() != t.byte_len
+        || row_start > row_end
+        || row_end > t.n_rows
+        || x.len() != t.n_cols
+        || out.len() != (row_end - row_start)
+        || f16_lut.len() != 65536
+    {
+        return false;
+    }
+    if t.ggml_type == GGML_TYPE_Q8_0 {
+        if x_quants.len() != t.n_cols || x_scales.len() != t.n_cols / 32 {
+            return false;
+        }
+        q8_0_matvec_q8_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x_scales, x_quants, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_Q4_K {
+        if x_quants.len() != t.n_cols || x_scales.len() != t.n_cols / 32 || x_bsums.len() != t.n_cols / 32 {
+            return false;
+        }
+        q4_k_matvec_q8_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x_scales, x_quants, x_bsums, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_Q6_K {
+        if x_quants.len() != t.n_cols || x_scales.len() != t.n_cols / 32 {
+            return false;
+        }
+        q6_k_matvec_q8_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x_scales, x_quants, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_F16 {
+        f16_matvec_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x, out);
+    } else {
+        f32_matvec_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x, out);
+    }
+    true
+}
+
+/// Zero-precondition-checked Batched Prefill GEMM on an exact tensor byte slice.
+/// Computes rows `[row_start, row_end)` across `batch_len` tokens with weight rows outer-looped
+/// for L1 reuse; writes sequentially into `out[(r - row_start) * batch_len + tok]`.
+pub fn batch_matmul_tensor_slice_rows_preq(
+    tensor_bytes: &[u8],
+    t: TensorRef,
+    row_start: usize,
+    row_end: usize,
+    batch_len: usize,
+    x_batch: &[f32],
+    x_scales_batch: &[f32],
+    x_quants_batch: &[i8],
+    x_bsums_batch: &[i32],
+    f16_lut: &[f32],
+    out: &mut [f32],
+) -> bool {
+    let rows = match row_end.checked_sub(row_start) {
+        Some(r) => r,
+        None => return false,
+    };
+    let expected_out = match rows.checked_mul(batch_len) {
+        Some(n) => n,
+        None => return false,
+    };
+    let expected_x = match batch_len.checked_mul(t.n_cols) {
+        Some(n) => n,
+        None => return false,
+    };
+    if tensor_bytes.len() != t.byte_len
+        || row_end > t.n_rows
+        || x_batch.len() != expected_x
+        || out.len() != expected_out
+        || f16_lut.len() != 65536
+    {
+        return false;
+    }
+    let expected_sb = match batch_len.checked_mul(t.n_cols / 32) {
+        Some(n) => n,
+        None => return false,
+    };
+    if t.ggml_type == GGML_TYPE_Q8_0 {
+        if t.n_cols > 1048576 || x_quants_batch.len() != expected_x || x_scales_batch.len() != expected_sb {
+            return false;
+        }
+        q8_0_batch_rows_q8(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_scales_batch, x_quants_batch, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_Q4_K {
+        if x_quants_batch.len() != expected_x || x_scales_batch.len() != expected_sb || x_bsums_batch.len() != expected_sb {
+            return false;
+        }
+        q4_k_batch_rows_q8(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_scales_batch, x_quants_batch, x_bsums_batch, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_Q6_K {
+        if x_quants_batch.len() != expected_x || x_scales_batch.len() != expected_sb {
+            return false;
+        }
+        q6_k_batch_rows_q8(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_scales_batch, x_quants_batch, f16_lut, out);
+    } else if t.ggml_type == GGML_TYPE_F16 {
+        f16_batch_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_batch, out);
+    } else {
+        f32_batch_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_batch, out);
+    }
+    true
+}
+
+/// Zero-precondition helper to decode a 1D tensor from its exact tensor byte slice.
+pub fn read_1d_tensor_slice(tensor_bytes: &[u8], t: TensorRef, out: &mut [f32]) -> bool {
+    if tensor_bytes.len() != t.byte_len || t.n_rows != 1 || out.len() != t.n_cols {
+        return false;
+    }
+    if t.ggml_type == GGML_TYPE_F32 {
+        crate::quant::read_f32_slice_into(tensor_bytes, out);
+    } else if t.ggml_type == GGML_TYPE_F16 {
+        crate::quant::read_f16_slice_into(tensor_bytes, out);
+    } else if t.ggml_type == GGML_TYPE_Q8_0 {
+        crate::quant::dequantize_q8_0_row(tensor_bytes, out);
+    } else if t.ggml_type == GGML_TYPE_Q4_K {
+        crate::quant_k::dequantize_q4_k_row(tensor_bytes, out);
+    } else {
+        crate::quant_k::dequantize_q6_k_row(tensor_bytes, out);
+    }
+    true
+}
+
+/// Zero-precondition helper to decode row `token` of an embedding tensor from either
+/// a single-row slice (length = row_bytes) or the full tensor slice.
+pub fn decode_embedding_row_bytes(row_bytes: &[u8], ggml_type: u32, out: &mut [f32]) -> bool {
+    let n_cols = out.len();
+    if ggml_type == GGML_TYPE_Q8_0 {
+        if n_cols % 32 != 0 || row_bytes.len() != (n_cols / 32) * 34 {
+            return false;
+        }
+        crate::quant::dequantize_q8_0_row(row_bytes, out);
+    } else if ggml_type == GGML_TYPE_Q4_K {
+        if n_cols % 256 != 0 || row_bytes.len() != (n_cols / 256) * 144 {
+            return false;
+        }
+        crate::quant_k::dequantize_q4_k_row(row_bytes, out);
+    } else if ggml_type == GGML_TYPE_Q6_K {
+        if n_cols % 256 != 0 || row_bytes.len() != (n_cols / 256) * 210 {
+            return false;
+        }
+        crate::quant_k::dequantize_q6_k_row(row_bytes, out);
+    } else if ggml_type == GGML_TYPE_F16 {
+        if row_bytes.len() != n_cols * 2 {
+            return false;
+        }
+        crate::quant::read_f16_slice_into(row_bytes, out);
+    } else if ggml_type == GGML_TYPE_F32 {
+        if row_bytes.len() % 4 != 0 || row_bytes.len() / 4 != n_cols {
+            return false;
+        }
+        crate::quant::read_f32_slice_into(row_bytes, out);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Zero-precondition helper to store `(k, v)` for `(layer, pos)` into `KvCache`.
+pub fn store_kv_pos(kv: &mut KvCache, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> bool {
+    if layer >= kv.n_layers || pos >= kv.max_seq_len {
+        return false;
+    }
+    let kv_dim = match kv.n_kv_heads.checked_mul(kv.head_dim) {
+        Some(n) => n,
+        None => return false,
+    };
+    if k.len() != kv_dim || v.len() != kv_dim {
+        return false;
+    }
+    let mut idx: usize = 0;
+    let mut kvh: usize = 0;
+    'skv_h: while kvh < kv.n_kv_heads {
+        let mut d: usize = 0;
+        'skv_d: while d < kv.head_dim {
+            if idx < k.len() && idx < v.len() {
+                kv.set_k(layer, pos, kvh, d, k[idx]);
+                kv.set_v(layer, pos, kvh, d, v[idx]);
+                idx += 1;
+            }
+            d += 1;
+        }
+        kvh += 1;
+    }
+    true
+}
+
+pub fn checked_rmsnorm_fast(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> bool {
+    if out.is_empty() || out.len() != x.len() || weight.len() != x.len() {
+        return false;
+    }
+    rmsnorm_fast(out, x, weight, eps);
+    true
+}
+
+pub fn checked_quantize_q8_bsums(x: &[f32], scales: &mut [f32], quants: &mut [i8], bsums: &mut [i32]) -> bool {
+    if x.len() % 32 != 0 || scales.len() != x.len() / 32 || quants.len() != x.len() || bsums.len() != x.len() / 32 {
+        return false;
+    }
+    quantize_f32_to_q8_0_i8_with_bsums(x, scales, quants, bsums);
+    true
+}
+
+pub fn checked_vec_add_fast(x: &mut [f32], y: &[f32]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    vec_add_fast(x, y);
+    true
+}
+
+pub fn checked_rmsnorm_heads(v: &mut [f32], weight: &[f32], n_heads: usize, head_dim: usize, eps: f32) -> bool {
+    if head_dim == 0 || weight.len() != head_dim {
+        return false;
+    }
+    let expected = match n_heads.checked_mul(head_dim) {
+        Some(n) => n,
+        None => return false,
+    };
+    if v.len() != expected {
+        return false;
+    }
+    rmsnorm_heads_in_place(v, weight, n_heads, head_dim, eps);
+    true
+}
+
+pub fn checked_rope_neox(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32) -> bool {
+    if n_heads == 0 || head_dim == 0 || head_dim % 2 != 0 {
+        return false;
+    }
+    let expected = match n_heads.checked_mul(head_dim) {
+        Some(n) => n,
+        None => return false,
+    };
+    if v.len() != expected {
+        return false;
+    }
+    rope_neox(v, n_heads, head_dim, pos, theta);
+    true
+}
+
+pub fn checked_swiglu_fast(hb: &mut [f32], hb2: &[f32]) -> bool {
+    if hb.len() != hb2.len() {
+        return false;
+    }
+    swiglu_fast(hb, hb2);
+    true
+}
+
+pub fn checked_argmax(logits: &[f32]) -> Option<usize> {
+    argmax_finite(logits)
 }

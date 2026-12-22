@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// 100% Proved K-Quant (Q4_K / Q6_K) Dequantization, AVX2 SIMD Dot Products &
+// Row-Range / Batched GEMM Kernels (`#![total]`, zero `unsafe`).
+//
+// Super-block geometries verified against `specs/V2Spec.antt`:
+//   * Q4_K (GGML type 12): 256 elements -> 144 bytes (d:f16, dmin:f16, scales:12B, qs:128B)
+//   * Q6_K (GGML type 14): 256 elements -> 210 bytes (ql:128B, qh:64B, scales:16xi8, d:f16)
+
+use core::num::casts::FloatCast;
+use core::num::MaybeNan;
+use core::simd::num::{SimdFloat, SimdInt, StdFloat};
+use core::simd::Simd;
+
+use crate::quant::{f16_to_f32, u8_to_i8_twos};
+
+#[inline]
+fn to_f32(v: MaybeNan<f32>) -> f32 {
+    f32::from_bits(v.to_bits())
+}
+
+#[inline]
+fn i32_to_mn32(v: i32) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(v)
+}
+
+#[inline]
+fn decode_q4_k_scale_min(scales: &[u8], j: usize) -> (i32, i32)
+    requires { (12 ≤ length scales.now) × (j < 8) }
+{
+    if j < 4 {
+        let sc = (scales[j] & 63) as i32;
+        let m = (scales[j + 4] & 63) as i32;
+        (sc, m)
+    } else {
+        let sc = ((scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4)) as i32;
+        let m = ((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)) as i32;
+        (sc, m)
+    }
+}
+
+/// Quantizes `x` (`32 | n`) into Q8_0 `(scales, quants_i8, bsums_i32)`, where
+/// `bsums[b] = sum_{j=0..31} quants[b*32 + j]` enables O(1) min-offset correction in Q4_K.
+pub fn quantize_f32_to_q8_0_i8_with_bsums(
+    x: &[f32],
+    scales: &mut [f32],
+    quants: &mut [i8],
+    bsums: &mut [i32],
+)
+    requires {
+        (length x.now % 32 ≡ 0)
+        × (length scales.old ≡ length x.now / 32)
+        × (length quants.old ≡ length x.now)
+        × (length bsums.old ≡ length x.now / 32)
+    }
+    ensures {
+        (length scales.new ≡ length scales.old)
+        × (length quants.new ≡ length quants.old)
+        × (length bsums.new ≡ length bsums.old)
+    }
+{
+    let n_blocks = x.len() / 32;
+    let lo_v = Simd::<f32, 8>::splat(-127.0f32);
+    let hi_v = Simd::<f32, 8>::splat(127.0f32);
+    let mut b: usize = 0;
+    'quant_bsum_blocks: while b < n_blocks {
+        let base = b * 32;
+        let v0 = Simd::<f32, 8>::from_slice(&x[base..base + 8]);
+        let v1 = Simd::<f32, 8>::from_slice(&x[base + 8..base + 16]);
+        let v2 = Simd::<f32, 8>::from_slice(&x[base + 16..base + 24]);
+        let v3 = Simd::<f32, 8>::from_slice(&x[base + 24..base + 32]);
+        let m01 = v0.abs().simd_max(v1.abs());
+        let m23 = v2.abs().simd_max(v3.abs());
+        let m_arr = m01.simd_max(m23).to_array();
+        let mut amax = m_arr[0];
+        let mut k: usize = 1;
+        'amax_bsum: while k < 8 {
+            if m_arr[k] > amax {
+                amax = m_arr[k];
+            }
+            k += 1;
+        }
+        let d = to_f32(MaybeNan::<f32>::new(amax) / MaybeNan::<f32>::new(127.0f32));
+        scales[b] = d;
+        let inv_d = if amax > 0.0f32 {
+            to_f32(MaybeNan::<f32>::new(127.0f32) / MaybeNan::<f32>::new(amax))
+        } else {
+            0.0f32
+        };
+        let inv_v = Simd::<f32, 8>::splat(inv_d);
+        let q0 = (v0 * inv_v).round().simd_max(lo_v).simd_min(hi_v).cast::<i8>();
+        let q1 = (v1 * inv_v).round().simd_max(lo_v).simd_min(hi_v).cast::<i8>();
+        let q2 = (v2 * inv_v).round().simd_max(lo_v).simd_min(hi_v).cast::<i8>();
+        let q3 = (v3 * inv_v).round().simd_max(lo_v).simd_min(hi_v).cast::<i8>();
+        q0.copy_to_slice(&mut quants[base..base + 8]);
+        q1.copy_to_slice(&mut quants[base + 8..base + 16]);
+        q2.copy_to_slice(&mut quants[base + 16..base + 24]);
+        q3.copy_to_slice(&mut quants[base + 24..base + 32]);
+        let s01 = q0.cast::<i32>() + q1.cast::<i32>();
+        let s23 = q2.cast::<i32>() + q3.cast::<i32>();
+        bsums[b] = (s01 + s23).reduce_sum();
+        b += 1;
+    }
+}
+
+// ============================================================================
+// 1. Q4_K Reference Dequantization & Dot Product (256 elems / 144 bytes)
+// ============================================================================
+
+pub fn dequantize_q4_k_row(row_bytes: &[u8], out: &mut [f32])
+    requires { length out.old % specs.QK_K ≡ 0 }
+    requires { length row_bytes.now ≡ specs.q4_k_row_bytes (length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let n_blocks = out.len() / 256;
+    let mut b: usize = 0;
+    'deq_q4k_blocks: while b < n_blocks {
+        let base = b * 144;
+        let d_bits = (row_bytes[base] as u16) | ((row_bytes[base + 1] as u16) << 8);
+        let dmin_bits = (row_bytes[base + 2] as u16) | ((row_bytes[base + 3] as u16) << 8);
+        let d = MaybeNan::<f32>::new(f16_to_f32(d_bits));
+        let dmin = MaybeNan::<f32>::new(f16_to_f32(dmin_bits));
+        let sc_slice = &row_bytes[base + 4..base + 16];
+        let mut g: usize = 0;
+        'deq_q4k_groups: while g < 4 {
+            let (sc0, m0) = decode_q4_k_scale_min(sc_slice, g * 2);
+            let (sc1, m1) = decode_q4_k_scale_min(sc_slice, g * 2 + 1);
+            let d1 = d * i32_to_mn32(sc0);
+            let dm1 = dmin * i32_to_mn32(m0);
+            let d2 = d * i32_to_mn32(sc1);
+            let dm2 = dmin * i32_to_mn32(m1);
+            let qs_base = base + 16 + g * 32;
+            let out_base = b * 256 + g * 64;
+            let mut l: usize = 0;
+            'deq_q4k_lanes: while l < 32 {
+                let q = row_bytes[qs_base + l];
+                let lo = (q & 0x0F) as i32;
+                let hi = (q >> 4) as i32;
+                out[out_base + l] = to_f32(d1 * i32_to_mn32(lo) - dm1);
+                out[out_base + 32 + l] = to_f32(d2 * i32_to_mn32(hi) - dm2);
+                l += 1;
+            }
+            g += 1;
+        }
+        b += 1;
+    }
+}
+
+pub fn dot_q4_k_ref(row_bytes: &[u8], x: &[f32]) -> f32
+    requires { length x.now % specs.QK_K ≡ 0 }
+    requires { length row_bytes.now ≡ specs.q4_k_row_bytes (length x.now) }
+{
+    let n_blocks = x.len() / 256;
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'dot_q4k_ref_blocks: while b < n_blocks {
+        let base = b * 144;
+        let d_bits = (row_bytes[base] as u16) | ((row_bytes[base + 1] as u16) << 8);
+        let dmin_bits = (row_bytes[base + 2] as u16) | ((row_bytes[base + 3] as u16) << 8);
+        let d = MaybeNan::<f32>::new(f16_to_f32(d_bits));
+        let dmin = MaybeNan::<f32>::new(f16_to_f32(dmin_bits));
+        let sc_slice = &row_bytes[base + 4..base + 16];
+        let mut g: usize = 0;
+        'dot_q4k_ref_groups: while g < 4 {
+            let (sc0, m0) = decode_q4_k_scale_min(sc_slice, g * 2);
+            let (sc1, m1) = decode_q4_k_scale_min(sc_slice, g * 2 + 1);
+            let d1 = d * i32_to_mn32(sc0);
+            let dm1 = dmin * i32_to_mn32(m0);
+            let d2 = d * i32_to_mn32(sc1);
+            let dm2 = dmin * i32_to_mn32(m1);
+            let qs_base = base + 16 + g * 32;
+            let x_base = b * 256 + g * 64;
+            let mut acc0 = MaybeNan::<f32>::new(0.0f32);
+            let mut acc1 = MaybeNan::<f32>::new(0.0f32);
+            let mut l: usize = 0;
+            'dot_q4k_ref_lanes: while l < 32 {
+                let q = row_bytes[qs_base + l];
+                let lo = (q & 0x0F) as i32;
+                let hi = (q >> 4) as i32;
+                let x0 = MaybeNan::<f32>::new(x[x_base + l]);
+                let x1 = MaybeNan::<f32>::new(x[x_base + 32 + l]);
+                acc0 = acc0 + (d1 * i32_to_mn32(lo) - dm1) * x0;
+                acc1 = acc1 + (d2 * i32_to_mn32(hi) - dm2) * x1;
+                l += 1;
+            }
+            total = total + acc0 + acc1;
+            g += 1;
+        }
+        b += 1;
+    }
+    to_f32(total)
+}
+
+pub fn q4_k_matvec_ref(
+    weight_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires { n_cols % specs.QK_K ≡ 0 }
+    requires { length x.now ≡ n_cols }
+    requires { length out.old ≡ n_rows }
+    requires { length weight_bytes.now ≡ specs.q4_k_matrix_bytes n_rows n_cols }
+    ensures { length out.new ≡ n_rows }
+{
+    let row_stride = (n_cols / 256) * 144;
+    let mut r: usize = 0;
+    'q4k_mv_ref: while r < n_rows {
+        let start = r * row_stride;
+        out[r] = dot_q4_k_ref(&weight_bytes[start..start + row_stride], x);
+        r += 1;
+    }
+}
+
+/// AVX2 16-lane `i16` multiply + `i32` accumulate inner product for Q4_K x Q8_0.
+/// Each nibble lies in `[0, 15]` and `x_q` in `[-128, 127]`, so each product lies in
+/// `[-1920, 1905]` and pairwise `i16` sum lies in `[-3840, 3810]` (zero `i16` overflow).
+#[inline]
+fn dot_nibble_pair_i16_simd(qs32: &[u8], x_lo: &[i8], x_hi: &[i8]) -> (i32, i32)
+    requires { (32 ≤ length qs32.now) × (32 ≤ length x_lo.now) × (32 ≤ length x_hi.now) }
+{
+    let mask = Simd::<i16, 16>::splat(0x0F);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let q0 = Simd::<u8, 16>::from_slice(&qs32[0..16]).cast::<i16>();
+    let q1 = Simd::<u8, 16>::from_slice(&qs32[16..32]).cast::<i16>();
+
+    let lo0 = q0 & mask;
+    let lo1 = q1 & mask;
+    let xl0 = Simd::<i8, 16>::from_slice(&x_lo[0..16]).cast::<i16>();
+    let xl1 = Simd::<i8, 16>::from_slice(&x_lo[16..32]).cast::<i16>();
+    let plo = (lo0 * xl0 + lo1 * xl1).to_array();
+    let d_lo = (Simd::<i16, 8>::from_slice(&plo[0..8]).cast::<i32>()
+        + Simd::<i16, 8>::from_slice(&plo[8..16]).cast::<i32>())
+    .reduce_sum();
+
+    let hi0 = q0 >> sh4;
+    let hi1 = q1 >> sh4;
+    let xh0 = Simd::<i8, 16>::from_slice(&x_hi[0..16]).cast::<i16>();
+    let xh1 = Simd::<i8, 16>::from_slice(&x_hi[16..32]).cast::<i16>();
+    let phi = (hi0 * xh0 + hi1 * xh1).to_array();
+    let d_hi = (Simd::<i16, 8>::from_slice(&phi[0..8]).cast::<i32>()
+        + Simd::<i16, 8>::from_slice(&phi[8..16]).cast::<i32>())
+    .reduce_sum();
+
+    (d_lo, d_hi)
+}
+
+/// Fast Q4_K x Q8_0 SIMD dot product using `f16_lut` and precomputed `x_bsums`.
+#[inline]
+pub fn dot_q4_k_q8_0_simd(
+    row_bytes: &[u8],
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+) -> f32
+    requires {
+        (length x_quants.now % 256 ≡ 0)
+        × (length x_scales.now ≡ length x_quants.now / 32)
+        × (length x_bsums.now ≡ length x_quants.now / 32)
+        × (length row_bytes.now ≡ specs.q4_k_row_bytes (length x_quants.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = x_quants.len() / 256;
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'dot_q4kq8_blocks: while b < n_blocks {
+        let base = b * 144;
+        let d_idx = (row_bytes[base] as usize) | ((row_bytes[base + 1] as usize) << 8);
+        let dmin_idx = (row_bytes[base + 2] as usize) | ((row_bytes[base + 3] as usize) << 8);
+        let d = MaybeNan::<f32>::new(f16_lut[d_idx]);
+        let dmin = MaybeNan::<f32>::new(f16_lut[dmin_idx]);
+        let sc_slice = &row_bytes[base + 4..base + 16];
+        let mut sum_pos = MaybeNan::<f32>::new(0.0f32);
+        let mut sum_min = MaybeNan::<f32>::new(0.0f32);
+        let mut g: usize = 0;
+        'dot_q4kq8_groups: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let (sc0, m0) = decode_q4_k_scale_min(sc_slice, is0);
+            let (sc1, m1) = decode_q4_k_scale_min(sc_slice, is1);
+            let qs_base = base + 16 + g * 32;
+            let x_base = b * 256 + g * 64;
+            let (dot0, dot1) = dot_nibble_pair_i16_simd(
+                &row_bytes[qs_base..qs_base + 32],
+                &x_quants[x_base..x_base + 32],
+                &x_quants[x_base + 32..x_base + 64],
+            );
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb0]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb1]);
+            sum_pos = sum_pos + xs0 * i32_to_mn32(sc0) * i32_to_mn32(dot0)
+                + xs1 * i32_to_mn32(sc1) * i32_to_mn32(dot1);
+            sum_min = sum_min + xs0 * i32_to_mn32(m0) * i32_to_mn32(x_bsums[sb0])
+                + xs1 * i32_to_mn32(m1) * i32_to_mn32(x_bsums[sb1]);
+            g += 1;
+        }
+        total = total + d * sum_pos - dmin * sum_min;
+        b += 1;
+    }
+    to_f32(total)
+}
+
+// ============================================================================
+// 2. Q6_K Reference Dequantization & Dot Product (256 elems / 210 bytes)
+// ============================================================================
+
+pub fn dequantize_q6_k_row(row_bytes: &[u8], out: &mut [f32])
+    requires { length out.old % specs.QK_K ≡ 0 }
+    requires { length row_bytes.now ≡ specs.q6_k_row_bytes (length out.old) }
+    ensures { length out.new ≡ length out.old }
+{
+    let n_blocks = out.len() / 256;
+    let mut b: usize = 0;
+    'deq_q6k_blocks: while b < n_blocks {
+        let base = b * 210;
+        let d_bits = (row_bytes[base + 208] as u16) | ((row_bytes[base + 209] as u16) << 8);
+        let d = MaybeNan::<f32>::new(f16_to_f32(d_bits));
+        let mut h: usize = 0;
+        'deq_q6k_halves: while h < 2 {
+            let ql_off = base + h * 64;
+            let qh_off = base + 128 + h * 32;
+            let sc_off = base + 192 + h * 8;
+            let y_off = b * 256 + h * 128;
+            let mut l: usize = 0;
+            'deq_q6k_lanes: while l < 32 {
+                let is = l / 16;
+                let ql0 = row_bytes[ql_off + l];
+                let ql1 = row_bytes[ql_off + 32 + l];
+                let qhv = row_bytes[qh_off + l];
+                let q1 = ((ql0 & 0x0F) as i32) + ((((qhv >> 0) & 3) as i32) * 16) - 32;
+                let q2 = ((ql1 & 0x0F) as i32) + ((((qhv >> 2) & 3) as i32) * 16) - 32;
+                let q3 = ((ql0 >> 4) as i32) + ((((qhv >> 4) & 3) as i32) * 16) - 32;
+                let q4 = ((ql1 >> 4) as i32) + ((((qhv >> 6) & 3) as i32) * 16) - 32;
+                let s1 = u8_to_i8_twos(row_bytes[sc_off + is]) as i32;
+                let s2 = u8_to_i8_twos(row_bytes[sc_off + is + 2]) as i32;
+                let s3 = u8_to_i8_twos(row_bytes[sc_off + is + 4]) as i32;
+                let s4 = u8_to_i8_twos(row_bytes[sc_off + is + 6]) as i32;
+                out[y_off + l] = to_f32(d * i32_to_mn32(s1 * q1));
+                out[y_off + 32 + l] = to_f32(d * i32_to_mn32(s2 * q2));
+                out[y_off + 64 + l] = to_f32(d * i32_to_mn32(s3 * q3));
+                out[y_off + 96 + l] = to_f32(d * i32_to_mn32(s4 * q4));
+                l += 1;
+            }
+            h += 1;
+        }
+        b += 1;
+    }
+}
+
+pub fn dot_q6_k_ref(row_bytes: &[u8], x: &[f32]) -> f32
+    requires { length x.now % specs.QK_K ≡ 0 }
+    requires { length row_bytes.now ≡ specs.q6_k_row_bytes (length x.now) }
+{
+    let n_blocks = x.len() / 256;
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'dot_q6k_ref_blocks: while b < n_blocks {
+        let base = b * 210;
+        let d_bits = (row_bytes[base + 208] as u16) | ((row_bytes[base + 209] as u16) << 8);
+        let d = MaybeNan::<f32>::new(f16_to_f32(d_bits));
+        let mut block_acc = MaybeNan::<f32>::new(0.0f32);
+        let mut h: usize = 0;
+        'dot_q6k_ref_halves: while h < 2 {
+            let ql_off = base + h * 64;
+            let qh_off = base + 128 + h * 32;
+            let sc_off = base + 192 + h * 8;
+            let y_off = b * 256 + h * 128;
+            let mut l: usize = 0;
+            'dot_q6k_ref_lanes: while l < 32 {
+                let is = l / 16;
+                let ql0 = row_bytes[ql_off + l];
+                let ql1 = row_bytes[ql_off + 32 + l];
+                let qhv = row_bytes[qh_off + l];
+                let q1 = ((ql0 & 0x0F) as i32) + ((((qhv >> 0) & 3) as i32) * 16) - 32;
+                let q2 = ((ql1 & 0x0F) as i32) + ((((qhv >> 2) & 3) as i32) * 16) - 32;
+                let q3 = ((ql0 >> 4) as i32) + ((((qhv >> 4) & 3) as i32) * 16) - 32;
+                let q4 = ((ql1 >> 4) as i32) + ((((qhv >> 6) & 3) as i32) * 16) - 32;
+                let s1 = u8_to_i8_twos(row_bytes[sc_off + is]) as i32;
+                let s2 = u8_to_i8_twos(row_bytes[sc_off + is + 2]) as i32;
+                let s3 = u8_to_i8_twos(row_bytes[sc_off + is + 4]) as i32;
+                let s4 = u8_to_i8_twos(row_bytes[sc_off + is + 6]) as i32;
+                block_acc = block_acc
+                    + i32_to_mn32(s1 * q1) * MaybeNan::<f32>::new(x[y_off + l])
+                    + i32_to_mn32(s2 * q2) * MaybeNan::<f32>::new(x[y_off + 32 + l])
+                    + i32_to_mn32(s3 * q3) * MaybeNan::<f32>::new(x[y_off + 64 + l])
+                    + i32_to_mn32(s4 * q4) * MaybeNan::<f32>::new(x[y_off + 96 + l]);
+                l += 1;
+            }
+            h += 1;
+        }
+        total = total + d * block_acc;
+        b += 1;
+    }
+    to_f32(total)
+}
+
+pub fn q6_k_matvec_ref(
+    weight_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires { n_cols % specs.QK_K ≡ 0 }
+    requires { length x.now ≡ n_cols }
+    requires { length out.old ≡ n_rows }
+    requires { length weight_bytes.now ≡ specs.q6_k_matrix_bytes n_rows n_cols }
+    ensures { length out.new ≡ n_rows }
+{
+    let row_stride = (n_cols / 256) * 210;
+    let mut r: usize = 0;
+    'q6k_mv_ref: while r < n_rows {
+        let start = r * row_stride;
+        out[r] = dot_q6_k_ref(&weight_bytes[start..start + row_stride], x);
+        r += 1;
+    }
+}
+
+#[inline]
+fn dot_16_i16_to_i32(a: Simd<i16, 16>, b: Simd<i16, 16>) -> i32 {
+    let p = (a * b).to_array();
+    (Simd::<i16, 8>::from_slice(&p[0..8]).cast::<i32>()
+        + Simd::<i16, 8>::from_slice(&p[8..16]).cast::<i32>())
+    .reduce_sum()
+}
+
+/// Fast Q6_K x Q8_0 SIMD dot product.
+/// Each 6-bit weight `q` lies in `[-32, 31]` and `x_q` in `[-128, 127]`, so every
+/// product `q * x_q` lies in `[-4096, 4096]` (strictly inside `i16`), widened to `i32`
+/// before summation.
+#[inline]
+pub fn dot_q6_k_q8_0_simd(
+    row_bytes: &[u8],
+    x_scales: &[f32],
+    x_quants: &[i8],
+    f16_lut: &[f32],
+) -> f32
+    requires {
+        (length x_quants.now % 256 ≡ 0)
+        × (length x_scales.now ≡ length x_quants.now / 32)
+        × (length row_bytes.now ≡ specs.q6_k_row_bytes (length x_quants.now))
+        × (length f16_lut.now ≡ 65536)
+    }
+{
+    let n_blocks = x_quants.len() / 256;
+    let m0f = Simd::<i16, 16>::splat(0x0F);
+    let m03 = Simd::<i16, 16>::splat(0x03);
+    let sh2 = Simd::<i16, 16>::splat(2);
+    let sh4 = Simd::<i16, 16>::splat(4);
+    let sh6 = Simd::<i16, 16>::splat(6);
+    let bias32 = Simd::<i16, 16>::splat(32);
+
+    let mut total = MaybeNan::<f32>::new(0.0f32);
+    let mut b: usize = 0;
+    'dot_q6kq8_blocks: while b < n_blocks {
+        let base = b * 210;
+        let d_idx = (row_bytes[base + 208] as usize) | ((row_bytes[base + 209] as usize) << 8);
+        let d = MaybeNan::<f32>::new(f16_lut[d_idx]);
+        let mut block_acc = MaybeNan::<f32>::new(0.0f32);
+        let mut h: usize = 0;
+        'dot_q6kq8_halves: while h < 2 {
+            let ql_off = base + h * 64;
+            let qh_off = base + 128 + h * 32;
+            let sc_off = base + 192 + h * 8;
+            let y_off = b * 256 + h * 128;
+            let sb_base = b * 8 + h * 4;
+            let xs0 = MaybeNan::<f32>::new(x_scales[sb_base]);
+            let xs1 = MaybeNan::<f32>::new(x_scales[sb_base + 1]);
+            let xs2 = MaybeNan::<f32>::new(x_scales[sb_base + 2]);
+            let xs3 = MaybeNan::<f32>::new(x_scales[sb_base + 3]);
+
+            let mut is: usize = 0;
+            'dot_q6kq8_sub: while is < 2 {
+                let l0 = is * 16;
+                let ql0 = Simd::<u8, 16>::from_slice(&row_bytes[ql_off + l0..ql_off + l0 + 16]).cast::<i16>();
+                let ql1 = Simd::<u8, 16>::from_slice(&row_bytes[ql_off + 32 + l0..ql_off + 32 + l0 + 16]).cast::<i16>();
+                let qhv = Simd::<u8, 16>::from_slice(&row_bytes[qh_off + l0..qh_off + l0 + 16]).cast::<i16>();
+
+                let q1 = ((ql0 & m0f) | ((qhv & m03) << sh4)) - bias32;
+                let q2 = ((ql1 & m0f) | (((qhv >> sh2) & m03) << sh4)) - bias32;
+                let q3 = ((ql0 >> sh4) | (((qhv >> sh4) & m03) << sh4)) - bias32;
+                let q4 = ((ql1 >> sh4) | (((qhv >> sh6) & m03) << sh4)) - bias32;
+
+                let x1 = Simd::<i8, 16>::from_slice(&x_quants[y_off + l0..y_off + l0 + 16]).cast::<i16>();
+                let x2 = Simd::<i8, 16>::from_slice(&x_quants[y_off + 32 + l0..y_off + 32 + l0 + 16]).cast::<i16>();
+                let x3 = Simd::<i8, 16>::from_slice(&x_quants[y_off + 64 + l0..y_off + 64 + l0 + 16]).cast::<i16>();
+                let x4 = Simd::<i8, 16>::from_slice(&x_quants[y_off + 96 + l0..y_off + 96 + l0 + 16]).cast::<i16>();
+
+                let d1 = dot_16_i16_to_i32(q1, x1);
+                let d2 = dot_16_i16_to_i32(q2, x2);
+                let d3 = dot_16_i16_to_i32(q3, x3);
+                let d4 = dot_16_i16_to_i32(q4, x4);
+
+                let s1 = u8_to_i8_twos(row_bytes[sc_off + is]) as i32;
+                let s2 = u8_to_i8_twos(row_bytes[sc_off + is + 2]) as i32;
+                let s3 = u8_to_i8_twos(row_bytes[sc_off + is + 4]) as i32;
+                let s4 = u8_to_i8_twos(row_bytes[sc_off + is + 6]) as i32;
+
+                block_acc = block_acc
+                    + xs0 * i32_to_mn32(s1) * i32_to_mn32(d1)
+                    + xs1 * i32_to_mn32(s2) * i32_to_mn32(d2)
+                    + xs2 * i32_to_mn32(s3) * i32_to_mn32(d3)
+                    + xs3 * i32_to_mn32(s4) * i32_to_mn32(d4);
+                is += 1;
+            }
+            h += 1;
+        }
+        total = total + d * block_acc;
+        b += 1;
+    }
+    to_f32(total)
+}
+
+// ============================================================================
+// 3. Proved Row-Range & Batched Prefill Kernels (Pool & GEMM Building Blocks)
+// ============================================================================
+
+pub fn q4_k_matvec_q8_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    x_bsums: &[i32],
+    f16_lut: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (n_cols % 256 ≡ 0)
+        × (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_quants.now ≡ n_cols)
+        × (length x_scales.now ≡ n_cols / 32)
+        × (length x_bsums.now ≡ n_cols / 32)
+        × (length weight_bytes.now ≡ specs.q4_k_matrix_bytes n_rows n_cols)
+        × (length f16_lut.now ≡ 65536)
+        × (length out.old ≡ row_end - row_start)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let row_stride = (n_cols / 256) * 144;
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'q4k_rows_q8: while i < count {
+        let r = row_start + i;
+        let off = r * row_stride;
+        out[i] = dot_q4_k_q8_0_simd(&weight_bytes[off..off + row_stride], x_scales, x_quants, x_bsums, f16_lut);
+        i += 1;
+    }
+}
+
+pub fn q6_k_matvec_q8_rows(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+    f16_lut: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (n_cols % 256 ≡ 0)
+        × (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_quants.now ≡ n_cols)
+        × (length x_scales.now ≡ n_cols / 32)
+        × (length weight_bytes.now ≡ specs.q6_k_matrix_bytes n_rows n_cols)
+        × (length f16_lut.now ≡ 65536)
+        × (length out.old ≡ row_end - row_start)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let row_stride = (n_cols / 256) * 210;
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'q6k_rows_q8: while i < count {
+        let r = row_start + i;
+        let off = r * row_stride;
+        out[i] = dot_q6_k_q8_0_simd(&weight_bytes[off..off + row_stride], x_scales, x_quants, f16_lut);
+        i += 1;
+    }
+}
+
+/// Batched Q4_K x Q8_0 GEMM over weight rows `[row_start, row_end)` and `batch_len` tokens.
+/// Loops over weight rows on the outside so each quantized weight row stays hot in L1 across
+/// all `batch_len` tokens; writes sequentially to `out[(r - row_start) * batch_len + t]`.
+/// Proved batch matrix slice addressing tied directly to `specs.batch_slice_start`.
+pub fn batch_slice_index(t: usize, batch_len: usize, width: usize, total_len: usize) -> usize
+    requires {
+        (t < batch_len)
+        × (total_len ≡ specs.batch_slice_start batch_len width)
+    }
+    ensures {
+        (result ≡ specs.batch_slice_start t width)
+        × (result + width ≤ total_len)
+    }
+{
+    t * width
+}
+
+pub fn q4_k_batch_rows_q8(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_scales_batch: &[f32],
+    x_quants_batch: &[i8],
+    x_bsums_batch: &[i32],
+    f16_lut: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (n_cols % 256 ≡ 0)
+        × (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_quants_batch.now ≡ specs.batch_slice_start batch_len n_cols)
+        × (length x_scales_batch.now ≡ specs.batch_slice_start batch_len (n_cols / 32))
+        × (length x_bsums_batch.now ≡ specs.batch_slice_start batch_len (n_cols / 32))
+        × (length weight_bytes.now ≡ specs.q4_k_matrix_bytes n_rows n_cols)
+        × (length f16_lut.now ≡ 65536)
+        × (length out.old ≡ specs.batch_slice_start (row_end - row_start) batch_len)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let row_stride = (n_cols / 256) * 144;
+    let n_q8_blocks = n_cols / 32;
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'q4k_batch_r: while i < count {
+        let r = row_start + i;
+        let w_off = r * row_stride;
+        let w_row = &weight_bytes[w_off..w_off + row_stride];
+        let out_row_base = batch_slice_index(i, count, batch_len, out.len());
+        let mut t: usize = 0;
+        'q4k_batch_t: while t < batch_len {
+            let s_off = batch_slice_index(t, batch_len, n_q8_blocks, x_scales_batch.len());
+            let q_off = batch_slice_index(t, batch_len, n_cols, x_quants_batch.len());
+            out[out_row_base + t] = dot_q4_k_q8_0_simd(
+                w_row,
+                &x_scales_batch[s_off..s_off + n_q8_blocks],
+                &x_quants_batch[q_off..q_off + n_cols],
+                &x_bsums_batch[s_off..s_off + n_q8_blocks],
+                f16_lut,
+            );
+            t += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Batched Q6_K x Q8_0 GEMM over weight rows `[row_start, row_end)` and `batch_len` tokens.
+pub fn q6_k_batch_rows_q8(
+    weight_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_scales_batch: &[f32],
+    x_quants_batch: &[i8],
+    f16_lut: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (n_cols % 256 ≡ 0)
+        × (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (length x_quants_batch.now ≡ specs.batch_slice_start batch_len n_cols)
+        × (length x_scales_batch.now ≡ specs.batch_slice_start batch_len (n_cols / 32))
+        × (length weight_bytes.now ≡ specs.q6_k_matrix_bytes n_rows n_cols)
+        × (length f16_lut.now ≡ 65536)
+        × (length out.old ≡ specs.batch_slice_start (row_end - row_start) batch_len)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let row_stride = (n_cols / 256) * 210;
+    let n_q8_blocks = n_cols / 32;
+    let count = row_end - row_start;
+    let mut i: usize = 0;
+    'q6k_batch_r: while i < count {
+        let r = row_start + i;
+        let w_off = r * row_stride;
+        let w_row = &weight_bytes[w_off..w_off + row_stride];
+        let out_row_base = batch_slice_index(i, count, batch_len, out.len());
+        let mut t: usize = 0;
+        'q6k_batch_t: while t < batch_len {
+            let s_off = batch_slice_index(t, batch_len, n_q8_blocks, x_scales_batch.len());
+            let q_off = batch_slice_index(t, batch_len, n_cols, x_quants_batch.len());
+            out[out_row_base + t] = dot_q6_k_q8_0_simd(
+                w_row,
+                &x_scales_batch[s_off..s_off + n_q8_blocks],
+                &x_quants_batch[q_off..q_off + n_cols],
+                f16_lut,
+            );
+            t += 1;
+        }
+        i += 1;
+    }
+}

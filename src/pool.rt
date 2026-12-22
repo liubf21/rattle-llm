@@ -1,0 +1,1202 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Zero-`unsafe` Persistent Thread Pool, Batched Prefill GEMM Coordinator, and
+// `pread64` Parallel / Streaming Weight Loader for `rattle_llm_cli`.
+//
+// All mathematical operators execute inside the 100% `#![total]` AnTT-proved
+// `rattle_llm` library via zero-precondition checked entrypoints.
+
+use rattle_llm::gguf::DEFAULT_MAX_FILE_BYTES;
+use rattle_llm::model::{Qwen2Config, TensorRef};
+use rattle_llm::ops::is_finite_f32;
+use rattle_llm::ops_fast::{
+    Qwen2Engine, batch_matmul_tensor_slice_rows_preq, checked_argmax, checked_quantize_q8_bsums,
+    checked_rmsnorm_fast, checked_rmsnorm_heads, checked_rope_neox, checked_swiglu_fast,
+    checked_vec_add_fast, decode_embedding_row_bytes, matmul_tensor_slice_rows_preq,
+    read_1d_tensor_slice,
+};
+use rattle_llm::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
+use core::hint::spin_loop;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::thread;
+
+// ============================================================================
+// 1. Weight Storage Abstraction: Parallel `pread64` In-Memory or Streaming
+// ============================================================================
+
+pub enum WeightStore {
+    InMemory(Vec<u8>),
+    Streaming { file: File, file_len: usize },
+}
+
+impl WeightStore {
+    pub fn load_tensor_into<'a>(&'a self, t: TensorRef, scratch: &'a mut Vec<u8>) -> Result<&'a [u8], &'static str> {
+        match self {
+            WeightStore::InMemory(data) => {
+                let end = t.abs_offset.checked_add(t.byte_len).ok_or("tensor offset overflow")?;
+                if end > data.len() {
+                    return Err("tensor out of bounds");
+                }
+                Ok(&data[t.abs_offset..end])
+            }
+            WeightStore::Streaming { file, file_len } => {
+                let end = t.abs_offset.checked_add(t.byte_len).ok_or("tensor offset overflow")?;
+                if end > *file_len {
+                    return Err("tensor out of bounds");
+                }
+                if scratch.len() < t.byte_len {
+                    scratch.resize(t.byte_len, 0u8);
+                }
+                file.read_exact_at(&mut scratch[..t.byte_len], t.abs_offset as u64)
+                    .map_err(|_| "pread64 failed")?;
+                Ok(&scratch[..t.byte_len])
+            }
+        }
+    }
+
+    pub fn load_embedding_row(
+        &self,
+        embd: TensorRef,
+        token: usize,
+        out: &mut [f32],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let row_bytes = embedding_row_bytes(embd.ggml_type, embd.n_cols)?;
+        let row_off = embd
+            .abs_offset
+            .checked_add(token.checked_mul(row_bytes).ok_or("embd offset overflow")?)
+            .ok_or("embd offset overflow")?;
+        let end = row_off.checked_add(row_bytes).ok_or("embd offset overflow")?;
+        let slice: &[u8] = match self {
+            WeightStore::InMemory(data) => {
+                if end > data.len() {
+                    return Err("embd row out of bounds");
+                }
+                &data[row_off..end]
+            }
+            WeightStore::Streaming { file, file_len } => {
+                if end > *file_len {
+                    return Err("embd row out of bounds");
+                }
+                if scratch.len() < row_bytes {
+                    scratch.resize(row_bytes, 0u8);
+                }
+                file.read_exact_at(&mut scratch[..row_bytes], row_off as u64)
+                    .map_err(|_| "pread64 embd failed")?;
+                &scratch[..row_bytes]
+            }
+        };
+        if !decode_embedding_row_bytes(slice, embd.ggml_type, out) {
+            return Err("embedding row decode failed");
+        }
+        Ok(())
+    }
+}
+
+fn embedding_row_bytes(ggml_type: u32, n_cols: usize) -> Result<usize, &'static str> {
+    if ggml_type == GGML_TYPE_Q8_0 {
+        if n_cols % 32 != 0 {
+            return Err("bad Q8_0 cols");
+        }
+        Ok((n_cols / 32) * 34)
+    } else if ggml_type == GGML_TYPE_Q4_K {
+        if n_cols % 256 != 0 {
+            return Err("bad Q4_K cols");
+        }
+        Ok((n_cols / 256) * 144)
+    } else if ggml_type == GGML_TYPE_Q6_K {
+        if n_cols % 256 != 0 {
+            return Err("bad Q6_K cols");
+        }
+        Ok((n_cols / 256) * 210)
+    } else if ggml_type == GGML_TYPE_F16 {
+        n_cols.checked_mul(2).ok_or("overflow")
+    } else if ggml_type == GGML_TYPE_F32 {
+        n_cols.checked_mul(4).ok_or("overflow")
+    } else {
+        Err("unsupported embedding type")
+    }
+}
+
+/// Reads only a prefix of the GGUF file via `pread64` for O(header) RAM `inspect` or `--stream`.
+pub fn read_header_prefix_pread(path: &str, max_bytes: usize) -> Result<(Vec<u8>, usize), &'static str> {
+    let meta = fs::metadata(path).map_err(|_| "cannot stat model file")?;
+    let len_u64 = meta.len();
+    if len_u64 > DEFAULT_MAX_FILE_BYTES {
+        return Err("model file exceeds DEFAULT_MAX_FILE_BYTES budget");
+    }
+    let total = len_u64 as usize;
+    let take = if total < max_bytes { total } else { max_bytes };
+    let file = File::open(path).map_err(|_| "cannot open model file")?;
+    let mut buf = vec![0u8; take];
+    if take > 0 {
+        file.read_exact_at(buf.as_mut_slice(), 0)
+            .map_err(|_| "pread64 header failed")?;
+    }
+    Ok((buf, total))
+}
+
+/// Opens a GGUF file in single-allocation parallel `pread64` mode (zero 2x realloc peak).
+pub fn load_file_parallel_pread(path: &str, threads: usize) -> Result<Vec<u8>, &'static str> {
+    let meta = fs::metadata(path).map_err(|_| "cannot stat model file")?;
+    let len_u64 = meta.len();
+    if len_u64 > DEFAULT_MAX_FILE_BYTES {
+        return Err("model file exceeds DEFAULT_MAX_FILE_BYTES budget");
+    }
+    let total = len_u64 as usize;
+    let file = File::open(path).map_err(|_| "cannot open model file")?;
+    let mut buf = vec![0u8; total];
+    if total == 0 {
+        return Ok(buf);
+    }
+    let n_io = if total < 16 * 1024 * 1024 || threads <= 1 {
+        1
+    } else if threads > 8 {
+        8
+    } else {
+        threads
+    };
+    if n_io == 1 {
+        file.read_exact_at(buf.as_mut_slice(), 0)
+            .map_err(|_| "pread64 file failed")?;
+        return Ok(buf);
+    }
+    let chunk_size = (total + n_io - 1) / n_io;
+    let ok = Mutex::new(true);
+    let file_ref = &file;
+    let ok_ref = &ok;
+    thread::scope(|s| {
+        let mut rest = buf.as_mut_slice();
+        let mut offset: usize = 0;
+        while !rest.is_empty() {
+            let take = if rest.len() > chunk_size { chunk_size } else { rest.len() };
+            let (chunk, next) = rest.split_at_mut(take);
+            let off_u64 = offset as u64;
+            s.spawn(move || {
+                if file_ref.read_exact_at(chunk, off_u64).is_err() {
+                    if let Ok(mut g) = ok_ref.lock() {
+                        *g = false;
+                    }
+                }
+            });
+            offset += take;
+            rest = next;
+        }
+    });
+    if !*ok.lock().unwrap() {
+        return Err("parallel pread64 failed");
+    }
+    Ok(buf)
+}
+
+/// Opens a GGUF file in `--stream` mode (on-demand `pread64` tensor streaming;
+/// memory footprint O(max_tensor_bytes + KV_cache + batch_scratch + tokenizer_state)).
+pub fn open_streaming_store(path: &str) -> Result<WeightStore, &'static str> {
+    let meta = fs::metadata(path).map_err(|_| "cannot stat model file")?;
+    let len_u64 = meta.len();
+    if len_u64 > DEFAULT_MAX_FILE_BYTES {
+        return Err("model file exceeds DEFAULT_MAX_FILE_BYTES budget");
+    }
+    let file = File::open(path).map_err(|_| "cannot open model file")?;
+    Ok(WeightStore::Streaming {
+        file,
+        file_len: len_u64 as usize,
+    })
+}
+
+// ============================================================================
+// 2. Persistent Zero-`unsafe` Worker Pool (Barrier + RwLock + Per-Worker Slots)
+// ============================================================================
+
+struct Job {
+    stop: bool,
+    tensor: TensorRef,
+    use_stream_buf: bool,
+    stream_buf: Vec<u8>,
+    batch_len: usize,
+    x_f32: Vec<f32>,
+    x_scales: Vec<f32>,
+    x_quants: Vec<i8>,
+    x_bsums: Vec<i32>,
+    argmax_only: bool,
+}
+
+fn needs_q8_act(t: TensorRef) -> bool {
+    t.ggml_type == GGML_TYPE_Q8_0 || t.ggml_type == GGML_TYPE_Q4_K || t.ggml_type == GGML_TYPE_Q6_K
+}
+
+struct WorkerSlot {
+    out: Vec<f32>,
+    best_idx: usize,
+    best_val: f32,
+    ok: bool,
+    has_non_finite: bool,
+}
+
+struct SharedPool<'a> {
+    threads: usize,
+    store: &'a WeightStore,
+    f16_lut: &'a [f32],
+    epoch: AtomicUsize,
+    done: AtomicUsize,
+    job: RwLock<Job>,
+    slots: Vec<Mutex<WorkerSlot>>,
+}
+
+struct PoolScratch {
+    x: Vec<f32>,
+    xb: Vec<f32>,
+    xb2: Vec<f32>,
+    norm_buf: Vec<f32>,
+    q_bias_buf: Vec<f32>,
+    head_norm_buf: Vec<f32>,
+    kv_bias_buf: Vec<f32>,
+    q: Vec<f32>,
+    att_out: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    att: Vec<f32>,
+    logits: Vec<f32>,
+    dim_scales: Vec<f32>,
+    dim_quants: Vec<i8>,
+    dim_bsums: Vec<i32>,
+    q_dim_scales: Vec<f32>,
+    q_dim_quants: Vec<i8>,
+    q_dim_bsums: Vec<i32>,
+    inter_scales: Vec<f32>,
+    inter_quants: Vec<i8>,
+    inter_bsums: Vec<i32>,
+}
+
+impl PoolScratch {
+    fn new(cfg: &Qwen2Config) -> PoolScratch {
+        PoolScratch {
+            x: vec![0.0f32; cfg.dim],
+            xb: vec![0.0f32; cfg.dim],
+            xb2: vec![0.0f32; cfg.dim],
+            norm_buf: vec![0.0f32; cfg.dim],
+            q_bias_buf: vec![0.0f32; cfg.q_dim],
+            head_norm_buf: vec![0.0f32; cfg.head_dim],
+            kv_bias_buf: vec![0.0f32; cfg.kv_dim],
+            q: vec![0.0f32; cfg.q_dim],
+            att_out: vec![0.0f32; cfg.q_dim],
+            k: vec![0.0f32; cfg.kv_dim],
+            v: vec![0.0f32; cfg.kv_dim],
+            hb: vec![0.0f32; cfg.intermediate_size],
+            hb2: vec![0.0f32; cfg.intermediate_size],
+            att: vec![0.0f32; cfg.max_seq_len],
+            logits: vec![0.0f32; cfg.vocab_size],
+            dim_scales: vec![0.0f32; cfg.dim / 32],
+            dim_quants: vec![0i8; cfg.dim],
+            dim_bsums: vec![0i32; cfg.dim / 32],
+            q_dim_scales: vec![0.0f32; cfg.q_dim / 32],
+            q_dim_quants: vec![0i8; cfg.q_dim],
+            q_dim_bsums: vec![0i32; cfg.q_dim / 32],
+            inter_scales: vec![0.0f32; cfg.intermediate_size / 32],
+            inter_quants: vec![0i8; cfg.intermediate_size],
+            inter_bsums: vec![0i32; cfg.intermediate_size / 32],
+        }
+    }
+}
+
+
+impl<'a> SharedPool<'a> {
+    fn wake_and_wait(&self, run_main: bool) {
+        let workers = self.threads - 1;
+        self.done.store(0, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if run_main {
+            let j = self.job.read().unwrap();
+            run_worker_slice(self, 0, &j);
+        }
+        let mut spins: usize = 0;
+        while self.done.load(Ordering::Acquire) < workers {
+            spin_loop();
+            spins += 1;
+            if spins > 500_000 {
+                thread::yield_now();
+                spins = 0;
+            }
+        }
+    }
+}
+
+fn row_partition(n_rows: usize, tid: usize, threads: usize) -> (usize, usize) {
+    let base = n_rows / threads;
+    let rem = n_rows % threads;
+    let start = tid * base + if tid < rem { tid } else { rem };
+    let len = base + if tid < rem { 1 } else { 0 };
+    (start, start + len)
+}
+
+fn run_worker_slice(shared: &SharedPool<'_>, tid: usize, job: &Job) {
+    let t = job.tensor;
+    let (r0, r1) = row_partition(t.n_rows, tid, shared.threads);
+    let rows = r1 - r0;
+    let mut slot = shared.slots[tid].lock().unwrap();
+    if rows == 0 {
+        slot.ok = true;
+        slot.has_non_finite = false;
+        slot.best_idx = 0;
+        slot.best_val = 0.0f32;
+        return;
+    }
+    let tensor_bytes: &[u8] = if job.use_stream_buf {
+        &job.stream_buf[..t.byte_len]
+    } else {
+        match shared.store {
+            WeightStore::InMemory(data) => &data[t.abs_offset..t.abs_offset + t.byte_len],
+            WeightStore::Streaming { .. } => &job.stream_buf[..t.byte_len],
+        }
+    };
+    let need = rows * job.batch_len;
+    if slot.out.len() < need {
+        slot.out.resize(need, 0.0f32);
+    }
+    let want_q8 = needs_q8_act(t);
+    let ok = if job.batch_len == 1 {
+        let (xs, xq, xb): (&[f32], &[i8], &[i32]) = if want_q8 {
+            (&job.x_scales[..t.n_cols / 32], &job.x_quants[..t.n_cols], &job.x_bsums[..t.n_cols / 32])
+        } else {
+            (&[], &[], &[])
+        };
+        matmul_tensor_slice_rows_preq(
+            tensor_bytes,
+            t,
+            r0,
+            r1,
+            &job.x_f32[..t.n_cols],
+            xs,
+            xq,
+            xb,
+            shared.f16_lut,
+            &mut slot.out[..rows],
+        )
+    } else {
+        let qn = job.batch_len * t.n_cols;
+        let (xs, xq, xb): (&[f32], &[i8], &[i32]) = if want_q8 {
+            let sb = job.batch_len * (t.n_cols / 32);
+            (&job.x_scales[..sb], &job.x_quants[..qn], &job.x_bsums[..sb])
+        } else {
+            (&[], &[], &[])
+        };
+        batch_matmul_tensor_slice_rows_preq(
+            tensor_bytes,
+            t,
+            r0,
+            r1,
+            job.batch_len,
+            &job.x_f32[..qn],
+            xs,
+            xq,
+            xb,
+            shared.f16_lut,
+            &mut slot.out[..need],
+        )
+    };
+    slot.ok = ok;
+    slot.has_non_finite = false;
+    if ok && job.argmax_only && job.batch_len == 1 {
+        let first = slot.out[0];
+        if !is_finite_f32(first) {
+            slot.has_non_finite = true;
+            slot.ok = false;
+        } else {
+            let mut best_i = 0usize;
+            let mut best_v = first;
+            let mut bad = false;
+            let mut i = 1usize;
+            while i < rows {
+                let v = slot.out[i];
+                if !is_finite_f32(v) {
+                    bad = true;
+                    break;
+                }
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+                i += 1;
+            }
+            if bad {
+                slot.has_non_finite = true;
+                slot.ok = false;
+            } else {
+                slot.best_idx = r0 + best_i;
+                slot.best_val = best_v;
+            }
+        }
+    }
+}
+
+pub struct PoolHandle<'a> {
+    shared: &'a SharedPool<'a>,
+    stream_tmp: Vec<u8>,
+    sc: PoolScratch,
+}
+
+impl<'a> PoolHandle<'a> {
+    pub fn logit_at(&self, idx: usize) -> f32 {
+        if idx < self.sc.logits.len() {
+            self.sc.logits[idx]
+        } else {
+            0.0f32
+        }
+    }
+
+    fn prepare_job_tensor(&mut self, j: &mut Job, t: TensorRef) -> Result<(), &'static str> {
+        j.tensor = t;
+        match self.shared.store {
+            WeightStore::InMemory(_) => {
+                j.use_stream_buf = false;
+                Ok(())
+            }
+            WeightStore::Streaming { file, file_len } => {
+                let end = t.abs_offset.checked_add(t.byte_len).ok_or("tensor offset overflow")?;
+                if end > *file_len {
+                    return Err("tensor out of bounds");
+                }
+                if j.stream_buf.len() < t.byte_len {
+                    j.stream_buf.resize(t.byte_len, 0u8);
+                }
+                file.read_exact_at(&mut j.stream_buf[..t.byte_len], t.abs_offset as u64)
+                    .map_err(|_| "pread64 tensor failed")?;
+                j.use_stream_buf = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn dispatch_matmul_preq(
+        &mut self,
+        t: TensorRef,
+        x: &[f32],
+        x_scales: &[f32],
+        x_quants: &[i8],
+        x_bsums: &[i32],
+        out: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let want_q8 = needs_q8_act(t);
+        if self.shared.threads <= 1 {
+            let slice = self.shared.store.load_tensor_into(t, &mut self.stream_tmp)?;
+            let (xs, xq, xb): (&[f32], &[i8], &[i32]) = if want_q8 {
+                (x_scales, x_quants, x_bsums)
+            } else {
+                (&[], &[], &[])
+            };
+            if !matmul_tensor_slice_rows_preq(
+                slice,
+                t,
+                0,
+                t.n_rows,
+                x,
+                xs,
+                xq,
+                xb,
+                self.shared.f16_lut,
+                out,
+            ) {
+                return Err("matmul_tensor_slice_rows_preq failed");
+            }
+            return Ok(());
+        }
+        {
+            let mut j = self.shared.job.write().unwrap();
+            j.stop = false;
+            j.batch_len = 1;
+            j.argmax_only = false;
+            self.prepare_job_tensor(&mut j, t)?;
+            j.x_f32.clear();
+            j.x_f32.extend_from_slice(x);
+            j.x_scales.clear();
+            j.x_quants.clear();
+            j.x_bsums.clear();
+            if want_q8 {
+                j.x_scales.extend_from_slice(x_scales);
+                j.x_quants.extend_from_slice(x_quants);
+                j.x_bsums.extend_from_slice(x_bsums);
+            }
+        }
+        self.shared.wake_and_wait(true);
+
+        for tid in 0..self.shared.threads {
+            let (r0, r1) = row_partition(t.n_rows, tid, self.shared.threads);
+            let rows = r1 - r0;
+            if rows == 0 {
+                continue;
+            }
+            let slot = self.shared.slots[tid].lock().unwrap();
+            if !slot.ok {
+                return Err("worker matmul failed");
+            }
+            out[r0..r1].copy_from_slice(&slot.out[..rows]);
+        }
+        Ok(())
+    }
+
+    fn dispatch_lm_head(
+        &mut self,
+        t: TensorRef,
+        x: &[f32],
+        x_scales: &[f32],
+        x_quants: &[i8],
+        x_bsums: &[i32],
+        logits_out: &mut [f32],
+        need_full_logits: bool,
+    ) -> Result<(usize, f32), &'static str> {
+        if self.shared.threads <= 1 || need_full_logits {
+            self.dispatch_matmul_preq(t, x, x_scales, x_quants, x_bsums, logits_out)?;
+            let best = checked_argmax(logits_out).ok_or("non-finite or empty logits")?;
+            return Ok((best, logits_out[best]));
+        }
+        let want_q8 = needs_q8_act(t);
+        {
+            let mut j = self.shared.job.write().unwrap();
+            j.stop = false;
+            j.batch_len = 1;
+            j.argmax_only = true;
+            self.prepare_job_tensor(&mut j, t)?;
+            j.x_f32.clear();
+            j.x_f32.extend_from_slice(x);
+            j.x_scales.clear();
+            j.x_quants.clear();
+            j.x_bsums.clear();
+            if want_q8 {
+                j.x_scales.extend_from_slice(x_scales);
+                j.x_quants.extend_from_slice(x_quants);
+                j.x_bsums.extend_from_slice(x_bsums);
+            }
+        }
+        self.shared.wake_and_wait(true);
+
+        let mut have_best = false;
+        let mut best_id = 0usize;
+        let mut best_val = 0.0f32;
+        for tid in 0..self.shared.threads {
+            let (r0, r1) = row_partition(t.n_rows, tid, self.shared.threads);
+            if r0 == r1 {
+                continue;
+            }
+            let slot = self.shared.slots[tid].lock().unwrap();
+            if slot.has_non_finite {
+                return Err("non-finite logits detected");
+            }
+            if !slot.ok {
+                return Err("worker lm_head failed");
+            }
+            if !is_finite_f32(slot.best_val) {
+                return Err("non-finite logits detected");
+            }
+            if !have_best || slot.best_val > best_val || (slot.best_val == best_val && slot.best_idx < best_id) {
+                best_val = slot.best_val;
+                best_id = slot.best_idx;
+                have_best = true;
+            }
+        }
+        if !have_best {
+            return Err("empty logits");
+        }
+        if best_id < logits_out.len() {
+            logits_out[best_id] = best_val;
+        }
+        Ok((best_id, best_val))
+    }
+
+    fn dispatch_batch_matmul(
+        &mut self,
+        t: TensorRef,
+        batch_len: usize,
+        x_batch: &[f32],
+        x_scales_batch: &[f32],
+        x_quants_batch: &[i8],
+        x_bsums_batch: &[i32],
+        out_batch: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let n_rows = t.n_rows;
+        let want_q8 = needs_q8_act(t);
+        if self.shared.threads <= 1 {
+            let slice = self.shared.store.load_tensor_into(t, &mut self.stream_tmp)?;
+            let mut slot = self.shared.slots[0].lock().unwrap();
+            let need = n_rows * batch_len;
+            if slot.out.len() < need {
+                slot.out.resize(need, 0.0f32);
+            }
+            let (xs, xq, xb): (&[f32], &[i8], &[i32]) = if want_q8 {
+                (x_scales_batch, x_quants_batch, x_bsums_batch)
+            } else {
+                (&[], &[], &[])
+            };
+            if !batch_matmul_tensor_slice_rows_preq(
+                slice,
+                t,
+                0,
+                n_rows,
+                batch_len,
+                x_batch,
+                xs,
+                xq,
+                xb,
+                self.shared.f16_lut,
+                &mut slot.out[..need],
+            ) {
+                return Err("batch_matmul_tensor_slice_rows_preq failed");
+            }
+            for r in 0..n_rows {
+                let src_base = r * batch_len;
+                for tok in 0..batch_len {
+                    out_batch[tok * n_rows + r] = slot.out[src_base + tok];
+                }
+            }
+            return Ok(());
+        }
+        {
+            let mut j = self.shared.job.write().unwrap();
+            j.stop = false;
+            j.batch_len = batch_len;
+            j.argmax_only = false;
+            self.prepare_job_tensor(&mut j, t)?;
+            j.x_f32.clear();
+            j.x_f32.extend_from_slice(x_batch);
+            j.x_scales.clear();
+            j.x_quants.clear();
+            j.x_bsums.clear();
+            if want_q8 {
+                j.x_scales.extend_from_slice(x_scales_batch);
+                j.x_quants.extend_from_slice(x_quants_batch);
+                j.x_bsums.extend_from_slice(x_bsums_batch);
+            }
+        }
+        self.shared.wake_and_wait(true);
+
+        for tid in 0..self.shared.threads {
+            let (r0, r1) = row_partition(n_rows, tid, self.shared.threads);
+            let rows = r1 - r0;
+            if rows == 0 {
+                continue;
+            }
+            let slot = self.shared.slots[tid].lock().unwrap();
+            if !slot.ok {
+                return Err("worker batch matmul failed");
+            }
+            for i in 0..rows {
+                let r = r0 + i;
+                let src_base = i * batch_len;
+                for tok in 0..batch_len {
+                    out_batch[tok * n_rows + r] = slot.out[src_base + tok];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_1d_into(&mut self, t: TensorRef, dst: &mut [f32]) -> Result<(), &'static str> {
+        let slice = self.shared.store.load_tensor_into(t, &mut self.stream_tmp)?;
+        if !read_1d_tensor_slice(slice, t, dst) {
+            return Err("read_1d_tensor_slice failed");
+        }
+        Ok(())
+    }
+
+    /// Single-token forward step executed on the persistent thread pool.
+    pub fn step_decode(
+        &mut self,
+        engine: &mut Qwen2Engine,
+        token: usize,
+        pos: usize,
+        compute_logits: bool,
+        need_full_logits: bool,
+    ) -> Result<(usize, f32), &'static str> {
+        let cfg = engine.cfg;
+        if token >= cfg.vocab_size || pos >= cfg.max_seq_len {
+            return Err("token or pos out of bounds");
+        }
+        // Temporarily swap scratch out so we can pass `&mut self` cleanly to dispatch helpers
+        let mut sc = PoolScratch {
+            x: Vec::new(),
+            xb: Vec::new(),
+            xb2: Vec::new(),
+            norm_buf: Vec::new(),
+            q_bias_buf: Vec::new(),
+            head_norm_buf: Vec::new(),
+            kv_bias_buf: Vec::new(),
+            q: Vec::new(),
+            att_out: Vec::new(),
+            k: Vec::new(),
+            v: Vec::new(),
+            hb: Vec::new(),
+            hb2: Vec::new(),
+            att: Vec::new(),
+            logits: Vec::new(),
+            dim_scales: Vec::new(),
+            dim_quants: Vec::new(),
+            dim_bsums: Vec::new(),
+            q_dim_scales: Vec::new(),
+            q_dim_quants: Vec::new(),
+            q_dim_bsums: Vec::new(),
+            inter_scales: Vec::new(),
+            inter_quants: Vec::new(),
+            inter_bsums: Vec::new(),
+        };
+        std::mem::swap(&mut self.sc, &mut sc);
+
+        let res = self.step_decode_inner(engine, &mut sc, token, pos, compute_logits, need_full_logits);
+        std::mem::swap(&mut self.sc, &mut sc);
+        res
+    }
+
+    fn step_decode_inner(
+        &mut self,
+        engine: &mut Qwen2Engine,
+        sc: &mut PoolScratch,
+        token: usize,
+        pos: usize,
+        compute_logits: bool,
+        need_full_logits: bool,
+    ) -> Result<(usize, f32), &'static str> {
+        let cfg = engine.cfg;
+        self.shared.store.load_embedding_row(
+            engine.weights.token_embd,
+            token,
+            sc.x.as_mut_slice(),
+            &mut self.stream_tmp,
+        )?;
+
+        for layer in 0..cfg.n_layers {
+            let lw = engine.weights.layers[layer];
+            self.load_1d_into(lw.attn_norm, sc.norm_buf.as_mut_slice())?;
+            if !checked_rmsnorm_fast(sc.xb.as_mut_slice(), sc.x.as_slice(), sc.norm_buf.as_slice(), cfg.rms_norm_eps) {
+                return Err("rmsnorm failed");
+            }
+            if needs_q8_act(lw.attn_q) || needs_q8_act(lw.attn_k) || needs_q8_act(lw.attn_v) {
+                if !checked_quantize_q8_bsums(sc.xb.as_slice(), sc.dim_scales.as_mut_slice(), sc.dim_quants.as_mut_slice(), sc.dim_bsums.as_mut_slice()) {
+                    return Err("quantize failed");
+                }
+            }
+            self.dispatch_matmul_preq(lw.attn_q, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.q.as_mut_slice())?;
+            self.dispatch_matmul_preq(lw.attn_k, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.k.as_mut_slice())?;
+            self.dispatch_matmul_preq(lw.attn_v, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.v.as_mut_slice())?;
+
+            if let Some(qb) = lw.attn_q_bias {
+                self.load_1d_into(qb, sc.q_bias_buf.as_mut_slice())?;
+                checked_vec_add_fast(sc.q.as_mut_slice(), sc.q_bias_buf.as_slice());
+            }
+            if let Some(kb) = lw.attn_k_bias {
+                self.load_1d_into(kb, sc.kv_bias_buf.as_mut_slice())?;
+                checked_vec_add_fast(sc.k.as_mut_slice(), sc.kv_bias_buf.as_slice());
+            }
+            if let Some(vb) = lw.attn_v_bias {
+                self.load_1d_into(vb, sc.kv_bias_buf.as_mut_slice())?;
+                checked_vec_add_fast(sc.v.as_mut_slice(), sc.kv_bias_buf.as_slice());
+            }
+            if let Some(qn) = lw.attn_q_norm {
+                self.load_1d_into(qn, sc.head_norm_buf.as_mut_slice())?;
+                checked_rmsnorm_heads(sc.q.as_mut_slice(), sc.head_norm_buf.as_slice(), cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+            }
+            if let Some(kn) = lw.attn_k_norm {
+                self.load_1d_into(kn, sc.head_norm_buf.as_mut_slice())?;
+                checked_rmsnorm_heads(sc.k.as_mut_slice(), sc.head_norm_buf.as_slice(), cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+            }
+
+            checked_rope_neox(sc.q.as_mut_slice(), cfg.n_heads, cfg.head_dim, pos, cfg.rope_theta);
+            checked_rope_neox(sc.k.as_mut_slice(), cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta);
+
+            if !engine.store_kv(layer, pos, sc.k.as_slice(), sc.v.as_slice()) {
+                return Err("store_kv failed");
+            }
+            if !engine.run_gqa_attention(sc.att_out.as_mut_slice(), sc.att.as_mut_slice(), sc.q.as_slice(), layer, pos) {
+                return Err("gqa_attention failed");
+            }
+            if needs_q8_act(lw.attn_output) {
+                if !checked_quantize_q8_bsums(sc.att_out.as_slice(), sc.q_dim_scales.as_mut_slice(), sc.q_dim_quants.as_mut_slice(), sc.q_dim_bsums.as_mut_slice()) {
+                    return Err("quantize attn_output failed");
+                }
+            }
+            self.dispatch_matmul_preq(lw.attn_output, sc.att_out.as_slice(), sc.q_dim_scales.as_slice(), sc.q_dim_quants.as_slice(), sc.q_dim_bsums.as_slice(), sc.xb2.as_mut_slice())?;
+            checked_vec_add_fast(sc.x.as_mut_slice(), sc.xb2.as_slice());
+
+            self.load_1d_into(lw.ffn_norm, sc.norm_buf.as_mut_slice())?;
+            checked_rmsnorm_fast(sc.xb.as_mut_slice(), sc.x.as_slice(), sc.norm_buf.as_slice(), cfg.rms_norm_eps);
+            if needs_q8_act(lw.ffn_gate) || needs_q8_act(lw.ffn_up) {
+                if !checked_quantize_q8_bsums(sc.xb.as_slice(), sc.dim_scales.as_mut_slice(), sc.dim_quants.as_mut_slice(), sc.dim_bsums.as_mut_slice()) {
+                    return Err("quantize ffn failed");
+                }
+            }
+            self.dispatch_matmul_preq(lw.ffn_gate, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.hb.as_mut_slice())?;
+            self.dispatch_matmul_preq(lw.ffn_up, sc.xb.as_slice(), sc.dim_scales.as_slice(), sc.dim_quants.as_slice(), sc.dim_bsums.as_slice(), sc.hb2.as_mut_slice())?;
+            checked_swiglu_fast(sc.hb.as_mut_slice(), sc.hb2.as_slice());
+
+            if needs_q8_act(lw.ffn_down) {
+                if !checked_quantize_q8_bsums(sc.hb.as_slice(), sc.inter_scales.as_mut_slice(), sc.inter_quants.as_mut_slice(), sc.inter_bsums.as_mut_slice()) {
+                    return Err("quantize ffn_down failed");
+                }
+            }
+            self.dispatch_matmul_preq(lw.ffn_down, sc.hb.as_slice(), sc.inter_scales.as_slice(), sc.inter_quants.as_slice(), sc.inter_bsums.as_slice(), sc.xb2.as_mut_slice())?;
+            checked_vec_add_fast(sc.x.as_mut_slice(), sc.xb2.as_slice());
+        }
+
+        if !compute_logits {
+            return Ok((0, 0.0f32));
+        }
+
+        self.load_1d_into(engine.weights.output_norm, sc.norm_buf.as_mut_slice())?;
+        checked_rmsnorm_fast(sc.xb.as_mut_slice(), sc.x.as_slice(), sc.norm_buf.as_slice(), cfg.rms_norm_eps);
+        if needs_q8_act(engine.weights.output) {
+            if !checked_quantize_q8_bsums(sc.xb.as_slice(), sc.dim_scales.as_mut_slice(), sc.dim_quants.as_mut_slice(), sc.dim_bsums.as_mut_slice()) {
+                return Err("quantize output failed");
+            }
+        }
+        self.dispatch_lm_head(
+            engine.weights.output,
+            sc.xb.as_slice(),
+            sc.dim_scales.as_slice(),
+            sc.dim_quants.as_slice(),
+            sc.dim_bsums.as_slice(),
+            sc.logits.as_mut_slice(),
+            need_full_logits,
+        )
+    }
+
+    /// Batched Prefill over `tokens` starting at `pos_start` in tiles of `tile_size`.
+    pub fn prefill_batched(
+        &mut self,
+        engine: &mut Qwen2Engine,
+        tokens: &[usize],
+        pos_start: usize,
+        tile_size: usize,
+        need_full_logits: bool,
+    ) -> Result<(usize, f32), &'static str> {
+        let cfg = engine.cfg;
+        let total_toks = tokens.len();
+        if total_toks == 0 || pos_start + total_toks > cfg.max_seq_len {
+            return Err("invalid prefill token range");
+        }
+        if total_toks == 1 || tile_size <= 1 || cfg.dim % 32 != 0 || cfg.q_dim % 32 != 0 || cfg.intermediate_size % 32 != 0 {
+            let mut last = (0usize, 0.0f32);
+            for i in 0..total_toks {
+                last = self.step_decode(engine, tokens[i], pos_start + i, i + 1 == total_toks, need_full_logits)?;
+            }
+            return Ok(last);
+        }
+
+        let max_b = if tile_size > total_toks { total_toks } else { tile_size };
+        let dim = cfg.dim;
+        let q_dim = cfg.q_dim;
+        let kv_dim = cfg.kv_dim;
+        let inter = cfg.intermediate_size;
+
+        let mut x_batch = vec![0.0f32; max_b * dim];
+        let mut xb_batch = vec![0.0f32; max_b * dim];
+        let mut xb2_batch = vec![0.0f32; max_b * dim];
+        let mut q_batch = vec![0.0f32; max_b * q_dim];
+        let mut k_batch = vec![0.0f32; max_b * kv_dim];
+        let mut v_batch = vec![0.0f32; max_b * kv_dim];
+        let mut att_batch = vec![0.0f32; max_b * q_dim];
+        let mut hb_batch = vec![0.0f32; max_b * inter];
+        let mut hb2_batch = vec![0.0f32; max_b * inter];
+
+        let mut dim_sc = vec![0.0f32; max_b * (dim / 32)];
+        let mut dim_q = vec![0i8; max_b * dim];
+        let mut dim_bs = vec![0i32; max_b * (dim / 32)];
+
+        let mut qd_sc = vec![0.0f32; max_b * (q_dim / 32)];
+        let mut qd_q = vec![0i8; max_b * q_dim];
+        let mut qd_bs = vec![0i32; max_b * (q_dim / 32)];
+
+        let mut int_sc = vec![0.0f32; max_b * (inter / 32)];
+        let mut int_q = vec![0i8; max_b * inter];
+        let mut int_bs = vec![0i32; max_b * (inter / 32)];
+
+        let mut norm_buf = vec![0.0f32; dim];
+        let mut q_bias_buf = vec![0.0f32; q_dim];
+        let mut kv_bias_buf = vec![0.0f32; kv_dim];
+        let mut head_norm_buf = vec![0.0f32; cfg.head_dim];
+        let mut att_buf = vec![0.0f32; cfg.max_seq_len];
+
+        let mut offset = 0usize;
+        while offset < total_toks {
+            let rem = total_toks - offset;
+            let b = if rem > max_b { max_b } else { rem };
+            let cur_pos0 = pos_start + offset;
+
+            for t in 0..b {
+                let tok = tokens[offset + t];
+                if tok >= cfg.vocab_size {
+                    return Err("prompt token out of range");
+                }
+                self.shared.store.load_embedding_row(
+                    engine.weights.token_embd,
+                    tok,
+                    &mut x_batch[t * dim..(t + 1) * dim],
+                    &mut self.stream_tmp,
+                )?;
+            }
+
+            for layer in 0..cfg.n_layers {
+                let lw = engine.weights.layers[layer];
+                self.load_1d_into(lw.attn_norm, norm_buf.as_mut_slice())?;
+                let qkv_q8 = needs_q8_act(lw.attn_q) || needs_q8_act(lw.attn_k) || needs_q8_act(lw.attn_v);
+                for t in 0..b {
+                    checked_rmsnorm_fast(&mut xb_batch[t * dim..(t + 1) * dim], &x_batch[t * dim..(t + 1) * dim], norm_buf.as_slice(), cfg.rms_norm_eps);
+                    if qkv_q8 {
+                        if !checked_quantize_q8_bsums(
+                            &xb_batch[t * dim..(t + 1) * dim],
+                            &mut dim_sc[t * (dim / 32)..(t + 1) * (dim / 32)],
+                            &mut dim_q[t * dim..(t + 1) * dim],
+                            &mut dim_bs[t * (dim / 32)..(t + 1) * (dim / 32)],
+                        ) {
+                            return Err("batch quantize qkv failed");
+                        }
+                    }
+                }
+
+                self.dispatch_batch_matmul(lw.attn_q, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut q_batch[..b * q_dim])?;
+                self.dispatch_batch_matmul(lw.attn_k, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut k_batch[..b * kv_dim])?;
+                self.dispatch_batch_matmul(lw.attn_v, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut v_batch[..b * kv_dim])?;
+
+                if let Some(qb) = lw.attn_q_bias {
+                    self.load_1d_into(qb, q_bias_buf.as_mut_slice())?;
+                    for t in 0..b {
+                        checked_vec_add_fast(&mut q_batch[t * q_dim..(t + 1) * q_dim], q_bias_buf.as_slice());
+                    }
+                }
+                if let Some(kb) = lw.attn_k_bias {
+                    self.load_1d_into(kb, kv_bias_buf.as_mut_slice())?;
+                    for t in 0..b {
+                        checked_vec_add_fast(&mut k_batch[t * kv_dim..(t + 1) * kv_dim], kv_bias_buf.as_slice());
+                    }
+                }
+                if let Some(vb) = lw.attn_v_bias {
+                    self.load_1d_into(vb, kv_bias_buf.as_mut_slice())?;
+                    for t in 0..b {
+                        checked_vec_add_fast(&mut v_batch[t * kv_dim..(t + 1) * kv_dim], kv_bias_buf.as_slice());
+                    }
+                }
+                if let Some(qn) = lw.attn_q_norm {
+                    self.load_1d_into(qn, head_norm_buf.as_mut_slice())?;
+                    for t in 0..b {
+                        checked_rmsnorm_heads(&mut q_batch[t * q_dim..(t + 1) * q_dim], head_norm_buf.as_slice(), cfg.n_heads, cfg.head_dim, cfg.rms_norm_eps);
+                    }
+                }
+                if let Some(kn) = lw.attn_k_norm {
+                    self.load_1d_into(kn, head_norm_buf.as_mut_slice())?;
+                    for t in 0..b {
+                        checked_rmsnorm_heads(&mut k_batch[t * kv_dim..(t + 1) * kv_dim], head_norm_buf.as_slice(), cfg.n_kv_heads, cfg.head_dim, cfg.rms_norm_eps);
+                    }
+                }
+
+                for t in 0..b {
+                    let pos = cur_pos0 + t;
+                    checked_rope_neox(&mut q_batch[t * q_dim..(t + 1) * q_dim], cfg.n_heads, cfg.head_dim, pos, cfg.rope_theta);
+                    checked_rope_neox(&mut k_batch[t * kv_dim..(t + 1) * kv_dim], cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta);
+                    if !engine.store_kv(layer, pos, &k_batch[t * kv_dim..(t + 1) * kv_dim], &v_batch[t * kv_dim..(t + 1) * kv_dim]) {
+                        return Err("store_kv failed in batch");
+                    }
+                }
+
+                let wo_q8 = needs_q8_act(lw.attn_output);
+                for t in 0..b {
+                    let pos = cur_pos0 + t;
+                    if !engine.run_gqa_attention(&mut att_batch[t * q_dim..(t + 1) * q_dim], att_buf.as_mut_slice(), &q_batch[t * q_dim..(t + 1) * q_dim], layer, pos) {
+                        return Err("gqa failed in batch");
+                    }
+                    if wo_q8 {
+                        if !checked_quantize_q8_bsums(
+                            &att_batch[t * q_dim..(t + 1) * q_dim],
+                            &mut qd_sc[t * (q_dim / 32)..(t + 1) * (q_dim / 32)],
+                            &mut qd_q[t * q_dim..(t + 1) * q_dim],
+                            &mut qd_bs[t * (q_dim / 32)..(t + 1) * (q_dim / 32)],
+                        ) {
+                            return Err("batch quantize attn_output failed");
+                        }
+                    }
+                }
+
+                self.dispatch_batch_matmul(lw.attn_output, b, &att_batch[..b * q_dim], &qd_sc[..b * (q_dim / 32)], &qd_q[..b * q_dim], &qd_bs[..b * (q_dim / 32)], &mut xb2_batch[..b * dim])?;
+                for t in 0..b {
+                    checked_vec_add_fast(&mut x_batch[t * dim..(t + 1) * dim], &xb2_batch[t * dim..(t + 1) * dim]);
+                }
+
+                self.load_1d_into(lw.ffn_norm, norm_buf.as_mut_slice())?;
+                let ffn_q8 = needs_q8_act(lw.ffn_gate) || needs_q8_act(lw.ffn_up);
+                for t in 0..b {
+                    checked_rmsnorm_fast(&mut xb_batch[t * dim..(t + 1) * dim], &x_batch[t * dim..(t + 1) * dim], norm_buf.as_slice(), cfg.rms_norm_eps);
+                    if ffn_q8 {
+                        if !checked_quantize_q8_bsums(
+                            &xb_batch[t * dim..(t + 1) * dim],
+                            &mut dim_sc[t * (dim / 32)..(t + 1) * (dim / 32)],
+                            &mut dim_q[t * dim..(t + 1) * dim],
+                            &mut dim_bs[t * (dim / 32)..(t + 1) * (dim / 32)],
+                        ) {
+                            return Err("batch quantize ffn failed");
+                        }
+                    }
+                }
+
+                self.dispatch_batch_matmul(lw.ffn_gate, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut hb_batch[..b * inter])?;
+                self.dispatch_batch_matmul(lw.ffn_up, b, &xb_batch[..b * dim], &dim_sc[..b * (dim / 32)], &dim_q[..b * dim], &dim_bs[..b * (dim / 32)], &mut hb2_batch[..b * inter])?;
+
+                let down_q8 = needs_q8_act(lw.ffn_down);
+                for t in 0..b {
+                    checked_swiglu_fast(&mut hb_batch[t * inter..(t + 1) * inter], &hb2_batch[t * inter..(t + 1) * inter]);
+                    if down_q8 {
+                        if !checked_quantize_q8_bsums(
+                            &hb_batch[t * inter..(t + 1) * inter],
+                            &mut int_sc[t * (inter / 32)..(t + 1) * (inter / 32)],
+                            &mut int_q[t * inter..(t + 1) * inter],
+                            &mut int_bs[t * (inter / 32)..(t + 1) * (inter / 32)],
+                        ) {
+                            return Err("batch quantize ffn_down failed");
+                        }
+                    }
+                }
+
+                self.dispatch_batch_matmul(lw.ffn_down, b, &hb_batch[..b * inter], &int_sc[..b * (inter / 32)], &int_q[..b * inter], &int_bs[..b * (inter / 32)], &mut xb2_batch[..b * dim])?;
+                for t in 0..b {
+                    checked_vec_add_fast(&mut x_batch[t * dim..(t + 1) * dim], &xb2_batch[t * dim..(t + 1) * dim]);
+                }
+            }
+
+            if offset + b == total_toks {
+                let last_off = (b - 1) * dim;
+                self.sc.x.copy_from_slice(&x_batch[last_off..last_off + dim]);
+            }
+            offset += b;
+        }
+
+        self.load_1d_into(engine.weights.output_norm, norm_buf.as_mut_slice())?;
+        let mut xb_final = vec![0.0f32; dim];
+        let mut sc_final = vec![0.0f32; dim / 32];
+        let mut q_final = vec![0i8; dim];
+        let mut bs_final = vec![0i32; dim / 32];
+        let mut logits_buf = vec![0.0f32; cfg.vocab_size];
+        checked_rmsnorm_fast(xb_final.as_mut_slice(), self.sc.x.as_slice(), norm_buf.as_slice(), cfg.rms_norm_eps);
+        if needs_q8_act(engine.weights.output) {
+            if !checked_quantize_q8_bsums(xb_final.as_slice(), sc_final.as_mut_slice(), q_final.as_mut_slice(), bs_final.as_mut_slice()) {
+                return Err("batch quantize output failed");
+            }
+        }
+        let res = self.dispatch_lm_head(
+            engine.weights.output,
+            xb_final.as_slice(),
+            sc_final.as_slice(),
+            q_final.as_slice(),
+            bs_final.as_slice(),
+            logits_buf.as_mut_slice(),
+            need_full_logits,
+        )?;
+        self.sc.logits = logits_buf;
+        Ok(res)
+    }
+}
+
+/// Runs `body` inside a scoped persistent worker thread pool (spawns `threads - 1` OS threads ONCE).
+pub fn with_persistent_pool<R, F>(
+    store: &WeightStore,
+    cfg: &Qwen2Config,
+    f16_lut: &[f32],
+    threads: usize,
+    dummy_tensor: TensorRef,
+    body: F,
+) -> R
+where
+    F: FnOnce(&mut PoolHandle<'_>) -> R,
+{
+    let n_threads = if threads < 1 {
+        1
+    } else if threads > 64 {
+        64
+    } else {
+        threads
+    };
+    let mut slots = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        slots.push(Mutex::new(WorkerSlot {
+            out: Vec::new(),
+            best_idx: 0,
+            best_val: 0.0f32,
+            ok: true,
+            has_non_finite: false,
+        }));
+    }
+    let shared = SharedPool {
+        threads: n_threads,
+        store,
+        f16_lut,
+        epoch: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+        job: RwLock::new(Job {
+            stop: false,
+            tensor: dummy_tensor,
+            use_stream_buf: false,
+            stream_buf: Vec::new(),
+            batch_len: 1,
+            x_f32: Vec::new(),
+            x_scales: Vec::new(),
+            x_quants: Vec::new(),
+            x_bsums: Vec::new(),
+            argmax_only: false,
+        }),
+        slots,
+    };
+
+    if n_threads == 1 {
+        let mut handle = PoolHandle {
+            shared: &shared,
+            stream_tmp: Vec::new(),
+            sc: PoolScratch::new(cfg),
+        };
+        return body(&mut handle);
+    }
+
+    let shared_ref = &shared;
+    thread::scope(|s| {
+        for tid in 1..n_threads {
+            s.spawn(move || {
+                let mut next_epoch: usize = 1;
+                loop {
+                    let mut spins: usize = 0;
+                    while shared_ref.epoch.load(Ordering::Acquire) < next_epoch {
+                        spin_loop();
+                        spins += 1;
+                        if spins > 500_000 {
+                            thread::yield_now();
+                            spins = 0;
+                        }
+                    }
+                    next_epoch += 1;
+                    let stop = {
+                        let j = shared_ref.job.read().unwrap();
+                        if j.stop {
+                            true
+                        } else {
+                            run_worker_slice(shared_ref, tid, &j);
+                            false
+                        }
+                    };
+                    shared_ref.done.fetch_add(1, Ordering::AcqRel);
+                    if stop {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let mut handle = PoolHandle {
+            shared: shared_ref,
+            stream_tmp: Vec::new(),
+            sc: PoolScratch::new(cfg),
+        };
+        let result = body(&mut handle);
+        {
+            let mut j = shared_ref.job.write().unwrap();
+            j.stop = true;
+        }
+        shared_ref.wake_and_wait(false);
+        result
+    })
+}

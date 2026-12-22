@@ -7,8 +7,8 @@ mod Gguf ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.rattle_llm.crate.needs use
-    gguf-parse_gguf-parse_tensors-preserved-goal,
-    gguf-parse_gguf-validate_spans-preserved-goal
+    gguf-parse_gguf_header-parse_tensors-preserved-goal,
+    gguf-parse_gguf_header-validate_spans-preserved-goal
 from Rattle.rattle_llm.specs.LlmSpec use ValidTensorSpan
 from native.Decide use dec_lt
 from native.List use get_elem?, length, length-append
@@ -63,20 +63,20 @@ all_snoc {A} {P} xs x hxs hx k v hk =
           subst P hxv hx
     ]
 
-pub gguf-parse_gguf-parse_tensors-preserved {𝓁} :
-    gguf-parse_gguf-parse_tensors-preserved-goal {𝓁}
-gguf-parse_gguf-parse_tensors-preserved known =
+pub gguf-parse_gguf_header-parse_tensors-preserved {𝓁} :
+    gguf-parse_gguf_header-parse_tensors-preserved-goal {𝓁}
+gguf-parse_gguf_header-parse_tensors-preserved known =
     let hpush = known.push.ensures.value in
     let hlen_snoc = length_of_snoc known.borrow-push.new known.parse_tensors.raw_tensors _ hpush in
     let hlen : length known.borrow-push.new ≡ known.ti.result =
         omega (hlen_snoc, known.parse_tensors.invariant.2, known.ti.is) in
-    let hpos_ok : known.in_ok-rel_offset.field-0.1 ≤ known.len-file_len.result =
+    let hpos_ok : known.in_ok-rel_offset.field-0.1 ≤ known.len-header_len.result =
         grind_qf in
-    let hname_ok : known.in_ok-name_span.field-0.0.start + known.in_ok-name_span.field-0.0.len ≤ known.len-file_len.result =
+    let hname_ok : known.in_ok-name_span.field-0.0.start + known.in_ok-name_span.field-0.0.len ≤ known.len-header_len.result =
         grind_qf in
     let hnew_elem :
         (known.in_ok-rel_offset.field-0.0 % known.parse_kv.alignment ≡ 0)
-        × (known.in_ok-name_span.field-0.0.start + known.in_ok-name_span.field-0.0.len ≤ known.len-file_len.result) =
+        × (known.in_ok-name_span.field-0.0.start + known.in_ok-name_span.field-0.0.len ≤ known.len-header_len.result) =
         (known.if-rel_offset-ne0.is, hname_ok) in
     (omega (known.parse_tensors-test.is, known.ti.is),
      hpos_ok,
@@ -85,9 +85,9 @@ gguf-parse_gguf-parse_tensors-preserved known =
        all_snoc known.parse_tensors.raw_tensors _ known.parse_tensors.invariant.3 hnew_elem k t
          (ap (λ xs. get_elem? xs k) (sym hpush) ∙ hk))
 
-pub gguf-parse_gguf-validate_spans-preserved {𝓁} :
-    gguf-parse_gguf-validate_spans-preserved-goal {𝓁}
-gguf-parse_gguf-validate_spans-preserved known =
+pub gguf-parse_gguf_header-validate_spans-preserved {𝓁} :
+    gguf-parse_gguf_header-validate_spans-preserved-goal {𝓁}
+gguf-parse_gguf_header-validate_spans-preserved known =
     let hpush = known.push-2.ensures.value in
     let hlen_snoc = length_of_snoc known.borrow-push-2.new known.validate_spans.tensors _ hpush in
     let hlen : length known.borrow-push-2.new ≡ known.vi.result =
@@ -96,7 +96,7 @@ gguf-parse_gguf-validate_spans-preserved known =
         known.parse_tensors.invariant.3 known.validate_spans.vi known.element-value.value
           (ap (λ xs. get_elem? xs known.validate_spans.vi) (sym known.deref-t.ensures.value)
            ∙ known.element-value.is) in
-    let hspan : ValidTensorSpan known.data_offset.result known.len-file_len.result known.parse_kv.alignment
+    let hspan : ValidTensorSpan known.data_offset.result known.args.total_file_len known.parse_kv.alignment
                   known.element-value.value.rel_offset known.element-value.value.byte_len =
         (known.parse_kv.invariant.2,
          hraw.0,
@@ -105,12 +105,12 @@ gguf-parse_gguf-validate_spans-preserved known =
                 known.if-data_offset_u64-file_len.is, known.data_offset.is),
          omega (known.if-file_len-gt17179869184.is)) in
     let hnew_elem :
-        ValidTensorSpan known.data_offset.result known.len-file_len.result known.parse_kv.alignment
+        ValidTensorSpan known.data_offset.result known.args.total_file_len known.parse_kv.alignment
           known.element-value.value.rel_offset known.element-value.value.byte_len
         × (known.data_offset.result + known.element-value.value.rel_offset
            ≡ known.data_offset.result + known.element-value.value.rel_offset)
         × (known.element-value.value.name_start + known.element-value.value.name_len
-           ≤ known.len-file_len.result) =
+           ≤ known.len-header_len.result) =
         (hspan, refl, hraw.1) in
     (omega (known.validate_spans-test.is, known.len.ensures.value, known.vi.is),
      hlen,

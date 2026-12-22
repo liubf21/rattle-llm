@@ -7,6 +7,7 @@ rattle_library(
         "src/lib.rt",
         "src/gguf.rt",
         "src/quant.rt",
+        "src/quant_k.rt",
         "src/tokenizer.rt",
         "src/model.rt",
         "src/ops.rt",
@@ -19,7 +20,7 @@ rattle_library(
 rattle_binary(
     name = "rattle_llm_cli",
     root = "src/main.rt",
-    srcs = ["src/main.rt"],
+    srcs = ["src/main.rt", "src/pool.rt"],
     specs = [],
     proofs = [],
     o3 = True,

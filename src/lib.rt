@@ -7,6 +7,7 @@
 
 pub mod gguf;
 pub mod quant;
+pub mod quant_k;
 pub mod tokenizer;
 pub mod model;
 pub mod ops;
@@ -19,6 +20,11 @@ pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q8_0: u32 = 8;
+pub const GGML_TYPE_Q4_K: u32 = 12;
+pub const GGML_TYPE_Q6_K: u32 = 14;
+pub const QK_K: u64 = 256;
+pub const Q4_K_BLOCK_BYTES: u64 = 144;
+pub const Q6_K_BLOCK_BYTES: u64 = 210;
 pub const Q8_0_BLOCK_ELEMS: u64 = 32;
 pub const Q8_0_BLOCK_BYTES: u64 = 34;
 
