@@ -760,7 +760,7 @@ impl Qwen2Tokenizer {
     {
         let tok_model = &data[gguf.meta.tok_model.start..(gguf.meta.tok_model.start + gguf.meta.tok_model.len)];
         let tok_pre = &data[gguf.meta.tok_pre.start..(gguf.meta.tok_pre.start + gguf.meta.tok_pre.len)];
-        if !crate::gguf::slice_eq(tok_model, b"gpt2") || !crate::gguf::slice_eq(tok_pre, b"qwen2") {
+        if !crate::gguf::slice_eq(tok_model, b"gpt2") || (!crate::gguf::slice_eq(tok_pre, b"qwen2") && !crate::gguf::slice_eq(tok_pre, b"qwen4") && !crate::gguf::slice_eq(tok_pre, b"qwen35")) {
             return Err(TokenizerError::UnsupportedTokenizer);
         }
         let vocab_size = gguf.meta.tokens_count;

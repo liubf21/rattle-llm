@@ -1,0 +1,881 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// 100% Proved Qwen4 (qwen4exp) Mathematical Primitives (`#![total]`, zero `unsafe`).
+//
+// Provides:
+//   * Machine-proved PLE n-gram hash row index bounds (`ple_hash_row` -> `result < ple_rows`)
+//   * Exact 64-bit XOR-multiply PLE n-gram index computation (`ple_compute_row_indices`)
+//   * Partial NeoX RoPE (`checked_rope_neox_partial`, exact 1D text IMRoPE)
+//   * Gated DeltaNet per-head L2 normalization (`q4_gdn_l2_norm_heads`)
+//   * Gated DeltaNet single-head recurrence step (`q4_gdn_recurrence_head`) using AVX2 `Simd<f32, 8>`
+
+use core::num::casts::FloatCast;
+use core::num::MaybeNan;
+use core::simd::num::{SimdFloat, StdFloat};
+use core::simd::Simd;
+
+#[inline]
+fn to_f32(v: MaybeNan<f32>) -> f32 {
+    f32::from_bits(v.to_bits())
+}
+
+#[inline]
+fn to_f64(v: MaybeNan<f64>) -> f64 {
+    f64::from_bits(v.to_bits())
+}
+
+#[inline]
+fn usize_to_mn64(v: usize) -> MaybeNan<f64> {
+    FloatCast::<MaybeNan<f64>>::cast(v)
+}
+
+#[inline]
+fn f64_to_mn32(v: f64) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(MaybeNan::<f64>::new(v))
+}
+
+#[inline]
+fn usize_to_mn32(v: usize) -> MaybeNan<f32> {
+    FloatCast::<MaybeNan<f32>>::cast(v)
+}
+
+/// Machine-proved PLE n-gram table row address: guarantees `result < ple_rows`
+/// directly against `specs.ple_row_index` & `SpecPleRowIndexInBounds`.
+#[inline]
+pub fn ple_hash_row(
+    mixed: u64,
+    head_vocab: u64,
+    head_offset: u64,
+    ple_rows: usize,
+) -> usize
+    requires { (0 < head_vocab) × (head_offset + head_vocab ≤ ple_rows) }
+    ensures {
+        (result ≡ specs.ple_row_index mixed head_vocab head_offset)
+        × (result < ple_rows)
+    }
+{
+    let idx_u64 = (mixed % head_vocab) + head_offset;
+    idx_u64 as usize
+}
+
+/// Computes all `ple_n_heads = (ngram_size - 1) * heads_per_ngram` PLE table row indices
+/// for token at position `pos` inside `tokens`, enforcing EOS window cut and proving every
+/// emitted row index satisfies `< ple_rows`.
+pub fn ple_compute_row_indices(
+    tokens: &[u32],
+    pos: usize,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    eos_tok: u32,
+    multipliers: &[u64],
+    head_offsets: &[u64],
+    head_vocab_sizes: &[u64],
+    ple_rows: usize,
+    out_rows: &mut [usize],
+) -> bool {
+    if pos >= tokens.len() || ngram_size < 2 || ngram_size > 8 || heads_per_ngram == 0 {
+        return false;
+    }
+    let n_grams = ngram_size - 1;
+    let n_heads = match n_grams.checked_mul(heads_per_ngram) {
+        Some(v) => v,
+        None => return false,
+    };
+    if multipliers.len() < ngram_size
+        || head_offsets.len() < n_heads
+        || head_vocab_sizes.len() < n_heads
+        || out_rows.len() != n_heads
+    {
+        return false;
+    }
+
+    // Build causal n-gram context window with EOS reset (tok[pos] itself does not cut).
+    let mut ctx: [u64; 8] = [eos_tok as u64; 8];
+    ctx[0] = tokens[pos] as u64;
+    let mut cut = false;
+    let mut s: usize = 1;
+    'ple_ctx: while s < ngram_size {
+        if cut || pos < s {
+            cut = true;
+            ctx[s] = eos_tok as u64;
+        } else {
+            let t = tokens[pos - s];
+            if t == eos_tok {
+                cut = true;
+                ctx[s] = eos_tok as u64;
+            } else {
+                ctx[s] = t as u64;
+            }
+        }
+        s += 1;
+    }
+
+    // Compute modular XOR-multiply hashes and validate every row against ple_rows.
+    let mut ng: usize = 0;
+    'ple_ng: while ng < n_grams {
+        let n_len = ng + 2;
+        let mut mixed: u64 = ctx[0].wrapping_mul(multipliers[0]);
+        let mut j: usize = 1;
+        'ple_mix: while j < n_len {
+            mixed ^= ctx[j].wrapping_mul(multipliers[j]);
+            j += 1;
+        }
+        let base = ng * heads_per_ngram;
+        let mut g: usize = 0;
+        'ple_head: while g < heads_per_ngram {
+            let h = base + g;
+            let hv = head_vocab_sizes[h];
+            let ho = head_offsets[h];
+            if hv == 0 || ho > (ple_rows as u64) || hv > (ple_rows as u64) - ho {
+                return false;
+            }
+            out_rows[h] = ple_hash_row(mixed, hv, ho, ple_rows);
+            g += 1;
+        }
+        ng += 1;
+    }
+    true
+}
+
+/// Partial NeoX half-split RoPE: rotates `(i, i + rope_dim / 2)` for `i in 0..(rope_dim / 2)`
+/// within each of the `n_heads` contiguous heads of width `head_dim`, leaving `rope_dim..head_dim`
+/// unchanged. Exact match for Qwen4 IMRoPE on 1D text positions.
+pub fn checked_rope_neox_partial(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    rope_theta: f32,
+) -> bool {
+    if n_heads == 0 || head_dim == 0 || rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
+        return false;
+    }
+    let expected = match n_heads.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return false,
+    };
+    if vec.len() != expected {
+        return false;
+    }
+    let half = rope_dim / 2;
+    let theta_f64 = MaybeNan::<f64>::from(MaybeNan::<f32>::new(rope_theta));
+    let rd_f64 = usize_to_mn64(rope_dim);
+    let pos_f64 = usize_to_mn64(pos);
+
+    let mut i: usize = 0;
+    'prope_dim: while i < half {
+        let two_i = usize_to_mn64(2 * i);
+        let exponent = to_f64(two_i / rd_f64);
+        let denom = MaybeNan::<f64>::new(to_f64(theta_f64).powf(exponent));
+        let angle = to_f64(pos_f64 / denom);
+        let cos_v = f64_to_mn32(angle.cos_almost_nearest());
+        let sin_v = f64_to_mn32(angle.sin_almost_nearest());
+
+        let mut h: usize = 0;
+        'prope_head: while h < n_heads {
+            let base = h * head_dim;
+            let idx0 = base + i;
+            let idx1 = base + i + half;
+            let x0 = MaybeNan::<f32>::new(vec[idx0]);
+            let x1 = MaybeNan::<f32>::new(vec[idx1]);
+            vec[idx0] = to_f32(x0 * cos_v - x1 * sin_v);
+            vec[idx1] = to_f32(x0 * sin_v + x1 * cos_v);
+            h += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Gated DeltaNet per-head L2 normalization: `v_h /= sqrt(sum(v_h^2) + eps)`
+/// (matches `llama.cpp` `build_gdn_l2_norm`: `rms_norm(x, eps/n) / sqrt(n)`).
+pub fn q4_gdn_l2_norm_heads(v: &mut [f32], n_heads: usize, head_dim: usize, eps: f32) -> bool {
+    if n_heads == 0 || head_dim == 0 {
+        return false;
+    }
+    let expected = match n_heads.checked_mul(head_dim) {
+        Some(n) => n,
+        None => return false,
+    };
+    if v.len() != expected {
+        return false;
+    }
+    let eps_mn = MaybeNan::<f32>::new(eps);
+    let one_mn = MaybeNan::<f32>::new(1.0f32);
+    let mut h: usize = 0;
+    'gdn_l2_h: while h < n_heads {
+        let base = h * head_dim;
+        let mut ss = MaybeNan::<f32>::new(0.0f32);
+        let mut d: usize = 0;
+        'gdn_l2_sum: while d < head_dim {
+            let x = MaybeNan::<f32>::new(v[base + d]);
+            ss = ss + x * x;
+            d += 1;
+        }
+        let inv = one_mn / (ss + eps_mn).sqrt();
+        let mut d2: usize = 0;
+        'gdn_l2_scale: while d2 < head_dim {
+            let x = MaybeNan::<f32>::new(v[base + d2]);
+            v[base + d2] = to_f32(x * inv);
+            d2 += 1;
+        }
+        h += 1;
+    }
+    true
+}
+
+/// Gated DeltaNet single-head recurrence step (`state` has transposed layout `M[j][i] = S[i][j]`,
+/// length `head_dim * head_dim`, `8 | head_dim`), using AVX2 `Simd<f32, 8>` FMA.
+/// Exact match for `ggml_compute_forward_gated_delta_net_one_chunk`.
+pub fn q4_gdn_recurrence_head(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    beta: f32,
+    gate_exp: f32,
+    state: &mut [f32],
+    out: &mut [f32],
+) -> bool {
+    let hd = q.len();
+    if hd == 0 || hd % 8 != 0 || k.len() != hd || v.len() != hd || out.len() != hd {
+        return false;
+    }
+    let mat_len = match hd.checked_mul(hd) {
+        Some(n) => n,
+        None => return false,
+    };
+    if state.len() != mat_len {
+        return false;
+    }
+    let scale = to_f32(MaybeNan::<f32>::new(1.0f32) / usize_to_mn32(hd).sqrt());
+    let g_vec = Simd::<f32, 8>::splat(gate_exp);
+    let mut j: usize = 0;
+    'gdn_row: while j < hd {
+        let row_off = j * hd;
+        // 1. Accumulate dot(M[j] * exp(g), k) WITHOUT writing state yet (saves 50% L2 writes!)
+        let mut dot_k_v = Simd::<f32, 8>::splat(0.0f32);
+        let mut i: usize = 0;
+        'gdn_pass1: while i < hd {
+            let m_v = Simd::<f32, 8>::from_slice(&state[row_off + i..row_off + i + 8]);
+            let k_v = Simd::<f32, 8>::from_slice(&k[i..i + 8]);
+            dot_k_v = m_v.mul_add(k_v, dot_k_v);
+            i += 8;
+        }
+        let sum_k = to_f32(MaybeNan::<f32>::new(dot_k_v.reduce_sum()) * MaybeNan::<f32>::new(gate_exp));
+        let delta_j = to_f32((MaybeNan::<f32>::new(v[j]) - MaybeNan::<f32>::new(sum_k)) * MaybeNan::<f32>::new(beta));
+        let d_vec = Simd::<f32, 8>::splat(delta_j);
+
+        // 2. Fused M[j] = M[j] * exp(g) + delta_j * k AND accumulate dot(M_new[j], q) in ONE write pass!
+        let mut dot_q_v = Simd::<f32, 8>::splat(0.0f32);
+        let mut i2: usize = 0;
+        'gdn_pass2: while i2 < hd {
+            let m_v = Simd::<f32, 8>::from_slice(&state[row_off + i2..row_off + i2 + 8]) * g_vec;
+            let k_v = Simd::<f32, 8>::from_slice(&k[i2..i2 + 8]);
+            let m_new = d_vec.mul_add(k_v, m_v);
+            m_new.copy_to_slice(&mut state[row_off + i2..row_off + i2 + 8]);
+            let q_v = Simd::<f32, 8>::from_slice(&q[i2..i2 + 8]);
+            dot_q_v = m_new.mul_add(q_v, dot_q_v);
+            i2 += 8;
+        }
+        out[j] = to_f32(MaybeNan::<f32>::new(dot_q_v.reduce_sum()) * MaybeNan::<f32>::new(scale));
+        j += 1;
+    }
+    true
+}
+
+/// Zero-precondition checked constructor for `TensorRef` across the 5 core matmul types
+/// (`F32`, `F16`, `Q8_0`, `Q4_K`, `Q6_K`), discharging `TensorRef`'s ghost invariant in `#![total]`.
+pub fn checked_make_tensor_ref(
+    abs_offset: usize,
+    byte_len: usize,
+    ggml_type: u32,
+    n_rows: usize,
+    n_cols: usize,
+) -> Option<crate::model::TensorRef> {
+    if ggml_type == crate::GGML_TYPE_F32 {
+        let row_b = n_cols.checked_mul(4)?;
+        let tot = n_rows.checked_mul(row_b)?;
+        if byte_len != tot { return None; }
+        Some(crate::model::TensorRef { abs_offset, byte_len, ggml_type, n_cols, n_rows })
+    } else if ggml_type == crate::GGML_TYPE_F16 {
+        let row_b = n_cols.checked_mul(2)?;
+        let tot = n_rows.checked_mul(row_b)?;
+        if byte_len != tot { return None; }
+        Some(crate::model::TensorRef { abs_offset, byte_len, ggml_type, n_cols, n_rows })
+    } else if ggml_type == crate::GGML_TYPE_Q8_0 {
+        if n_cols % 32 != 0 { return None; }
+        let row_b = (n_cols / 32).checked_mul(34)?;
+        let tot = n_rows.checked_mul(row_b)?;
+        if byte_len != tot { return None; }
+        Some(crate::model::TensorRef { abs_offset, byte_len, ggml_type, n_cols, n_rows })
+    } else if ggml_type == crate::GGML_TYPE_Q4_K {
+        if n_cols % 256 != 0 { return None; }
+        let row_b = (n_cols / 256).checked_mul(144)?;
+        let tot = n_rows.checked_mul(row_b)?;
+        if byte_len != tot { return None; }
+        Some(crate::model::TensorRef { abs_offset, byte_len, ggml_type, n_cols, n_rows })
+    } else if ggml_type == crate::GGML_TYPE_Q6_K {
+        if n_cols % 256 != 0 { return None; }
+        let row_b = (n_cols / 256).checked_mul(210)?;
+        let tot = n_rows.checked_mul(row_b)?;
+        if byte_len != tot { return None; }
+        Some(crate::model::TensorRef { abs_offset, byte_len, ggml_type, n_cols, n_rows })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn load_bf16_x8(b: &[u8]) -> Simd<f32, 8>
+    requires { length b.now ≡ 16 }
+{
+    let f0 = f32::from_bits(((b[0] as u32) | ((b[1] as u32) << 8)) << 16);
+    let f1 = f32::from_bits(((b[2] as u32) | ((b[3] as u32) << 8)) << 16);
+    let f2 = f32::from_bits(((b[4] as u32) | ((b[5] as u32) << 8)) << 16);
+    let f3 = f32::from_bits(((b[6] as u32) | ((b[7] as u32) << 8)) << 16);
+    let f4 = f32::from_bits(((b[8] as u32) | ((b[9] as u32) << 8)) << 16);
+    let f5 = f32::from_bits(((b[10] as u32) | ((b[11] as u32) << 8)) << 16);
+    let f6 = f32::from_bits(((b[12] as u32) | ((b[13] as u32) << 8)) << 16);
+    let f7 = f32::from_bits(((b[14] as u32) | ((b[15] as u32) << 8)) << 16);
+    Simd::<f32, 8>::from_array([f0, f1, f2, f3, f4, f5, f6, f7])
+}
+
+#[inline]
+fn load_f32_x8(b: &[u8]) -> Simd<f32, 8>
+    requires { length b.now ≡ 32 }
+{
+    let f0 = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let f1 = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let f2 = f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    let f3 = f32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+    let f4 = f32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+    let f5 = f32::from_le_bytes([b[20], b[21], b[22], b[23]]);
+    let f6 = f32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+    let f7 = f32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+    Simd::<f32, 8>::from_array([f0, f1, f2, f3, f4, f5, f6, f7])
+}
+
+/// Zero-precondition checked BF16 row-range matvec entrypoint (4-row unrolled AVX2/FMA SIMD).
+pub fn checked_bf16_matvec_slice(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> bool {
+    if row_start > row_end || row_end > n_rows || n_cols > 1048576 || x.len() != n_cols || out.len() != (row_end - row_start) {
+        return false;
+    }
+    let row_b = match n_cols.checked_mul(2) { Some(v) => v, None => return false };
+    let expected = match n_rows.checked_mul(row_b) { Some(v) => v, None => return false };
+    if tensor_bytes.len() != expected {
+        return false;
+    }
+    if n_cols == 0 || n_cols % 8 != 0 {
+        crate::ops_fast::bf16_matvec_rows(tensor_bytes, row_start, row_end, n_rows, n_cols, x, out);
+        return true;
+    }
+    let rows = row_end - row_start;
+    let step4 = match row_b.checked_mul(4) { Some(v) => v, None => return false };
+    let mut w_off = match row_start.checked_mul(row_b) { Some(v) => v, None => return false };
+    let mut i: usize = 0;
+    'bf16_r4: while i + 4 <= rows && w_off + step4 <= tensor_bytes.len() {
+        let p0 = w_off;
+        let p1 = p0 + row_b;
+        let p2 = p1 + row_b;
+        let p3 = p2 + row_b;
+        let w0 = &tensor_bytes[p0..p0 + row_b];
+        let w1 = &tensor_bytes[p1..p1 + row_b];
+        let w2 = &tensor_bytes[p2..p2 + row_b];
+        let w3 = &tensor_bytes[p3..p3 + row_b];
+        let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+        let mut a1 = Simd::<f32, 8>::splat(0.0f32);
+        let mut a2 = Simd::<f32, 8>::splat(0.0f32);
+        let mut a3 = Simd::<f32, 8>::splat(0.0f32);
+        let mut c: usize = 0;
+        'bf16_c4: while c < n_cols {
+            let bo = c * 2;
+            let xv = Simd::<f32, 8>::from_slice(&x[c..c + 8]);
+            a0 = load_bf16_x8(&w0[bo..bo + 16]).mul_add(xv, a0);
+            a1 = load_bf16_x8(&w1[bo..bo + 16]).mul_add(xv, a1);
+            a2 = load_bf16_x8(&w2[bo..bo + 16]).mul_add(xv, a2);
+            a3 = load_bf16_x8(&w3[bo..bo + 16]).mul_add(xv, a3);
+            c += 8;
+        }
+        out[i] = a0.reduce_sum();
+        out[i + 1] = a1.reduce_sum();
+        out[i + 2] = a2.reduce_sum();
+        out[i + 3] = a3.reduce_sum();
+        w_off += step4;
+        i += 4;
+    }
+    'bf16_r1: while i < rows && w_off + row_b <= tensor_bytes.len() {
+        let w0 = &tensor_bytes[w_off..w_off + row_b];
+        let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+        let mut c: usize = 0;
+        'bf16_c1: while c < n_cols {
+            let bo = c * 2;
+            let xv = Simd::<f32, 8>::from_slice(&x[c..c + 8]);
+            a0 = load_bf16_x8(&w0[bo..bo + 16]).mul_add(xv, a0);
+            c += 8;
+        }
+        out[i] = a0.reduce_sum();
+        w_off += row_b;
+        i += 1;
+    }
+    i == rows
+}
+
+/// Zero-precondition checked BF16 batched prefill GEMM (4-token unrolled AVX2/FMA SIMD).
+/// Output layout: `out[(r - row_start) * batch_len + t]`.
+pub fn checked_bf16_batch_slice(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_batch: &[f32],
+    out: &mut [f32],
+) -> bool {
+    if row_start > row_end || row_end > n_rows || n_cols > 1048576 || batch_len == 0 {
+        return false;
+    }
+    let rows = row_end - row_start;
+    let row_b = match n_cols.checked_mul(2) { Some(v) => v, None => return false };
+    let expected = match n_rows.checked_mul(row_b) { Some(v) => v, None => return false };
+    let x_expected = match batch_len.checked_mul(n_cols) { Some(v) => v, None => return false };
+    let out_expected = match rows.checked_mul(batch_len) { Some(v) => v, None => return false };
+    if tensor_bytes.len() != expected || x_batch.len() != x_expected || out.len() != out_expected {
+        return false;
+    }
+    if n_cols == 0 || n_cols % 8 != 0 {
+        crate::ops_fast::bf16_batch_rows(tensor_bytes, row_start, row_end, n_rows, n_cols, batch_len, x_batch, out);
+        return true;
+    }
+    let x_step4 = match n_cols.checked_mul(4) { Some(v) => v, None => return false };
+    let row_b2 = match row_b.checked_mul(2) { Some(v) => v, None => return false };
+    let out_step2 = match batch_len.checked_mul(2) { Some(v) => v, None => return false };
+    let mut w_off = match row_start.checked_mul(row_b) { Some(v) => v, None => return false };
+    let mut out_row: usize = 0;
+    let mut i: usize = 0;
+    'bf16_br2: while i + 2 <= rows && w_off + row_b2 <= tensor_bytes.len() && out_row + out_step2 <= out.len() {
+        let w0 = &tensor_bytes[w_off..w_off + row_b];
+        let w1_start = w_off + row_b;
+        let w1 = &tensor_bytes[w1_start..w1_start + row_b];
+        let mut x_off: usize = 0;
+        let mut t: usize = 0;
+        'bf16_bt24: while t + 4 <= batch_len && x_off + x_step4 <= x_batch.len() {
+            let p0 = x_off;
+            let p1 = p0 + n_cols;
+            let p2 = p1 + n_cols;
+            let p3 = p2 + n_cols;
+            let s0 = &x_batch[p0..p0 + n_cols];
+            let s1 = &x_batch[p1..p1 + n_cols];
+            let s2 = &x_batch[p2..p2 + n_cols];
+            let s3 = &x_batch[p3..p3 + n_cols];
+            let mut a00 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a01 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a02 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a03 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a10 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a11 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a12 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a13 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'bf16_bc24: while c < n_cols {
+                let wv0 = load_bf16_x8(&w0[c * 2..c * 2 + 16]);
+                let wv1 = load_bf16_x8(&w1[c * 2..c * 2 + 16]);
+                let xv0 = Simd::<f32, 8>::from_slice(&s0[c..c + 8]);
+                let xv1 = Simd::<f32, 8>::from_slice(&s1[c..c + 8]);
+                let xv2 = Simd::<f32, 8>::from_slice(&s2[c..c + 8]);
+                let xv3 = Simd::<f32, 8>::from_slice(&s3[c..c + 8]);
+                a00 = wv0.mul_add(xv0, a00);
+                a01 = wv0.mul_add(xv1, a01);
+                a02 = wv0.mul_add(xv2, a02);
+                a03 = wv0.mul_add(xv3, a03);
+                a10 = wv1.mul_add(xv0, a10);
+                a11 = wv1.mul_add(xv1, a11);
+                a12 = wv1.mul_add(xv2, a12);
+                a13 = wv1.mul_add(xv3, a13);
+                c += 8;
+            }
+            out[out_row + t] = a00.reduce_sum();
+            out[out_row + t + 1] = a01.reduce_sum();
+            out[out_row + t + 2] = a02.reduce_sum();
+            out[out_row + t + 3] = a03.reduce_sum();
+            let or1 = out_row + batch_len;
+            out[or1 + t] = a10.reduce_sum();
+            out[or1 + t + 1] = a11.reduce_sum();
+            out[or1 + t + 2] = a12.reduce_sum();
+            out[or1 + t + 3] = a13.reduce_sum();
+            x_off += x_step4;
+            t += 4;
+        }
+        'bf16_bt21: while t < batch_len && x_off + n_cols <= x_batch.len() {
+            let s0 = &x_batch[x_off..x_off + n_cols];
+            let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a1 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'bf16_bc21: while c < n_cols {
+                let xv0 = Simd::<f32, 8>::from_slice(&s0[c..c + 8]);
+                a0 = load_bf16_x8(&w0[c * 2..c * 2 + 16]).mul_add(xv0, a0);
+                a1 = load_bf16_x8(&w1[c * 2..c * 2 + 16]).mul_add(xv0, a1);
+                c += 8;
+            }
+            out[out_row + t] = a0.reduce_sum();
+            out[out_row + batch_len + t] = a1.reduce_sum();
+            x_off += n_cols;
+            t += 1;
+        }
+        w_off += row_b2;
+        out_row += out_step2;
+        i += 2;
+    }
+    'bf16_br: while i < rows && w_off + row_b <= tensor_bytes.len() && out_row + batch_len <= out.len() {
+        let wr = &tensor_bytes[w_off..w_off + row_b];
+        let mut x_off: usize = 0;
+        let mut t: usize = 0;
+        'bf16_bt4: while t + 4 <= batch_len && x_off + x_step4 <= x_batch.len() {
+            let p0 = x_off;
+            let p1 = p0 + n_cols;
+            let p2 = p1 + n_cols;
+            let p3 = p2 + n_cols;
+            let s0 = &x_batch[p0..p0 + n_cols];
+            let s1 = &x_batch[p1..p1 + n_cols];
+            let s2 = &x_batch[p2..p2 + n_cols];
+            let s3 = &x_batch[p3..p3 + n_cols];
+            let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a1 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a2 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a3 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'bf16_bc4: while c < n_cols {
+                let wv = load_bf16_x8(&wr[c * 2..c * 2 + 16]);
+                a0 = wv.mul_add(Simd::<f32, 8>::from_slice(&s0[c..c + 8]), a0);
+                a1 = wv.mul_add(Simd::<f32, 8>::from_slice(&s1[c..c + 8]), a1);
+                a2 = wv.mul_add(Simd::<f32, 8>::from_slice(&s2[c..c + 8]), a2);
+                a3 = wv.mul_add(Simd::<f32, 8>::from_slice(&s3[c..c + 8]), a3);
+                c += 8;
+            }
+            out[out_row + t] = a0.reduce_sum();
+            out[out_row + t + 1] = a1.reduce_sum();
+            out[out_row + t + 2] = a2.reduce_sum();
+            out[out_row + t + 3] = a3.reduce_sum();
+            x_off += x_step4;
+            t += 4;
+        }
+        'bf16_bt1: while t < batch_len && x_off + n_cols <= x_batch.len() {
+            let s0 = &x_batch[x_off..x_off + n_cols];
+            let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'bf16_bc1: while c < n_cols {
+                let wv = load_bf16_x8(&wr[c * 2..c * 2 + 16]);
+                a0 = wv.mul_add(Simd::<f32, 8>::from_slice(&s0[c..c + 8]), a0);
+                c += 8;
+            }
+            out[out_row + t] = a0.reduce_sum();
+            x_off += n_cols;
+            t += 1;
+        }
+        w_off += row_b;
+        out_row += batch_len;
+        i += 1;
+    }
+    i == rows
+}
+
+/// Zero-precondition checked F32 row-range matvec entrypoint (4-row unrolled AVX2/FMA SIMD).
+pub fn checked_f32_matvec_slice(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> bool {
+    if row_start > row_end || row_end > n_rows || n_cols > 1048576 || x.len() != n_cols || out.len() != (row_end - row_start) {
+        return false;
+    }
+    let row_b = match n_cols.checked_mul(4) { Some(v) => v, None => return false };
+    let expected = match n_rows.checked_mul(row_b) { Some(v) => v, None => return false };
+    if tensor_bytes.len() != expected {
+        return false;
+    }
+    if n_cols == 0 || n_cols % 8 != 0 {
+        crate::ops_fast::f32_matvec_rows(tensor_bytes, row_start, row_end, n_rows, n_cols, x, out);
+        return true;
+    }
+    let rows = row_end - row_start;
+    let step4 = match row_b.checked_mul(4) { Some(v) => v, None => return false };
+    let mut w_off = match row_start.checked_mul(row_b) { Some(v) => v, None => return false };
+    let mut i: usize = 0;
+    'f32_r4: while i + 4 <= rows && w_off + step4 <= tensor_bytes.len() {
+        let p0 = w_off;
+        let p1 = p0 + row_b;
+        let p2 = p1 + row_b;
+        let p3 = p2 + row_b;
+        let w0 = &tensor_bytes[p0..p0 + row_b];
+        let w1 = &tensor_bytes[p1..p1 + row_b];
+        let w2 = &tensor_bytes[p2..p2 + row_b];
+        let w3 = &tensor_bytes[p3..p3 + row_b];
+        let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+        let mut a1 = Simd::<f32, 8>::splat(0.0f32);
+        let mut a2 = Simd::<f32, 8>::splat(0.0f32);
+        let mut a3 = Simd::<f32, 8>::splat(0.0f32);
+        let mut c: usize = 0;
+        'f32_c4: while c < n_cols {
+            let bo = c * 4;
+            let xv = Simd::<f32, 8>::from_slice(&x[c..c + 8]);
+            a0 = load_f32_x8(&w0[bo..bo + 32]).mul_add(xv, a0);
+            a1 = load_f32_x8(&w1[bo..bo + 32]).mul_add(xv, a1);
+            a2 = load_f32_x8(&w2[bo..bo + 32]).mul_add(xv, a2);
+            a3 = load_f32_x8(&w3[bo..bo + 32]).mul_add(xv, a3);
+            c += 8;
+        }
+        out[i] = a0.reduce_sum();
+        out[i + 1] = a1.reduce_sum();
+        out[i + 2] = a2.reduce_sum();
+        out[i + 3] = a3.reduce_sum();
+        w_off += step4;
+        i += 4;
+    }
+    'f32_r1: while i < rows && w_off + row_b <= tensor_bytes.len() {
+        let w0 = &tensor_bytes[w_off..w_off + row_b];
+        let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+        let mut c: usize = 0;
+        'f32_c1: while c < n_cols {
+            let bo = c * 4;
+            let xv = Simd::<f32, 8>::from_slice(&x[c..c + 8]);
+            a0 = load_f32_x8(&w0[bo..bo + 32]).mul_add(xv, a0);
+            c += 8;
+        }
+        out[i] = a0.reduce_sum();
+        w_off += row_b;
+        i += 1;
+    }
+    i == rows
+}
+
+/// Zero-precondition checked F32 batched prefill GEMM (4-token unrolled AVX2/FMA SIMD).
+pub fn checked_f32_batch_slice(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_batch: &[f32],
+    out: &mut [f32],
+) -> bool {
+    if row_start > row_end || row_end > n_rows || n_cols > 1048576 || batch_len == 0 || n_cols == 0 || n_cols % 8 != 0 {
+        return false;
+    }
+    let rows = row_end - row_start;
+    let row_b = match n_cols.checked_mul(4) { Some(v) => v, None => return false };
+    let expected = match n_rows.checked_mul(row_b) { Some(v) => v, None => return false };
+    let x_expected = match batch_len.checked_mul(n_cols) { Some(v) => v, None => return false };
+    let out_expected = match rows.checked_mul(batch_len) { Some(v) => v, None => return false };
+    if tensor_bytes.len() != expected || x_batch.len() != x_expected || out.len() != out_expected {
+        return false;
+    }
+    let x_step4 = match n_cols.checked_mul(4) { Some(v) => v, None => return false };
+    let row_b2 = match row_b.checked_mul(2) { Some(v) => v, None => return false };
+    let out_step2 = match batch_len.checked_mul(2) { Some(v) => v, None => return false };
+    let mut w_off = match row_start.checked_mul(row_b) { Some(v) => v, None => return false };
+    let mut out_row: usize = 0;
+    let mut i: usize = 0;
+    'f32_br2: while i + 2 <= rows && w_off + row_b2 <= tensor_bytes.len() && out_row + out_step2 <= out.len() {
+        let w0 = &tensor_bytes[w_off..w_off + row_b];
+        let w1_start = w_off + row_b;
+        let w1 = &tensor_bytes[w1_start..w1_start + row_b];
+        let mut x_off: usize = 0;
+        let mut t: usize = 0;
+        'f32_bt24: while t + 4 <= batch_len && x_off + x_step4 <= x_batch.len() {
+            let p0 = x_off;
+            let p1 = p0 + n_cols;
+            let p2 = p1 + n_cols;
+            let p3 = p2 + n_cols;
+            let s0 = &x_batch[p0..p0 + n_cols];
+            let s1 = &x_batch[p1..p1 + n_cols];
+            let s2 = &x_batch[p2..p2 + n_cols];
+            let s3 = &x_batch[p3..p3 + n_cols];
+            let mut a00 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a01 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a02 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a03 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a10 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a11 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a12 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a13 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'f32_bc24: while c < n_cols {
+                let wv0 = load_f32_x8(&w0[c * 4..c * 4 + 32]);
+                let wv1 = load_f32_x8(&w1[c * 4..c * 4 + 32]);
+                let xv0 = Simd::<f32, 8>::from_slice(&s0[c..c + 8]);
+                let xv1 = Simd::<f32, 8>::from_slice(&s1[c..c + 8]);
+                let xv2 = Simd::<f32, 8>::from_slice(&s2[c..c + 8]);
+                let xv3 = Simd::<f32, 8>::from_slice(&s3[c..c + 8]);
+                a00 = wv0.mul_add(xv0, a00);
+                a01 = wv0.mul_add(xv1, a01);
+                a02 = wv0.mul_add(xv2, a02);
+                a03 = wv0.mul_add(xv3, a03);
+                a10 = wv1.mul_add(xv0, a10);
+                a11 = wv1.mul_add(xv1, a11);
+                a12 = wv1.mul_add(xv2, a12);
+                a13 = wv1.mul_add(xv3, a13);
+                c += 8;
+            }
+            out[out_row + t] = a00.reduce_sum();
+            out[out_row + t + 1] = a01.reduce_sum();
+            out[out_row + t + 2] = a02.reduce_sum();
+            out[out_row + t + 3] = a03.reduce_sum();
+            let or1 = out_row + batch_len;
+            out[or1 + t] = a10.reduce_sum();
+            out[or1 + t + 1] = a11.reduce_sum();
+            out[or1 + t + 2] = a12.reduce_sum();
+            out[or1 + t + 3] = a13.reduce_sum();
+            x_off += x_step4;
+            t += 4;
+        }
+        'f32_bt21: while t < batch_len && x_off + n_cols <= x_batch.len() {
+            let s0 = &x_batch[x_off..x_off + n_cols];
+            let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a1 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'f32_bc21: while c < n_cols {
+                let xv0 = Simd::<f32, 8>::from_slice(&s0[c..c + 8]);
+                a0 = load_f32_x8(&w0[c * 4..c * 4 + 32]).mul_add(xv0, a0);
+                a1 = load_f32_x8(&w1[c * 4..c * 4 + 32]).mul_add(xv0, a1);
+                c += 8;
+            }
+            out[out_row + t] = a0.reduce_sum();
+            out[out_row + batch_len + t] = a1.reduce_sum();
+            x_off += n_cols;
+            t += 1;
+        }
+        w_off += row_b2;
+        out_row += out_step2;
+        i += 2;
+    }
+    'f32_br: while i < rows && w_off + row_b <= tensor_bytes.len() && out_row + batch_len <= out.len() {
+        let wr = &tensor_bytes[w_off..w_off + row_b];
+        let mut x_off: usize = 0;
+        let mut t: usize = 0;
+        'f32_bt4: while t + 4 <= batch_len && x_off + x_step4 <= x_batch.len() {
+            let p0 = x_off;
+            let p1 = p0 + n_cols;
+            let p2 = p1 + n_cols;
+            let p3 = p2 + n_cols;
+            let s0 = &x_batch[p0..p0 + n_cols];
+            let s1 = &x_batch[p1..p1 + n_cols];
+            let s2 = &x_batch[p2..p2 + n_cols];
+            let s3 = &x_batch[p3..p3 + n_cols];
+            let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a1 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a2 = Simd::<f32, 8>::splat(0.0f32);
+            let mut a3 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'f32_bc4: while c < n_cols {
+                let wv = load_f32_x8(&wr[c * 4..c * 4 + 32]);
+                a0 = wv.mul_add(Simd::<f32, 8>::from_slice(&s0[c..c + 8]), a0);
+                a1 = wv.mul_add(Simd::<f32, 8>::from_slice(&s1[c..c + 8]), a1);
+                a2 = wv.mul_add(Simd::<f32, 8>::from_slice(&s2[c..c + 8]), a2);
+                a3 = wv.mul_add(Simd::<f32, 8>::from_slice(&s3[c..c + 8]), a3);
+                c += 8;
+            }
+            out[out_row + t] = a0.reduce_sum();
+            out[out_row + t + 1] = a1.reduce_sum();
+            out[out_row + t + 2] = a2.reduce_sum();
+            out[out_row + t + 3] = a3.reduce_sum();
+            x_off += x_step4;
+            t += 4;
+        }
+        'f32_bt1: while t < batch_len && x_off + n_cols <= x_batch.len() {
+            let s0 = &x_batch[x_off..x_off + n_cols];
+            let mut a0 = Simd::<f32, 8>::splat(0.0f32);
+            let mut c: usize = 0;
+            'f32_bc1: while c < n_cols {
+                let wv = load_f32_x8(&wr[c * 4..c * 4 + 32]);
+                a0 = wv.mul_add(Simd::<f32, 8>::from_slice(&s0[c..c + 8]), a0);
+                c += 8;
+            }
+            out[out_row + t] = a0.reduce_sum();
+            x_off += n_cols;
+            t += 1;
+        }
+        w_off += row_b;
+        out_row += batch_len;
+        i += 1;
+    }
+    i == rows
+}
+
+/// SIMD AVX2/FMA dot product for QSA attention & shared-expert gate.
+pub fn checked_dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len();
+    if n == 0 || b.len() != n {
+        return 0.0f32;
+    }
+    let mut acc = Simd::<f32, 8>::splat(0.0f32);
+    let mut i: usize = 0;
+    'dot8: while i + 8 <= n {
+        let va = Simd::<f32, 8>::from_slice(&a[i..i + 8]);
+        let vb = Simd::<f32, 8>::from_slice(&b[i..i + 8]);
+        acc = va.mul_add(vb, acc);
+        i += 8;
+    }
+    let mut s = MaybeNan::<f32>::new(acc.reduce_sum());
+    'dot1: while i < n {
+        s = s + MaybeNan::<f32>::new(a[i]) * MaybeNan::<f32>::new(b[i]);
+        i += 1;
+    }
+    to_f32(s)
+}
+
+/// SIMD AVX2/FMA scaled add `dst[i] += scale * src[i]`.
+pub fn checked_axpy_f32_simd(dst: &mut [f32], src: &[f32], scale: f32) -> bool {
+    let n = dst.len();
+    if src.len() != n {
+        return false;
+    }
+    let sv = Simd::<f32, 8>::splat(scale);
+    let mut i: usize = 0;
+    'axpy8: while i + 8 <= n {
+        let vd = Simd::<f32, 8>::from_slice(&dst[i..i + 8]);
+        let vs = Simd::<f32, 8>::from_slice(&src[i..i + 8]);
+        sv.mul_add(vs, vd).copy_to_slice(&mut dst[i..i + 8]);
+        i += 8;
+    }
+    'axpy1: while i < n {
+        dst[i] = to_f32(MaybeNan::<f32>::new(dst[i]) + MaybeNan::<f32>::new(scale) * MaybeNan::<f32>::new(src[i]));
+        i += 1;
+    }
+    true
+}
+
+/// Zero-precondition checked wrapper around `parse_gguf_header`.
+pub fn checked_parse_gguf_header(
+    data: &[u8],
+    total_file_len: usize,
+) -> Result<crate::gguf::GgufFile, crate::gguf::GgufError> {
+    if data.len() > total_file_len {
+        return Err(crate::gguf::GgufError::Truncated);
+    }
+    crate::gguf::parse_gguf_header(data, total_file_len)
+}
+
+/// Zero-precondition checked wrapper around `Qwen2Tokenizer::from_gguf`.
+pub fn checked_tokenizer_from_gguf(
+    data: &[u8],
+    gguf: &crate::gguf::GgufFile,
+) -> Result<crate::tokenizer::Qwen2Tokenizer, crate::tokenizer::TokenizerError> {
+    if gguf.header_len > data.len() {
+        return Err(crate::tokenizer::TokenizerError::MalformedTokenStream);
+    }
+    crate::tokenizer::Qwen2Tokenizer::from_gguf(data, gguf)
+}

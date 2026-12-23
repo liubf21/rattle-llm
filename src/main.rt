@@ -9,6 +9,7 @@ pub mod backend_v3;
 pub use backend_v3 as backend;
 mod cli;
 mod pool;
+mod qwen4_pool;
 
 fn main() {
     cli::main_entry();

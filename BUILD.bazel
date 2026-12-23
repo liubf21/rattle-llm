@@ -14,6 +14,7 @@ rattle_library(
         "src/forward.rt",
         "src/ops_fast.rt",
         "src/sample.rt",
+        "src/qwen4.rt",
     ],
     deps = ["@rattle//library/std"],
 )
@@ -25,6 +26,7 @@ rattle_binary(
         "src/main.rt",
         "src/cli.rt",
         "src/pool.rt",
+        "src/qwen4_pool.rt",
         "src/backend_v3.rt",
     ],
     specs = [],
@@ -46,6 +48,7 @@ rattle_binary(
         "src/main_avx512.rt",
         "src/cli.rt",
         "src/pool.rt",
+        "src/qwen4_pool.rt",
         "src/backend_avx512.rt",
     ],
     specs = [],

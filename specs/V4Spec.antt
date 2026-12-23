@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- v0.4 Mathematical Specification Extension for rattle-llm (Qwen4 / qwen4exp)
+--
+-- Extends frozen specs/LlmSpec.antt, specs/V2Spec.antt, and specs/V3Spec.antt
+-- (all byte-for-byte unchanged) with:
+--   * BF16 (GGML type 30) and IQ4_NL (GGML type 20) tensor geometry
+--   * Qwen4 hybrid architecture configuration invariants (ValidQwen4Config):
+--     Hyper-Connections (HC), Gated DeltaNet (GDN), Qwen Sparse Attention (QSA),
+--     Per-Layer N-gram Embeddings (PLE / Engram), and Shared Expert MoE
+--   * Machine-proved PLE n-gram hash row index bounds theorem (SpecPleRowIndexInBounds)
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌/◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, true
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+from Rattle.rattle_llm.specs.V2Spec use
+    tensor_byte_size_v2, tensor_row_aligned_v2
+
+-- ============================================================================
+-- 1. BF16 & IQ4_NL Tensor Geometry Specification
+-- ============================================================================
+
+abbrev pub GGML_TYPE_IQ4_NL : ℕ
+GGML_TYPE_IQ4_NL = 20
+
+abbrev pub GGML_TYPE_BF16 : ℕ
+GGML_TYPE_BF16 = 30
+
+abbrev pub IQ4_NL_BLOCK_ELEMS : ℕ
+IQ4_NL_BLOCK_ELEMS = 32
+
+abbrev pub IQ4_NL_BLOCK_BYTES : ℕ
+IQ4_NL_BLOCK_BYTES = 18
+
+abbrev pub BF16_BYTES : ℕ
+BF16_BYTES = 2
+
+abbrev pub iq4_nl_row_bytes : ℕ → ℕ
+iq4_nl_row_bytes n_cols = (n_cols / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES
+
+abbrev pub bf16_row_bytes : ℕ → ℕ
+bf16_row_bytes n_cols = n_cols * BF16_BYTES
+
+-- Exact tensor payload byte size across all v0.1..v0.4 supported GGML types:
+-- F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q6_K (14), IQ4_NL (20), BF16 (30).
+abbrev pub tensor_byte_size_v4 : ℕ → ℕ → Option ℕ
+tensor_byte_size_v4 ggml_type n_elems =
+    cond (eqb ggml_type GGML_TYPE_BF16)
+      (Some (bf16_row_bytes n_elems))
+      (cond (eqb ggml_type GGML_TYPE_IQ4_NL)
+        (cond (eqb (n_elems % IQ4_NL_BLOCK_ELEMS) 0)
+          (Some (iq4_nl_row_bytes n_elems))
+          None)
+        (tensor_byte_size_v2 ggml_type n_elems))
+
+-- Per-row block-alignment contract across all v0.1..v0.4 quantized types.
+abbrev pub tensor_row_aligned_v4 : ℕ → ℕ → Bool
+tensor_row_aligned_v4 ggml_type dim0 =
+    cond (eqb ggml_type GGML_TYPE_IQ4_NL)
+      (eqb (dim0 % IQ4_NL_BLOCK_ELEMS) 0)
+      (tensor_row_aligned_v2 ggml_type dim0)
+
+-- ============================================================================
+-- 2. Qwen4 Hybrid Configuration & PLE N-gram Row Bounds
+-- ============================================================================
+
+-- Structural well-formedness of a Qwen4 (qwen4exp) hybrid architecture config.
+abbrev pub ValidQwen4Config : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+ValidQwen4Config hc_mult hc_low_rank ssm_conv ssm_state ssm_k_heads ssm_v_heads ssm_inner rope_dim head_dim idx_heads idx_dim idx_top_k =
+    (2 ≤ hc_mult)
+    × (0 < hc_low_rank)
+    × (0 < ssm_conv)
+    × (0 < ssm_state)
+    × (0 < ssm_k_heads)
+    × (0 < ssm_v_heads)
+    × (ssm_inner ≡ ssm_state * ssm_v_heads)
+    × (ssm_v_heads % ssm_k_heads ≡ 0)
+    × (0 < rope_dim)
+    × (rope_dim ≤ head_dim)
+    × (rope_dim % 2 ≡ 0)
+    × (0 < idx_heads)
+    × (0 < idx_dim)
+    × (0 < idx_top_k)
+
+-- Exact PLE n-gram table row address for head `h` with modular hash `mixed`.
+abbrev pub ple_row_index : ℕ → ℕ → ℕ → ℕ
+ple_row_index mixed head_vocab head_offset = (mixed % head_vocab) + head_offset
+
+-- Core v0.4 Theorem: every hashed PLE n-gram lookup lies strictly within `ple_rows`
+-- whenever `head_vocab > 0` and `head_offset + head_vocab <= ple_rows`.
+abbrev pub SpecPleRowIndexInBounds : Type 0
+SpecPleRowIndexInBounds =
+    (mixed head_vocab head_offset ple_rows : ℕ)
+    → 0 < head_vocab
+    → head_offset + head_vocab ≤ ple_rows
+    → ple_row_index mixed head_vocab head_offset < ple_rows

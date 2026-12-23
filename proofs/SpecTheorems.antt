@@ -32,6 +32,10 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use none as None, some as Some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.rattle_llm.specs.V4Spec use
+    GGML_TYPE_IQ4_NL, GGML_TYPE_BF16,
+    iq4_nl_row_bytes, bf16_row_bytes,
+    ValidQwen4Config, SpecPleRowIndexInBounds, ple_row_index
 
 -- ============================================================================
 -- 1. General Arithmetic & Stride Helpers
@@ -374,3 +378,30 @@ qwen3_30b_a3b_gguf_layout_valid =
 -- Exact single-expert gate/up Q4_K slice size: [2048, 768] = 768 * (2048 / 256) * 144 = 884,736 bytes.
 pub qwen3_30b_a3b_expert_gate_q4_k_bytes : q4_k_matrix_bytes 768 2048 ≡ 884736
 qwen3_30b_a3b_expert_gate_q4_k_bytes = refl
+
+
+-- ============================================================================
+-- 11. v0.4 Specification Theorems & Qwen4-35B-A3B-Q4_K_M Witnesses
+-- ============================================================================
+
+-- Theorem 10: Every hashed PLE n-gram lookup lies strictly within `ple_rows`.
+pub ple_row_index_in_bounds : SpecPleRowIndexInBounds
+ple_row_index_in_bounds mixed head_vocab head_offset ple_rows hpos hbound =
+    let hmod : mixed % head_vocab < head_vocab = mod-lt mixed hpos in
+    omega (hmod, hbound)
+
+-- Concrete ground-truth witnesses for official Qwen4-35B-A3B-Q4_K_M.
+pub qwen4_35b_a3b_qwen_config_valid : ValidQwenConfig 2048 4096 512 40 16 2 256 1048576 248320
+qwen4_35b_a3b_qwen_config_valid =
+    (omega, omega, omega, omega, omega, omega, omega, omega, omega, refl, refl, refl)
+
+pub qwen4_35b_a3b_moe_config_valid : ValidQwen3MoEConfig 256 8 512
+qwen4_35b_a3b_moe_config_valid = (omega, omega, omega, omega)
+
+pub qwen4_35b_a3b_hybrid_config_valid : ValidQwen4Config 4 256 4 128 16 32 4096 64 256 4 128 2048
+qwen4_35b_a3b_hybrid_config_valid =
+    (omega, omega, omega, omega, omega, omega, refl, refl, omega, omega, refl, omega, omega, omega)
+
+-- Exact single PLE row byte size: 128 elements in IQ4_NL = (128 / 32) * 18 = 72 bytes.
+pub qwen4_35b_a3b_ple_row_iq4_nl_bytes : iq4_nl_row_bytes 128 ≡ 72
+qwen4_35b_a3b_ple_row_iq4_nl_bytes = refl

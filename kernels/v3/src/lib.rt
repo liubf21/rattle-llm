@@ -9,8 +9,9 @@
 
 use core::num::casts::FloatCast;
 use core::num::MaybeNan;
+use core::simd::Simd;
 
-ghost { from Rattle.rattle_kernels_v3.specs.Labels use block, done, group, half, q1_lbl, q2_lbl, q3_lbl };
+ghost { from Rattle.rattle_kernels_v3.specs.Labels use block, done, group, group_hi, half, q1_lbl, q2_lbl, q3_lbl };
 ghost {
   from RattleAssembly.Mnemonics use
     add, at, cmp, eax, imm, inc, indexed, jae, jb, jmp, label, lea, machine_code, mov, r8, r9, r10, r11,
@@ -1255,6 +1256,498 @@ pub asm fn q8_0_row_dots_4tok_v3(row_bytes: &[u8], xq_4tok: &[i8], out: &mut [i3
     }
 }
 
+
+/// Computes all `128 * n_blocks` 32-element sub-block integer dot products for 4 contiguous
+/// Q4_K rows (`w_4rows`) against 4 contiguous Q8_0 activation vectors (`xq_4tok`) using portable AVX2.
+/// Splits lo32 / hi32 passes so all 4 tokens stay live in `ymm2..ymm5` across all 4 weight rows!
+pub asm fn q4k_row_dots_4x4_v3(w_4rows: &[u8], xq_4tok: &[i8], out: &mut [i32])
+    requires {
+        (length xq_4tok.now % 1024 ≡ 0)
+        × (length w_4rows.now ≡ (length xq_4tok.now / 1024) * 576)
+        × (length out.old ≡ (length xq_4tok.now / 1024) * 128)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots {
+        specs.Q4k4x4V3DotsMatch w_4rows.now xq_4tok.now ((length xq_4tok.now / 1024) * 144) (length xq_4tok.now / 4) out.new (length out.old)
+    }
+    for "x86-64-v3" {
+        machine_code [
+            -- rdi = w_4rows.ptr, rsi = 4*row_stride -> shr 2 = row_stride
+            -- rdx = xq_4tok.ptr, r8 = out.ptr, r9 = 128*n_blocks (dim = 2*r9)
+            shr rsi 2,
+            mov eax (imm 0x0f0f_0f0f),
+            vmovd xmm6 eax,
+            vpbroadcastd ymm6 xmm6,
+            mov eax (imm 0x0001_0001),
+            vmovd xmm15 eax,
+            vpbroadcastd ymm15 xmm15,
+            mov rax (imm 0),
+            mov r10 (imm 16),
+
+          label block,
+            cmp rax r9,
+            jae done,
+            mov rcx (imm 0),
+
+          label group,
+            -- Pass A: lo32 activations for all 4 tokens ONCE into ymm2..ymm5!
+            vmovdqu ymm2 (indexed rdx rax 2 0),
+            lea r11 (indexed r9 rax 1 0),
+            add r11 r11,
+            vmovdqu ymm3 (indexed rdx r11 1 0),
+            lea r11 (indexed r11 r9 2 0),
+            vmovdqu ymm4 (indexed rdx r11 1 0),
+            lea r11 (indexed r11 r9 2 0),
+            vmovdqu ymm5 (indexed rdx r11 1 0),
+            vmovdqu ymm1 (indexed rdi r10 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm0 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+            lea r11 (indexed r10 rsi 1 0),
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm0 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 16) xmm8,
+            add r11 rsi,
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm0 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 32) xmm8,
+            add r11 rsi,
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpandb ymm0 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm0 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm0 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 48) xmm8,
+
+          label group_hi,
+            -- Pass B: hi32 activations for all 4 tokens ONCE into ymm2..ymm5!
+            vmovdqu ymm2 (indexed rdx rax 2 32),
+            lea r11 (indexed r9 rax 1 0),
+            add r11 r11,
+            vmovdqu ymm3 (indexed rdx r11 1 32),
+            lea r11 (indexed r11 r9 2 0),
+            vmovdqu ymm4 (indexed rdx r11 1 32),
+            lea r11 (indexed r11 r9 2 0),
+            vmovdqu ymm5 (indexed rdx r11 1 32),
+            vmovdqu ymm1 (indexed rdi r10 1 0),
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm1 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 64) xmm8,
+            lea r11 (indexed r10 rsi 1 0),
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm1 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 80) xmm8,
+            add r11 rsi,
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm1 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 96) xmm8,
+            add r11 rsi,
+            vmovdqu ymm1 (indexed rdi r11 1 0),
+            vpsrlw ymm1 ymm1 4,
+            vpandb ymm1 ymm1 ymm6,
+            vpmaddubsw ymm7 ymm1 ymm2,
+            vpmaddwd ymm8 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm3,
+            vpmaddwd ymm9 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm4,
+            vpmaddwd ymm10 ymm7 ymm15,
+            vpmaddubsw ymm7 ymm1 ymm5,
+            vpmaddwd ymm11 ymm7 ymm15,
+            vextracti128 xmm7 ymm8 1,
+            vpaddd xmm8 xmm8 xmm7,
+            vextracti128 xmm7 ymm9 1,
+            vpaddd xmm9 xmm9 xmm7,
+            vextracti128 xmm7 ymm10 1,
+            vpaddd xmm10 xmm10 xmm7,
+            vextracti128 xmm7 ymm11 1,
+            vpaddd xmm11 xmm11 xmm7,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 112) xmm8,
+
+            add r10 (imm 32),
+            add rax (imm 32),
+            inc rcx,
+            cmp rcx (imm 4),
+            jb group,
+
+            add r10 (imm 16),
+            jmp block,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let dim = xq_4tok.len() / 4;
+    let n_blocks = dim / 256;
+    let row_stride = n_blocks * 144;
+    let total = n_blocks * 128;
+    let mut idx: usize = 0;
+    'q4k44_ref_idx: while idx < total {
+        let g_idx = idx / 32;
+        let rem32 = idx % 32;
+        let h = rem32 / 16;
+        let r = (rem32 % 16) / 4;
+        let t = rem32 % 4;
+        let b = g_idx / 4;
+        let g = g_idx % 4;
+        let qs_base = r * row_stride + b * 144 + 16 + g * 32;
+        let x_base = t * dim + b * 256 + g * 64 + h * 32;
+        let mut sum: i32 = 0;
+        let mut k: usize = 0;
+        'q4k44_ref_k: while k < 32 {
+            let q = w_4rows[qs_base + k];
+            let nib: i32 = if h == 0 { (q % 16) as i32 } else { (q / 16) as i32 };
+            sum += nib * (xq_4tok[x_base + k] as i32);
+            k += 1;
+        }
+        out[idx] = sum;
+        idx += 1;
+    }
+}
+
+/// Computes all `8 * n_blocks` direct signed Q8_0 integer dot products for 2 contiguous rows
+/// (`w_2rows`) against 4 contiguous Q8_0 activation vectors (`xq_4tok`) using portable AVX2
+/// with exact 16-YMM register tiling and zero spills!
+pub asm fn q8_0_row_dots_2x4_v3(w_2rows: &[u8], xq_4tok: &[i8], out: &mut [i32])
+    requires {
+        (length xq_4tok.now % 128 ≡ 0)
+        × (length w_2rows.now ≡ (length xq_4tok.now / 128) * 68)
+        × (length out.old ≡ (length xq_4tok.now / 128) * 8)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures dots {
+        specs.Q82x4SignedDotsMatch w_2rows.now xq_4tok.now ((length xq_4tok.now / 128) * 34) (length xq_4tok.now / 4) out.new (length out.old)
+    }
+    for "x86-64-v3" {
+        machine_code [
+            -- rdi = w_2rows.ptr, rsi = 2*row_stride -> shr 1 = row_stride
+            -- rdx = xq_4tok.ptr, r8 = out.ptr, r9 = 8*n_blocks (dim = 4*r9, xb0 = 4*rax)
+            shr rsi 1,
+            mov rax (imm 0),
+            mov r10 (imm 2),
+
+          label block,
+            cmp rax r9,
+            jae done,
+
+            -- Load lo16 of 4 tokens ONCE into ymm4..ymm7
+            vpmovsxbw ymm4 (indexed rdx rax 4 0),
+            lea r11 (indexed r9 rax 1 0),
+            add r11 r11,
+            add r11 r11,
+            vpmovsxbw ymm5 (indexed rdx r11 1 0),
+            lea r11 (indexed r11 r9 4 0),
+            vpmovsxbw ymm6 (indexed rdx r11 1 0),
+            lea r11 (indexed r11 r9 4 0),
+            vpmovsxbw ymm7 (indexed rdx r11 1 0),
+
+            -- Row 0 lo16 -> ymm8..ymm11
+            vpmovsxbw ymm0 (indexed rdi r10 1 0),
+            vpmaddwd ymm8 ymm0 ymm4,
+            vpmaddwd ymm9 ymm0 ymm5,
+            vpmaddwd ymm10 ymm0 ymm6,
+            vpmaddwd ymm11 ymm0 ymm7,
+
+            -- Row 1 lo16 -> ymm12..ymm15
+            lea r11 (indexed r10 rsi 1 0),
+            vpmovsxbw ymm0 (indexed rdi r11 1 0),
+            vpmaddwd ymm12 ymm0 ymm4,
+            vpmaddwd ymm13 ymm0 ymm5,
+            vpmaddwd ymm14 ymm0 ymm6,
+            vpmaddwd ymm15 ymm0 ymm7,
+
+            -- Load hi16 of 4 tokens ONCE into ymm4..ymm7
+            vpmovsxbw ymm4 (indexed rdx rax 4 16),
+            lea r11 (indexed r9 rax 1 0),
+            add r11 r11,
+            add r11 r11,
+            vpmovsxbw ymm5 (indexed rdx r11 1 16),
+            lea r11 (indexed r11 r9 4 0),
+            vpmovsxbw ymm6 (indexed rdx r11 1 16),
+            lea r11 (indexed r11 r9 4 0),
+            vpmovsxbw ymm7 (indexed rdx r11 1 16),
+
+            -- Row 0 hi16 -> accum into ymm8..ymm11
+            vpmovsxbw ymm0 (indexed rdi r10 1 16),
+            vpmaddwd ymm1 ymm0 ymm4,
+            vpaddd ymm8 ymm8 ymm1,
+            vpmaddwd ymm1 ymm0 ymm5,
+            vpaddd ymm9 ymm9 ymm1,
+            vpmaddwd ymm1 ymm0 ymm6,
+            vpaddd ymm10 ymm10 ymm1,
+            vpmaddwd ymm1 ymm0 ymm7,
+            vpaddd ymm11 ymm11 ymm1,
+
+            -- Row 1 hi16 -> accum into ymm12..ymm15
+            lea r11 (indexed r10 rsi 1 0),
+            vpmovsxbw ymm0 (indexed rdi r11 1 16),
+            vpmaddwd ymm1 ymm0 ymm4,
+            vpaddd ymm12 ymm12 ymm1,
+            vpmaddwd ymm1 ymm0 ymm5,
+            vpaddd ymm13 ymm13 ymm1,
+            vpmaddwd ymm1 ymm0 ymm6,
+            vpaddd ymm14 ymm14 ymm1,
+            vpmaddwd ymm1 ymm0 ymm7,
+            vpaddd ymm15 ymm15 ymm1,
+
+            -- Fold Row 0 (ymm8..11) -> xmm8, store [0..4]
+            vextracti128 xmm4 ymm8 1,
+            vpaddd xmm8 xmm8 xmm4,
+            vextracti128 xmm4 ymm9 1,
+            vpaddd xmm9 xmm9 xmm4,
+            vextracti128 xmm4 ymm10 1,
+            vpaddd xmm10 xmm10 xmm4,
+            vextracti128 xmm4 ymm11 1,
+            vpaddd xmm11 xmm11 xmm4,
+            vpunpckldq xmm0 xmm8 xmm9,
+            vpunpckhdq xmm1 xmm8 xmm9,
+            vpaddd xmm8 xmm0 xmm1,
+            vpunpckldq xmm0 xmm10 xmm11,
+            vpunpckhdq xmm1 xmm10 xmm11,
+            vpaddd xmm10 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm8 xmm10,
+            vpunpckhqdq xmm1 xmm8 xmm10,
+            vpaddd xmm8 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 0) xmm8,
+
+            -- Fold Row 1 (ymm12..15) -> xmm12, store [4..8]
+            vextracti128 xmm4 ymm12 1,
+            vpaddd xmm12 xmm12 xmm4,
+            vextracti128 xmm4 ymm13 1,
+            vpaddd xmm13 xmm13 xmm4,
+            vextracti128 xmm4 ymm14 1,
+            vpaddd xmm14 xmm14 xmm4,
+            vextracti128 xmm4 ymm15 1,
+            vpaddd xmm15 xmm15 xmm4,
+            vpunpckldq xmm0 xmm12 xmm13,
+            vpunpckhdq xmm1 xmm12 xmm13,
+            vpaddd xmm12 xmm0 xmm1,
+            vpunpckldq xmm0 xmm14 xmm15,
+            vpunpckhdq xmm1 xmm14 xmm15,
+            vpaddd xmm14 xmm0 xmm1,
+            vpunpcklqdq xmm0 xmm12 xmm14,
+            vpunpckhqdq xmm1 xmm12 xmm14,
+            vpaddd xmm12 xmm0 xmm1,
+            vmovdqu (indexed r8 rax 4 16) xmm12,
+
+            add r10 (imm 34),
+            add rax (imm 8),
+            jmp block,
+
+          label done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let dim = xq_4tok.len() / 4;
+    let n_blocks = dim / 32;
+    let row_stride = n_blocks * 34;
+    let total = n_blocks * 8;
+    let mut idx: usize = 0;
+    'q824_ref_idx: while idx < total {
+        let b = idx / 8;
+        let rem8 = idx % 8;
+        let r = rem8 / 4;
+        let t = rem8 % 4;
+        let w_base = r * row_stride + b * 34 + 2;
+        let x_base = t * dim + b * 32;
+        let mut sum: i32 = 0;
+        let mut k: usize = 0;
+        'q824_ref_k: while k < 32 {
+            let wb = w_2rows[w_base + k];
+            let ws: i32 = if wb < 128 { wb as i32 } else { (wb as i32) - 256 };
+            sum += ws * (xq_4tok[x_base + k] as i32);
+            k += 1;
+        }
+        out[idx] = sum;
+        idx += 1;
+    }
+}
+
 // ============================================================================
 // Total Zero-Bounds-Check Scaling Drivers for Portable x86-64-v3
 // ============================================================================
@@ -1267,6 +1760,11 @@ fn to_f32(v: MaybeNan<f32>) -> f32 {
 #[inline]
 fn i32_to_mn32(v: i32) -> MaybeNan<f32> {
     FloatCast::<MaybeNan<f32>>::cast(v)
+}
+
+#[inline(always)]
+fn i32_to_f32(v: i32) -> f32 {
+    to_f32(FloatCast::<MaybeNan<f32>>::cast(v))
 }
 
 #[inline]
@@ -1768,6 +2266,168 @@ fn scale_q8_0_4tok_signed_total(
     out4[3] = to_f32(a3);
 }
 
+
+#[inline]
+fn scale_q4k_4x4_v3_total(
+    w_4rows: &[u8],
+    dots: &[i32],
+    xs_4tok: &[f32],
+    xb_4tok: &[i32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+    out16: &mut [f32],
+)
+    requires {
+        (length w_4rows.now ≡ n_blocks * 576)
+        × (length dots.now ≡ n_blocks * 128)
+        × (length xs_4tok.now ≡ n_blocks * 32)
+        × (length xb_4tok.now ≡ n_blocks * 32)
+        × (length f16_lut.now ≡ 65536)
+        × (length out16.old ≡ 16)
+    }
+    ensures { length out16.new ≡ 16 }
+{
+    let n_sb = n_blocks * 8;
+    let row_stride = n_blocks * 144;
+    let mut tot0 = Simd::<f32, 4>::splat(0.0f32);
+    let mut tot1 = Simd::<f32, 4>::splat(0.0f32);
+    let mut tot2 = Simd::<f32, 4>::splat(0.0f32);
+    let mut tot3 = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let base0 = b * 144;
+        let base1 = row_stride + base0;
+        let base2 = 2 * row_stride + base0;
+        let base3 = 3 * row_stride + base0;
+        let d0 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base0], w_4rows[base0 + 1])]);
+        let dm0 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base0 + 2], w_4rows[base0 + 3])]);
+        let d1 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base1], w_4rows[base1 + 1])]);
+        let dm1 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base1 + 2], w_4rows[base1 + 3])]);
+        let d2 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base2], w_4rows[base2 + 1])]);
+        let dm2 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base2 + 2], w_4rows[base2 + 3])]);
+        let d3 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base3], w_4rows[base3 + 1])]);
+        let dm3 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_4rows[base3 + 2], w_4rows[base3 + 3])]);
+
+        let mut sp0 = Simd::<f32, 4>::splat(0.0f32); let mut sm0 = Simd::<f32, 4>::splat(0.0f32);
+        let mut sp1 = Simd::<f32, 4>::splat(0.0f32); let mut sm1 = Simd::<f32, 4>::splat(0.0f32);
+        let mut sp2 = Simd::<f32, 4>::splat(0.0f32); let mut sm2 = Simd::<f32, 4>::splat(0.0f32);
+        let mut sp3 = Simd::<f32, 4>::splat(0.0f32); let mut sm3 = Simd::<f32, 4>::splat(0.0f32);
+
+        let mut g: usize = 0;
+        'lg: while g < 4 {
+            let is0 = g * 2;
+            let is1 = is0 + 1;
+            let sb0 = b * 8 + is0;
+            let sb1 = b * 8 + is1;
+            let sv0 = Simd::<f32, 4>::from_array([
+                xs_4tok[sb0], xs_4tok[n_sb + sb0], xs_4tok[2 * n_sb + sb0], xs_4tok[3 * n_sb + sb0],
+            ]);
+            let sv1 = Simd::<f32, 4>::from_array([
+                xs_4tok[sb1], xs_4tok[n_sb + sb1], xs_4tok[2 * n_sb + sb1], xs_4tok[3 * n_sb + sb1],
+            ]);
+            let bv0 = Simd::<f32, 4>::from_array([
+                i32_to_f32(xb_4tok[sb0]), i32_to_f32(xb_4tok[n_sb + sb0]),
+                i32_to_f32(xb_4tok[2 * n_sb + sb0]), i32_to_f32(xb_4tok[3 * n_sb + sb0]),
+            ]);
+            let bv1 = Simd::<f32, 4>::from_array([
+                i32_to_f32(xb_4tok[sb1]), i32_to_f32(xb_4tok[n_sb + sb1]),
+                i32_to_f32(xb_4tok[2 * n_sb + sb1]), i32_to_f32(xb_4tok[3 * n_sb + sb1]),
+            ]);
+
+            let gb = (b * 4 + g) * 32;
+            // v3 4x4 layout: lo at gb + r*4 + t, hi at gb + 16 + r*4 + t
+            let (sc0, m0) = q4k_sc_min(w_4rows, base0, is0);
+            let (sc1, m1) = q4k_sc_min(w_4rows, base0, is1);
+            let d_lo0 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb]), i32_to_f32(dots[gb + 1]), i32_to_f32(dots[gb + 2]), i32_to_f32(dots[gb + 3])]);
+            let d_hi0 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 16]), i32_to_f32(dots[gb + 17]), i32_to_f32(dots[gb + 18]), i32_to_f32(dots[gb + 19])]);
+            sp0 = (sp0 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(sc0))) * d_lo0) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(sc1))) * d_hi0;
+            sm0 = (sm0 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(m0))) * bv0) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(m1))) * bv1;
+
+            let (sc0, m0) = q4k_sc_min(w_4rows, base1, is0);
+            let (sc1, m1) = q4k_sc_min(w_4rows, base1, is1);
+            let d_lo1 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 4]), i32_to_f32(dots[gb + 5]), i32_to_f32(dots[gb + 6]), i32_to_f32(dots[gb + 7])]);
+            let d_hi1 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 20]), i32_to_f32(dots[gb + 21]), i32_to_f32(dots[gb + 22]), i32_to_f32(dots[gb + 23])]);
+            sp1 = (sp1 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(sc0))) * d_lo1) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(sc1))) * d_hi1;
+            sm1 = (sm1 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(m0))) * bv0) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(m1))) * bv1;
+
+            let (sc0, m0) = q4k_sc_min(w_4rows, base2, is0);
+            let (sc1, m1) = q4k_sc_min(w_4rows, base2, is1);
+            let d_lo2 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 8]), i32_to_f32(dots[gb + 9]), i32_to_f32(dots[gb + 10]), i32_to_f32(dots[gb + 11])]);
+            let d_hi2 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 24]), i32_to_f32(dots[gb + 25]), i32_to_f32(dots[gb + 26]), i32_to_f32(dots[gb + 27])]);
+            sp2 = (sp2 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(sc0))) * d_lo2) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(sc1))) * d_hi2;
+            sm2 = (sm2 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(m0))) * bv0) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(m1))) * bv1;
+
+            let (sc0, m0) = q4k_sc_min(w_4rows, base3, is0);
+            let (sc1, m1) = q4k_sc_min(w_4rows, base3, is1);
+            let d_lo3 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 12]), i32_to_f32(dots[gb + 13]), i32_to_f32(dots[gb + 14]), i32_to_f32(dots[gb + 15])]);
+            let d_hi3 = Simd::<f32, 4>::from_array([i32_to_f32(dots[gb + 28]), i32_to_f32(dots[gb + 29]), i32_to_f32(dots[gb + 30]), i32_to_f32(dots[gb + 31])]);
+            sp3 = (sp3 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(sc0))) * d_lo3) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(sc1))) * d_hi3;
+            sm3 = (sm3 + (sv0 * Simd::<f32, 4>::splat(i32_to_f32(m0))) * bv0) + (sv1 * Simd::<f32, 4>::splat(i32_to_f32(m1))) * bv1;
+
+            g += 1;
+        }
+        tot0 = (tot0 + d0 * sp0) - dm0 * sm0;
+        tot1 = (tot1 + d1 * sp1) - dm1 * sm1;
+        tot2 = (tot2 + d2 * sp2) - dm2 * sm2;
+        tot3 = (tot3 + d3 * sp3) - dm3 * sm3;
+        b += 1;
+    }
+    let o0 = tot0.to_array();
+    let o1 = tot1.to_array();
+    let o2 = tot2.to_array();
+    let o3 = tot3.to_array();
+    out16[0]  = o0[0]; out16[1]  = o0[1]; out16[2]  = o0[2]; out16[3]  = o0[3];
+    out16[4]  = o1[0]; out16[5]  = o1[1]; out16[6]  = o1[2]; out16[7]  = o1[3];
+    out16[8]  = o2[0]; out16[9]  = o2[1]; out16[10] = o2[2]; out16[11] = o2[3];
+    out16[12] = o3[0]; out16[13] = o3[1]; out16[14] = o3[2]; out16[15] = o3[3];
+}
+
+fn scale_q8_0_2x4_signed_total(
+    w_2rows: &[u8],
+    dots: &[i32],
+    xs_4tok: &[f32],
+    f16_lut: &[f32],
+    n_blocks: usize,
+    out8: &mut [f32],
+)
+    requires {
+        (length w_2rows.now ≡ n_blocks * 68)
+        × (length dots.now ≡ n_blocks * 8)
+        × (length xs_4tok.now ≡ n_blocks * 4)
+        × (length f16_lut.now ≡ 65536)
+        × (length out8.old ≡ 8)
+    }
+    ensures { length out8.new ≡ 8 }
+{
+    let row_stride = n_blocks * 34;
+    let mut a0 = Simd::<f32, 4>::splat(0.0f32);
+    let mut a1 = Simd::<f32, 4>::splat(0.0f32);
+    let mut b: usize = 0;
+    'lb: while b < n_blocks {
+        let o0 = b * 34;
+        let o1 = row_stride + o0;
+        let d0 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_2rows[o0], w_2rows[o0 + 1])]);
+        let d1 = Simd::<f32, 4>::splat(f16_lut[f16_idx(w_2rows[o1], w_2rows[o1 + 1])]);
+        let xs = Simd::<f32, 4>::from_array([
+            xs_4tok[b], xs_4tok[n_blocks + b], xs_4tok[2 * n_blocks + b], xs_4tok[3 * n_blocks + b],
+        ]);
+        let db = b * 8;
+        let dv0 = Simd::<f32, 4>::from_array([
+            i32_to_f32(dots[db]), i32_to_f32(dots[db + 1]), i32_to_f32(dots[db + 2]), i32_to_f32(dots[db + 3]),
+        ]);
+        let dv1 = Simd::<f32, 4>::from_array([
+            i32_to_f32(dots[db + 4]), i32_to_f32(dots[db + 5]), i32_to_f32(dots[db + 6]), i32_to_f32(dots[db + 7]),
+        ]);
+        a0 = a0 + (d0 * xs) * dv0;
+        a1 = a1 + (d1 * xs) * dv1;
+        b += 1;
+    }
+    let o0 = a0.to_array();
+    let o1 = a1.to_array();
+    out8[0] = o0[0]; out8[1] = o0[1]; out8[2] = o0[2]; out8[3] = o0[3];
+    out8[4] = o1[0]; out8[5] = o1[1]; out8[6] = o1[2]; out8[7] = o1[3];
+}
+
 pub fn v3_q4k_matvec_rows(
     tensor_bytes: &[u8],
     row_start: usize,
@@ -1841,9 +2501,64 @@ pub fn v3_q4k_batch_rows(
     let q_step4 = 4 * n_cols;
     let s_step4 = 4 * n_sb;
 
+    let step4 = row_stride * 4;
+    let out_step4 = batch_len * 4;
     let mut w_off = row_start * row_stride;
     let mut out_row: usize = 0;
     let mut i: usize = 0;
+    let mut tmp16 = [0.0f32; 16];
+    'r4: while i + 4 <= rows && dots.len() >= nb * 128 && w_off + step4 <= tensor_bytes.len() && out_row + out_step4 <= out.len() {
+        let w4 = &tensor_bytes[w_off..w_off + step4];
+        let mut xq_off: usize = 0;
+        let mut xs_off: usize = 0;
+        let mut tok: usize = 0;
+        't44: while tok + 4 <= batch_len
+            && xq_off + q_step4 <= x_quants.len()
+            && xs_off + s_step4 <= x_scales.len()
+            && xs_off + s_step4 <= x_bsums.len()
+        {
+            let xq4 = &x_quants[xq_off..xq_off + q_step4];
+            let xs4 = &x_scales[xs_off..xs_off + s_step4];
+            let xb4 = &x_bsums[xs_off..xs_off + s_step4];
+            let dslice = &mut dots[..nb * 128];
+            q4k_row_dots_4x4_v3(w4, xq4, dslice);
+            scale_q4k_4x4_v3_total(w4, dslice, xs4, xb4, f16_lut, nb, &mut tmp16[..16]);
+            let o0 = out_row + tok;
+            let o1 = o0 + batch_len;
+            let o2 = o1 + batch_len;
+            let o3 = o2 + batch_len;
+            out[o0] = tmp16[0]; out[o0 + 1] = tmp16[1]; out[o0 + 2] = tmp16[2]; out[o0 + 3] = tmp16[3];
+            out[o1] = tmp16[4]; out[o1 + 1] = tmp16[5]; out[o1 + 2] = tmp16[6]; out[o1 + 3] = tmp16[7];
+            out[o2] = tmp16[8]; out[o2 + 1] = tmp16[9]; out[o2 + 2] = tmp16[10]; out[o2 + 3] = tmp16[11];
+            out[o3] = tmp16[12]; out[o3 + 1] = tmp16[13]; out[o3 + 2] = tmp16[14]; out[o3 + 3] = tmp16[15];
+            xq_off += q_step4;
+            xs_off += s_step4;
+            tok += 4;
+        }
+        't41: while tok < batch_len
+            && xq_off + n_cols <= x_quants.len()
+            && xs_off + n_sb <= x_scales.len()
+            && xs_off + n_sb <= x_bsums.len()
+        {
+            let xq1 = &x_quants[xq_off..xq_off + n_cols];
+            let xs1 = &x_scales[xs_off..xs_off + n_sb];
+            let xb1 = &x_bsums[xs_off..xs_off + n_sb];
+            let dslice = &mut dots[..nb * 32];
+            q4k_row_dots_4row_v3(w4, xq1, dslice);
+            scale_q4k_4row_total(w4, dslice, xs1, xb1, f16_lut, nb, &mut tmp16[..4]);
+            out[out_row + tok] = tmp16[0];
+            out[out_row + batch_len + tok] = tmp16[1];
+            out[out_row + 2 * batch_len + tok] = tmp16[2];
+            out[out_row + 3 * batch_len + tok] = tmp16[3];
+            xq_off += n_cols;
+            xs_off += n_sb;
+            tok += 1;
+        }
+        if tok != batch_len { return false; }
+        w_off += step4;
+        out_row += out_step4;
+        i += 4;
+    }
     'li: while i < rows && w_off + row_stride <= tensor_bytes.len() && out_row + batch_len <= out.len() {
         let w1 = &tensor_bytes[w_off..w_off + row_stride];
         let mut xq_off: usize = 0;
@@ -2051,9 +2766,39 @@ pub fn v3_q8_0_batch_rows4(
     let s_step4 = 4 * nb;
 
     let tok_done = (batch_len / 4) * 4;
+    let step2 = row_stride * 2;
+    let out_step2 = batch_len * 2;
     let mut w_off = row_start * row_stride;
     let mut out_row: usize = 0;
     let mut i: usize = 0;
+    let mut tmp8 = [0.0f32; 8];
+    'r2: while i + 2 <= rows && dots.len() >= nb * 8 && w_off + step2 <= tensor_bytes.len() && out_row + out_step2 <= out.len() {
+        let w2 = &tensor_bytes[w_off..w_off + step2];
+        let mut xq_off: usize = 0;
+        let mut xs_off: usize = 0;
+        let mut tok: usize = 0;
+        't24: while tok + 4 <= batch_len
+            && xq_off + q_step4 <= x_quants.len()
+            && xs_off + s_step4 <= x_scales.len()
+        {
+            let xq4 = &x_quants[xq_off..xq_off + q_step4];
+            let xs4 = &x_scales[xs_off..xs_off + s_step4];
+            let dslice = &mut dots[..nb * 8];
+            q8_0_row_dots_2x4_v3(w2, xq4, dslice);
+            scale_q8_0_2x4_signed_total(w2, dslice, xs4, f16_lut, nb, &mut tmp8[..8]);
+            let o0 = out_row + tok;
+            let o1 = o0 + batch_len;
+            out[o0] = tmp8[0]; out[o0 + 1] = tmp8[1]; out[o0 + 2] = tmp8[2]; out[o0 + 3] = tmp8[3];
+            out[o1] = tmp8[4]; out[o1 + 1] = tmp8[5]; out[o1 + 2] = tmp8[6]; out[o1 + 3] = tmp8[7];
+            xq_off += q_step4;
+            xs_off += s_step4;
+            tok += 4;
+        }
+        if tok != tok_done { return 0; }
+        w_off += step2;
+        out_row += out_step2;
+        i += 2;
+    }
     'li: while i < rows && w_off + row_stride <= tensor_bytes.len() && out_row + batch_len <= out.len() {
         let w1 = &tensor_bytes[w_off..w_off + row_stride];
         let mut xq_off: usize = 0;

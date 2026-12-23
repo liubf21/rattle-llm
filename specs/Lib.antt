@@ -7,3 +7,5 @@ pub mod V2Spec
 pub from V2Spec use *
 pub mod V3Spec
 pub from V3Spec use *
+pub mod V4Spec
+pub from V4Spec use *

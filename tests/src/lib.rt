@@ -1831,7 +1831,7 @@ fn test_v3_microkernels_parity_non_multiples() {
     let t_q6 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 210, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q6_K };
     let t_q8 = TensorRef { abs_offset: 0, byte_len: 7 * 16 * 34, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q8_0 };
 
-    let mut dots = vec![0i32; nb256 * 64 + nb32 * 4];
+    let mut dots = vec![0i32; nb256 * 128 + nb32 * 8];
 
     // 1. Decode (matvec) parity across non-multiple row slices: (0,1), (1,4), (2,7), (0,7)
     let row_ranges: [(usize, usize); 4] = [(0, 1), (1, 4), (2, 7), (0, 7)];
@@ -2177,4 +2177,203 @@ fn test_v3_utf8_stream_decoder_multibyte() {
     assert_eq!(dec.pending_len(), 2);
     assert_eq!(dec.finish(), vec![0xEF, 0xBF, 0xBD]);
     assert_eq!(dec.pending_len(), 0);
+}
+
+#[test]
+fn test_v4_qwen4_primitives() {
+    assert_eq!(rattle_llm::quant::bf16_to_f32(0x3F80).to_bits(), 0x3F80_0000);
+    assert_eq!(rattle_llm::quant::bf16_to_f32(0xC000).to_bits(), 0xC000_0000);
+
+    let mut raw: [u8; 18] = [0u8; 18];
+    raw[0] = 0x00;
+    raw[1] = 0x3C;
+    for k in 0..16 {
+        raw[2 + k] = 0x80;
+    }
+    let mut deq: [f32; 32] = [0.0f32; 32];
+    rattle_llm::quant::dequantize_iq4_nl_row(&raw, &mut deq);
+    assert_eq!(deq[0], -127.0f32);
+    assert_eq!(deq[16], 1.0f32);
+
+    let toks: [u32; 4] = [10, 999, 20, 30];
+    let mults: [u64; 3] = [3, 5, 7];
+    let offs: [u64; 2] = [0, 17];
+    let vocs: [u64; 2] = [17, 19];
+    let mut rows: [usize; 2] = [0usize; 2];
+    assert!(rattle_llm::qwen4::ple_compute_row_indices(&toks, 3, 3, 1, 999, &mults, &offs, &vocs, 36, &mut rows));
+    // Exact golden rows (kills XOR->OR mutation: XOR gives [11, 29], OR gives [7, 26])
+    assert_eq!(rows[0], 11);
+    assert_eq!(rows[1], 29);
+
+    // EOS at current pos=1: tok[pos] itself does not cut, pos<2 pads ctx[2]=EOS(999) -> ctx=[999, 10, 999]
+    assert!(rattle_llm::qwen4::ple_compute_row_indices(&toks, 1, 3, 1, 999, &mults, &offs, &vocs, 36, &mut rows));
+    let e2_p1 = (999u64 * 3) ^ (10u64 * 5);
+    let e3_p1 = e2_p1 ^ (999u64 * 7);
+    assert_eq!(rows[0], (e2_p1 % 17) as usize);
+    assert_eq!(rows[1], (e3_p1 % 19 + 17) as usize);
+
+    // EOS at pos-1 (pos=2): cuts ctx[1] and ctx[2] to EOS(999) -> ctx=[20, 999, 999]
+    assert!(rattle_llm::qwen4::ple_compute_row_indices(&toks, 2, 3, 1, 999, &mults, &offs, &vocs, 36, &mut rows));
+    let e2_p2 = (20u64 * 3) ^ (999u64 * 5);
+    let e3_p2 = e2_p2 ^ (999u64 * 7);
+    assert_eq!(rows[0], (e2_p2 % 17) as usize);
+    assert_eq!(rows[1], (e3_p2 % 19 + 17) as usize);
+
+    // Real 64-bit prime multipliers across full 3-token window (no EOS)
+    let toks2: [u32; 4] = [151644, 872, 198, 791];
+    let mults64: [u64; 3] = [6364136223846793005u64, 1442695040888963407u64, 2862933555777941757u64];
+    let offs2: [u64; 2] = [0, 100003];
+    let vocs2: [u64; 2] = [100003, 100019];
+    assert!(rattle_llm::qwen4::ple_compute_row_indices(&toks2, 3, 3, 1, 151645, &mults64, &offs2, &vocs2, 200022, &mut rows));
+    let h2 = (791u64.wrapping_mul(mults64[0])) ^ (198u64.wrapping_mul(mults64[1]));
+    let h3 = h2 ^ (872u64.wrapping_mul(mults64[2]));
+    assert_eq!(rows[0], (h2 % vocs2[0]) as usize);
+    assert_eq!(rows[1], (h3 % vocs2[1] + offs2[1]) as usize);
+
+    let mut v: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    assert!(rattle_llm::qwen4::checked_rope_neox_partial(&mut v, 1, 8, 4, 3, 10000.0));
+    assert_eq!(v[4], 5.0);
+    assert_eq!(v[5], 6.0);
+    assert_eq!(v[6], 7.0);
+    assert_eq!(v[7], 8.0);
+}
+
+#[test]
+fn test_m82_4x4_2x4_bit_exact_kernels() {
+    use rattle_kernels_v3::{
+        v3_q4k_batch_rows, v3_q4k_matvec_rows, v3_q8_0_batch_rows4, v3_q8_0_matvec_rows4,
+    };
+    use rattle_llm::ops_fast::{build_f16_lut, checked_quantize_q8_bsums};
+    use rattle_llm::qwen4::{
+        checked_bf16_batch_slice, checked_bf16_matvec_slice,
+        checked_f32_batch_slice, checked_f32_matvec_slice,
+    };
+
+    let f16_lut = build_f16_lut();
+    let n_rows: usize = 9;
+    let n_cols: usize = 512;
+    let nb256: usize = n_cols / 256;
+    let nb32: usize = n_cols / 32;
+    let bl: usize = 9;
+
+    // 1. Q4_K 4x4 & Q8_0 2x4 (v3) bit-exact against matvec across 9 rows x 9 tokens
+    let mut w_q4k = vec![0u8; n_rows * nb256 * 144];
+    let mut w_q8 = vec![0u8; n_rows * nb32 * 34];
+    for r in 0..n_rows {
+        for b in 0..nb256 {
+            let base = (r * nb256 + b) * 144;
+            let d_bits: u16 = 0x3800u16.wrapping_add(((r * 17 + b * 7) % 64) as u16);
+            let dm_bits: u16 = 0x3400u16.wrapping_add(((r * 11 + b * 5) % 64) as u16);
+            w_q4k[base] = (d_bits & 0xFF) as u8;
+            w_q4k[base + 1] = (d_bits >> 8) as u8;
+            w_q4k[base + 2] = (dm_bits & 0xFF) as u8;
+            w_q4k[base + 3] = (dm_bits >> 8) as u8;
+            for k in 4..144 {
+                w_q4k[base + k] = (((r * 41 + b * 23 + k * 59 + 7) % 251) as u8);
+            }
+        }
+        for b in 0..nb32 {
+            let base = (r * nb32 + b) * 34;
+            let d_bits: u16 = 0x3800u16.wrapping_add(((r * 13 + b * 5) % 64) as u16);
+            w_q8[base] = (d_bits & 0xFF) as u8;
+            w_q8[base + 1] = (d_bits >> 8) as u8;
+            for k in 2..34 {
+                w_q8[base + k] = (((r * 29 + b * 19 + k * 67 + 3) % 256) as u8);
+            }
+        }
+    }
+    let mut x_f32 = vec![0.0f32; bl * n_cols];
+    let mut x_scales = vec![0.0f32; bl * nb32];
+    let mut x_quants = vec![0i8; bl * n_cols];
+    let mut x_bsums = vec![0i32; bl * nb32];
+    for t in 0..bl {
+        for c in 0..n_cols {
+            x_f32[t * n_cols + c] = ((((t * 89 + c * 17 + 5) % 197) as i32) - 98) as f32 * 0.013;
+        }
+        assert!(checked_quantize_q8_bsums(
+            &x_f32[t * n_cols..(t + 1) * n_cols],
+            &mut x_scales[t * nb32..(t + 1) * nb32],
+            &mut x_quants[t * n_cols..(t + 1) * n_cols],
+            &mut x_bsums[t * nb32..(t + 1) * nb32],
+        ));
+    }
+    let mut dots = vec![0i32; nb256 * 128 + nb32 * 8];
+    let mut out_b = vec![0.0f32; n_rows * bl];
+    let mut out_mv = vec![0.0f32; n_rows];
+
+    assert!(v3_q4k_batch_rows(
+        &w_q4k, 0, n_rows, n_cols, bl,
+        &x_scales, &x_quants, &x_bsums, &f16_lut, &mut dots, &mut out_b,
+    ));
+    for t in 0..bl {
+        assert!(v3_q4k_matvec_rows(
+            &w_q4k, 0, n_rows, n_cols,
+            &x_scales[t * nb32..(t + 1) * nb32],
+            &x_quants[t * n_cols..(t + 1) * n_cols],
+            &x_bsums[t * nb32..(t + 1) * nb32],
+            &f16_lut, &mut dots, &mut out_mv,
+        ));
+        for r in 0..n_rows {
+            assert_eq!(out_b[r * bl + t].to_bits(), out_mv[r].to_bits(), "v3 q4k 4x4 bit mismatch r={} t={}", r, t);
+        }
+    }
+
+    let tok_done = v3_q8_0_batch_rows4(
+        &w_q8, 0, n_rows, n_cols, bl,
+        &x_scales, &x_quants, &f16_lut, &mut dots, &mut out_b,
+    );
+    assert_eq!(tok_done, 8);
+    for t in 0..tok_done {
+        let done_r = v3_q8_0_matvec_rows4(
+            &w_q8, 0, n_rows, n_cols,
+            &x_scales[t * nb32..(t + 1) * nb32],
+            &x_quants[t * n_cols..(t + 1) * n_cols],
+            &f16_lut, &mut dots, &mut out_mv,
+        );
+        assert!(done_r >= 8);
+        for r in 0..done_r {
+            assert_eq!(out_b[r * bl + t].to_bits(), out_mv[r].to_bits(), "v3 q8_0 2x4 bit mismatch r={} t={}", r, t);
+        }
+    }
+
+    // 2. BF16 & F32 2x4 batch slices bit-exact against matvec slices (5 rows x 9 tokens, n_cols=64)
+    let br: usize = 5;
+    let bc: usize = 64;
+    let mut w_bf16 = vec![0u8; br * bc * 2];
+    let mut w_f32 = vec![0u8; br * bc * 4];
+    for r in 0..br {
+        for c in 0..bc {
+            let v = ((((r * 31 + c * 13 + 7) % 101) as i32) - 50) as f32 * 0.025;
+            let bits = v.to_bits();
+            let b_off = (r * bc + c) * 2;
+            w_bf16[b_off] = ((bits >> 16) & 0xFF) as u8;
+            w_bf16[b_off + 1] = ((bits >> 24) & 0xFF) as u8;
+            let f_off = (r * bc + c) * 4;
+            w_f32[f_off..f_off + 4].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let mut xb = vec![0.0f32; bl * bc];
+    for t in 0..bl {
+        for c in 0..bc {
+            xb[t * bc + c] = ((((t * 43 + c * 11 + 1) % 89) as i32) - 44) as f32 * 0.03;
+        }
+    }
+    let mut ob_bf16 = vec![0.0f32; br * bl];
+    let mut om_bf16 = vec![0.0f32; br];
+    assert!(checked_bf16_batch_slice(&w_bf16, 0, br, br, bc, bl, &xb, &mut ob_bf16));
+    for t in 0..bl {
+        assert!(checked_bf16_matvec_slice(&w_bf16, 0, br, br, bc, &xb[t * bc..(t + 1) * bc], &mut om_bf16));
+        for r in 0..br {
+            assert_eq!(ob_bf16[r * bl + t].to_bits(), om_bf16[r].to_bits(), "bf16 2x4 bit mismatch r={} t={}", r, t);
+        }
+    }
+    let mut ob_f32 = vec![0.0f32; br * bl];
+    let mut om_f32 = vec![0.0f32; br];
+    assert!(checked_f32_batch_slice(&w_f32, 0, br, br, bc, bl, &xb, &mut ob_f32));
+    for t in 0..bl {
+        assert!(checked_f32_matvec_slice(&w_f32, 0, br, br, bc, &xb[t * bc..(t + 1) * bc], &mut om_f32));
+        for r in 0..br {
+            assert_eq!(ob_f32[r * bl + t].to_bits(), om_f32[r].to_bits(), "f32 2x4 bit mismatch r={} t={}", r, t);
+        }
+    }
 }

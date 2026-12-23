@@ -9,6 +9,7 @@ pub mod backend_avx512;
 pub use backend_avx512 as backend;
 mod cli;
 mod pool;
+mod qwen4_pool;
 
 fn main() {
     cli::main_entry();

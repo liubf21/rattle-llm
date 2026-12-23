@@ -62,6 +62,7 @@ rattle_test(
 cli_py_test(
     name = "cli_regression_test_avx512",
     cli = "//:rattle_llm_cli_avx512",
+    other_cli = "//:rattle_llm_cli",
     script = "verify_cli_regressions.py",
     size = "small",
     tags = ["manual"],

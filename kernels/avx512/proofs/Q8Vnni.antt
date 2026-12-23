@@ -42,7 +42,7 @@ q8_dot_bound w xq wb xb (suc n) rb xb_ok =
     let comb = z_add_bound _ _ (255 * 128 * n) (255 * 128) prev.0 prev.1 tb.0 tb.1 in
     grind only (comb)
 
-q8_dot_valid : (w : List ℕ) (xq : List ℤ) (wb xb : ℕ)
+pub q8_dot_valid : (w : List ℕ) (xq : List ℤ) (wb xb : ℕ)
     → ((i : ℕ) → get_or w i 0 < 256)
     → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
     → negative (2 ^ 31) ≤ℤ q8_shifted_dot w xq wb xb 32
@@ -81,7 +81,7 @@ q8_chunks w xq wb xb =
     ∙ ap (λ v. v +ℤ c 1) (q8_step4 w xq wb xb 0 ∙ z_add_zero_l (c 0))))))))
 
 -- Core 2-block Q8_0 vpdpbusd arithmetic lemma (reused by BOTH 4row and 4tok!)
-q8_vpdp_pair_sums : (w : List ℕ) (xq : List ℤ) (wb0 wb1 xb : ℕ)
+pub q8_vpdp_pair_sums : (w : List ℕ) (xq : List ℤ) (wb0 wb1 xb : ℕ)
     → ((i : ℕ) → get_or w i 0 < 256)
     → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
     → let raw0 = joined size8 32 λ k. get_or w (wb0 + k) 0 in

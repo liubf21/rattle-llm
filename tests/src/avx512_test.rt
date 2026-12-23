@@ -86,7 +86,7 @@ fn test_avx512_vnni_microkernels_parity_non_multiples() {
     let t_q4 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 144, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q4_K };
     let t_q6 = TensorRef { abs_offset: 0, byte_len: 7 * 2 * 210, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q6_K };
     let t_q8 = TensorRef { abs_offset: 0, byte_len: 7 * 16 * 34, n_rows: 7, n_cols: 512, ggml_type: GGML_TYPE_Q8_0 };
-    let mut dots = vec![0i32; nb256 * 64 + nb32 * 4];
+    let mut dots = vec![0i32; nb256 * 128 + nb32 * 16];
 
     let row_ranges: [(usize, usize); 4] = [(0, 1), (1, 4), (2, 7), (0, 7)];
     for &(rs, re) in row_ranges.iter() {
@@ -189,6 +189,52 @@ fn test_avx512_vnni_microkernels_parity_non_multiples() {
             for t in 0..tok_done {
                 let idx = r * bl + t;
                 assert!((out_a[idx] - out_ref[idx]).abs() <= 1e-4 + 1e-5 * out_ref[idx].abs(), "vnni q8 batch({}) mismatch r={} t={}", bl, r, t);
+            }
+        }
+    }
+
+    // Explicit 4x4 vs matvec bit-exactness check (9 rows -> two 4-row tiles + 1-row tail, 9 tokens -> two 4-tok tiles + 1-tok tail)
+    {
+        let rs: usize = 0;
+        let re: usize = 7;
+        let rows = re - rs;
+        let bl: usize = 9;
+        let mut out_b = vec![0.0f32; rows * bl];
+        let mut out_mv = vec![0.0f32; rows];
+        assert!(vnni_q4k_batch_rows(
+            &w_q4k, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut dots, &mut out_b,
+        ));
+        for t in 0..bl {
+            assert!(vnni_q4k_matvec_rows(
+                &w_q4k, rs, re, n_cols,
+                &x_scales_all[t * nb32..(t + 1) * nb32],
+                &x_quants_all[t * n_cols..(t + 1) * n_cols],
+                &x_bsums_all[t * nb32..(t + 1) * nb32],
+                &f16_lut, &mut dots, &mut out_mv,
+            ));
+            for r in 0..rows {
+                assert_eq!(out_b[r * bl + t].to_bits(), out_mv[r].to_bits(), "vnni q4k 4x4 bit mismatch r={} t={}", r, t);
+            }
+        }
+        let tok_done = vnni_q8_0_batch_rows4(
+            &w_q8, rs, re, n_cols, bl,
+            &x_scales_all[..bl * nb32], &x_quants_all[..bl * n_cols], &x_bsums_all[..bl * nb32],
+            &f16_lut, &mut dots, &mut out_b,
+        );
+        assert_eq!(tok_done, 8);
+        for t in 0..tok_done {
+            let done_r = vnni_q8_0_matvec_rows4(
+                &w_q8, rs, re, n_cols,
+                &x_scales_all[t * nb32..(t + 1) * nb32],
+                &x_quants_all[t * n_cols..(t + 1) * n_cols],
+                &x_bsums_all[t * nb32..(t + 1) * nb32],
+                &f16_lut, &mut dots, &mut out_mv,
+            );
+            assert!(done_r >= 4);
+            for r in 0..done_r {
+                assert_eq!(out_b[r * bl + t].to_bits(), out_mv[r].to_bits(), "vnni q8_0 4x4 bit mismatch r={} t={}", r, t);
             }
         }
     }

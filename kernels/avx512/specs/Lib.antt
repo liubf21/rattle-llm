@@ -137,3 +137,42 @@ q6k_sub16_dot row xq idx =
 unfoldable pub Q6kSub16DotsMatch : (row : List ℕ) (xq : List ℤ) (out : List ℤ) (limit : ℕ) → Type 0
 Q6kSub16DotsMatch row xq out limit =
     (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q6k_sub16_dot row xq idx
+
+-- 4-row x 4-token Q4_K output layout:
+-- out[(b * 4 + g) * 32 + r * 8 + h * 4 + t]
+-- for block b (0..n_blocks), group g (0..4), row r (0..4), half h (0=lo,1=hi), token t (0..4)
+unfoldable pub q4k_subblock_dot_4x4 : (w4 : List ℕ) (xq4 : List ℤ) (row_stride dim idx : ℕ) → ℤ
+q4k_subblock_dot_4x4 w4 xq4 row_stride dim idx =
+    let g_idx = idx / 32 in
+    let rem32 = idx % 32 in
+    let r = rem32 / 8 in
+    let h = (rem32 % 8) / 4 in
+    let t = rem32 % 4 in
+    let b = g_idx / 4 in
+    let g = g_idx % 4 in
+    let qs_base = r * row_stride + 144 * b + 16 + 32 * g in
+    let x_base = t * dim + 256 * b + 64 * g in
+    cond (eqb h 0)
+      (q4k_dot_lo w4 xq4 qs_base x_base 32)
+      (q4k_dot_hi w4 xq4 qs_base (x_base + 32) 32)
+
+unfoldable pub Q4k4x4DotsMatch : (w4 : List ℕ) (xq4 : List ℤ) (row_stride dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q4k4x4DotsMatch w4 xq4 row_stride dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q4k_subblock_dot_4x4 w4 xq4 row_stride dim idx
+
+-- 4-row x 4-token Q8_0 shifted output layout:
+-- out[p * 32 + r * 8 + h * 4 + t]
+-- for pair p (0..n_blocks/2), row r (0..4), half h (0..2 -> block 2*p+h), token t (0..4)
+unfoldable pub q8_4x4_dot : (w4 : List ℕ) (xq4 : List ℤ) (row_stride dim idx : ℕ) → ℤ
+q8_4x4_dot w4 xq4 row_stride dim idx =
+    let p = idx / 32 in
+    let rem32 = idx % 32 in
+    let r = rem32 / 8 in
+    let h = (rem32 % 8) / 4 in
+    let t = rem32 % 4 in
+    let b = 2 * p + h in
+    q8_shifted_dot w4 xq4 (r * row_stride + b * 34 + 2) (t * dim + b * 32) 32
+
+unfoldable pub Q84x4DotsMatch : (w4 : List ℕ) (xq4 : List ℤ) (row_stride dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q84x4DotsMatch w4 xq4 row_stride dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q8_4x4_dot w4 xq4 row_stride dim idx

@@ -92,6 +92,7 @@ def build_synth_gguf(
     matrix_type: int = GGML_TYPE_F32,
     output_override=None,
     q_proj_type=None,
+    ctx_len: int = 64,
 ):
     """Writes a minimal valid 1-layer Qwen2/Qwen3 GGUF with 256 byte-level tokens."""
     vocab = 256
@@ -105,7 +106,7 @@ def build_synth_gguf(
         ("tokenizer.ggml.model", GGUF_TYPE_STRING, pack_str("gpt2")),
         ("tokenizer.ggml.pre", GGUF_TYPE_STRING, pack_str("qwen2")),
         (f"{arch}.block_count", GGUF_TYPE_UINT32, struct.pack("<I", 1)),
-        (f"{arch}.context_length", GGUF_TYPE_UINT32, struct.pack("<I", 64)),
+        (f"{arch}.context_length", GGUF_TYPE_UINT32, struct.pack("<I", ctx_len)),
         (f"{arch}.embedding_length", GGUF_TYPE_UINT32, struct.pack("<I", dim)),
         (f"{arch}.feed_forward_length", GGUF_TYPE_UINT32, struct.pack("<I", inter)),
         (f"{arch}.attention.head_count", GGUF_TYPE_UINT32, struct.pack("<I", n_heads)),
@@ -872,9 +873,463 @@ def test_v3_sampler_and_live_streaming_cli(cli: str, tmp: str):
 
 
 
+
+
+def _f32_to_bf16_u16(v: float) -> int:
+    u = struct.unpack("<I", struct.pack("<f", v))[0]
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def _pack_q8_0_list(vals):
+    out = bytearray()
+    for i in range(0, len(vals), 32):
+        blk = vals[i : i + 32]
+        amax = max(abs(x) for x in blk)
+        d = amax / 127.0 if amax > 0.0 else 0.0
+        d16 = struct.unpack("<e", struct.pack("<e", d))[0]
+        out.extend(struct.pack("<e", d16))
+        for x in blk:
+            q = int(round(x / d16)) if d16 > 0.0 else 0
+            q = max(-127, min(127, q))
+            out.append(q & 0xFF)
+    return bytes(out)
+
+
+def _pack_iq4_nl_list(vals):
+    kvals = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    out = bytearray()
+    for i in range(0, len(vals), 32):
+        blk = vals[i : i + 32]
+        amax = max(abs(x) for x in blk)
+        d = amax / 127.0 if amax > 0.0 else 0.0
+        d16 = struct.unpack("<e", struct.pack("<e", d))[0]
+        out.extend(struct.pack("<e", d16))
+        idxs = []
+        for x in blk:
+            sc = x / d16 if d16 > 0.0 else 0.0
+            best = min(range(16), key=lambda k: abs(sc - kvals[k]))
+            idxs.append(best)
+        for j in range(16):
+            out.append((idxs[j] & 0x0F) | ((idxs[j + 16] & 0x0F) << 4))
+    return bytes(out)
+
+
+def build_synth_qwen4_gguf(path: str, split_base: str = None):
+    """Builds a minimal valid 2-layer qwen4exp GGUF (GDN+PLE + QSA+MoE) + optional 3-shard split."""
+    dim = 64
+    hc = 2
+    hc_lr = 16
+    hc_dim = hc * dim  # 128
+    n_layers = 2
+    n_heads = 2
+    n_kv_heads = 1
+    head_dim = 32
+    rope_dim = 16
+    ssm_conv = 4
+    ssm_state = 16
+    ssm_k_heads = 2
+    ssm_v_heads = 4
+    ssm_inner = ssm_state * ssm_v_heads  # 64
+    ssm_key_dim = ssm_state * ssm_k_heads  # 32
+    ssm_conv_dim = 2 * ssm_key_dim + ssm_inner  # 128
+    idx_heads = 2
+    idx_dim = 16
+    idx_top_k = 4  # compress_ratio=2 -> top 2 blocks -> real sparsity at seq > 4!
+    n_experts = 2
+    n_used = 2
+    exp_ffn = 64
+    shexp_ffn = 64
+    ple_ngram = 3
+    ple_hpn = 1
+    ple_n_heads = (ple_ngram - 1) * ple_hpn  # 2
+    ple_head_dim = 32  # 2 * 32 = 64 = dim (32-aligned for IQ4_NL!)
+    ple_conv_k = 4
+    ple_rows_per_head = 17
+    ple_rows = ple_n_heads * ple_rows_per_head  # 34
+
+    tokens = [BYTE_TO_UNI[b] for b in range(256)]
+    ttypes = [1] * 256
+    eos_id, im_start, im_end, img_id, think_s, think_e = 256, 257, 258, 259, 260, 261
+    for sp in ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|image_pad|>", "<think>", "</think>"]:
+        tokens.append(sp)
+        ttypes.append(3)
+    vocab = len(tokens)
+
+    gguf_u16, gguf_bool = 2, 7
+    ggml_iq4_nl, ggml_bf16 = 20, 30
+
+    kvs = [
+        ("general.architecture", GGUF_TYPE_STRING, pack_str("qwen4exp")),
+        ("qwen4exp.block_count", GGUF_TYPE_UINT32, struct.pack("<I", n_layers)),
+        ("qwen4exp.context_length", GGUF_TYPE_UINT32, struct.pack("<I", 256)),
+        ("qwen4exp.embedding_length", GGUF_TYPE_UINT32, struct.pack("<I", dim)),
+        ("qwen4exp.attention.head_count", GGUF_TYPE_UINT32, struct.pack("<I", n_heads)),
+        ("qwen4exp.attention.head_count_kv", GGUF_TYPE_UINT32, struct.pack("<I", n_kv_heads)),
+        ("qwen4exp.attention.key_length", GGUF_TYPE_UINT32, struct.pack("<I", head_dim)),
+        ("qwen4exp.attention.value_length", GGUF_TYPE_UINT32, struct.pack("<I", head_dim)),
+        ("qwen4exp.rope.dimension_count", GGUF_TYPE_UINT32, struct.pack("<I", rope_dim)),
+        ("qwen4exp.rope.freq_base", GGUF_TYPE_FLOAT32, struct.pack("<f", 10000000.0)),
+        ("qwen4exp.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, struct.pack("<f", 1e-6)),
+        ("qwen4exp.expert_count", GGUF_TYPE_UINT32, struct.pack("<I", n_experts)),
+        ("qwen4exp.expert_used_count", GGUF_TYPE_UINT32, struct.pack("<I", n_used)),
+        ("qwen4exp.expert_feed_forward_length", GGUF_TYPE_UINT32, struct.pack("<I", exp_ffn)),
+        ("qwen4exp.expert_shared_feed_forward_length", GGUF_TYPE_UINT32, struct.pack("<I", shexp_ffn)),
+        ("qwen4exp.ssm.conv_kernel", GGUF_TYPE_UINT32, struct.pack("<I", ssm_conv)),
+        ("qwen4exp.ssm.state_size", GGUF_TYPE_UINT32, struct.pack("<I", ssm_state)),
+        ("qwen4exp.ssm.group_count", GGUF_TYPE_UINT32, struct.pack("<I", ssm_k_heads)),
+        ("qwen4exp.ssm.time_step_rank", GGUF_TYPE_UINT32, struct.pack("<I", ssm_v_heads)),
+        ("qwen4exp.ssm.inner_size", GGUF_TYPE_UINT32, struct.pack("<I", ssm_inner)),
+        ("qwen4exp.attention.recurrent_layers", GGUF_TYPE_ARRAY, struct.pack("<IQ", gguf_bool, 2) + bytes([1, 0])),
+        ("qwen4exp.full_attention_interval", GGUF_TYPE_UINT32, struct.pack("<I", 2)),
+        ("qwen4exp.hyper_connection.count", GGUF_TYPE_UINT32, struct.pack("<I", hc)),
+        ("qwen4exp.hyper_connection.low_rank", GGUF_TYPE_UINT32, struct.pack("<I", hc_lr)),
+        ("qwen4exp.attention.indexer.head_count", GGUF_TYPE_UINT32, struct.pack("<I", idx_heads)),
+        ("qwen4exp.attention.indexer.key_length", GGUF_TYPE_UINT32, struct.pack("<I", idx_dim)),
+        ("qwen4exp.attention.indexer.top_k", GGUF_TYPE_UINT32, struct.pack("<I", idx_top_k)),
+        ("qwen4exp.attention.compress_ratios", GGUF_TYPE_ARRAY, struct.pack("<IQ2i", GGUF_TYPE_INT32, 2, 0, 2)),
+        ("qwen4exp.ple.layers", GGUF_TYPE_ARRAY, struct.pack("<IQ1i", GGUF_TYPE_INT32, 1, 0)),
+        ("qwen4exp.ple.ngram_size", GGUF_TYPE_UINT32, struct.pack("<I", ple_ngram)),
+        ("qwen4exp.ple.heads_per_ngram", GGUF_TYPE_UINT32, struct.pack("<I", ple_hpn)),
+        ("qwen4exp.ple.conv_kernel", GGUF_TYPE_UINT32, struct.pack("<I", ple_conv_k)),
+        ("qwen4exp.ple.eos_token_id", GGUF_TYPE_UINT32, struct.pack("<I", eos_id)),
+        ("qwen4exp.ple.image_token_id", GGUF_TYPE_UINT32, struct.pack("<I", img_id)),
+        ("qwen4exp.embedding_length_per_layer_input", GGUF_TYPE_UINT32, struct.pack("<I", ple_head_dim)),
+        ("qwen4exp.ple.layer_multipliers", GGUF_TYPE_ARRAY, struct.pack("<IQ3Q", GGUF_TYPE_UINT64, 3, 23703573157769, 20109073645365, 8052911324071)),
+        ("qwen4exp.ple.head_offsets", GGUF_TYPE_ARRAY, struct.pack("<IQ2Q", GGUF_TYPE_UINT64, 2, 0, ple_rows_per_head)),
+        ("qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_ARRAY, struct.pack("<IQ2Q", GGUF_TYPE_UINT64, 2, ple_rows_per_head, ple_rows_per_head)),
+        ("tokenizer.ggml.model", GGUF_TYPE_STRING, pack_str("gpt2")),
+        ("tokenizer.ggml.pre", GGUF_TYPE_STRING, pack_str("qwen4")),
+        ("tokenizer.ggml.tokens", GGUF_TYPE_ARRAY, struct.pack("<IQ", GGUF_TYPE_STRING, vocab) + b"".join(pack_str(t) for t in tokens)),
+        ("tokenizer.ggml.token_type", GGUF_TYPE_ARRAY, struct.pack("<IQ", GGUF_TYPE_INT32, vocab) + struct.pack(f"<{vocab}i", *ttypes)),
+        ("tokenizer.ggml.merges", GGUF_TYPE_ARRAY, struct.pack("<IQ", GGUF_TYPE_STRING, 0)),
+        ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, struct.pack("<I", im_end)),
+        ("tokenizer.ggml.padding_token_id", GGUF_TYPE_UINT32, struct.pack("<I", eos_id)),
+        ("tokenizer.ggml.add_bos_token", gguf_bool, b"\x00"),
+    ]
+
+    seed_box = [1337]
+    def det_vals(n, scale=0.12, bias=0.0):
+        out = []
+        s = seed_box[0]
+        for _ in range(n):
+            s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+            out.append(bias + (((s % 2001) - 1000) / 1000.0) * scale)
+        seed_box[0] = s
+        return out
+
+    tensors = []
+    def add_t(name, dims, gtype, scale=0.12, bias=0.0):
+        n = 1
+        for d in dims:
+            n *= d
+        vals = det_vals(n, scale=scale, bias=bias)
+        if gtype == GGML_TYPE_F32:
+            raw = struct.pack(f"<{n}f", *vals)
+        elif gtype == ggml_bf16:
+            raw = struct.pack(f"<{n}H", *(_f32_to_bf16_u16(v) for v in vals))
+        elif gtype == GGML_TYPE_Q8_0:
+            raw = _pack_q8_0_list(vals)
+        elif gtype == ggml_iq4_nl:
+            raw = _pack_iq4_nl_list(vals)
+        else:
+            raise ValueError(gtype)
+        tensors.append((name, dims, gtype, raw))
+
+    add_t("token_embd.weight", [dim, vocab], GGML_TYPE_Q8_0, 0.2)
+    add_t("output.weight", [dim, vocab], GGML_TYPE_Q8_0, 0.2)
+    add_t("per_layer_token_embd.weight", [ple_head_dim, ple_rows], ggml_iq4_nl, 0.2)
+    add_t("output_hc_norm.weight", [hc_dim], GGML_TYPE_F32, 0.05, 1.0)
+    add_t("output_hc_down.weight", [hc_dim, hc_lr], GGML_TYPE_F32, 0.1)
+    add_t("output_hc_up.weight", [hc_lr, hc_dim], GGML_TYPE_F32, 0.1)
+
+    for il in range(n_layers):
+        add_t(f"blk.{il}.hc_attn_norm.weight", [hc_dim], GGML_TYPE_F32, 0.05, 1.0)
+        add_t(f"blk.{il}.hc_attn_down_inject.weight", [hc_dim, hc_lr + hc], GGML_TYPE_Q8_0, 0.1)
+        add_t(f"blk.{il}.hc_attn_up.weight", [hc_lr, hc_dim], ggml_bf16, 0.1)
+        add_t(f"blk.{il}.hc_ffn_norm.weight", [hc_dim], GGML_TYPE_F32, 0.05, 1.0)
+        add_t(f"blk.{il}.hc_ffn_down_inject.weight", [hc_dim, hc_lr + hc], ggml_bf16, 0.1)
+        add_t(f"blk.{il}.hc_ffn_up.weight", [hc_lr, hc_dim], ggml_bf16, 0.1)
+        if il == 0:
+            add_t(f"blk.{il}.ple_key.weight", [dim, hc_dim], ggml_bf16, 0.1)
+            add_t(f"blk.{il}.ple_value.weight", [dim, dim], ggml_bf16, 0.1)
+            add_t(f"blk.{il}.ple_norm_key.weight", [hc_dim], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.ple_norm_query.weight", [hc_dim], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.ple_norm_conv.weight", [hc_dim], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.ple_conv1d.weight", [ple_conv_k, hc_dim], GGML_TYPE_F32, 0.1)
+            add_t(f"blk.{il}.attn_qkv_gate.weight", [dim, ssm_conv_dim + ssm_inner], GGML_TYPE_Q8_0, 0.1)
+            add_t(f"blk.{il}.ssm_conv1d.weight", [ssm_conv, ssm_conv_dim], GGML_TYPE_F32, 0.1)
+            add_t(f"blk.{il}.ssm_dt.bias", [ssm_v_heads], GGML_TYPE_F32, 0.1)
+            add_t(f"blk.{il}.ssm_a", [ssm_v_heads], GGML_TYPE_F32, 0.1, -0.3)
+            add_t(f"blk.{il}.ssm_beta_alpha.weight", [dim, 2 * ssm_v_heads], ggml_bf16, 0.1)
+            add_t(f"blk.{il}.ssm_norm.weight", [ssm_state], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.ssm_out.weight", [ssm_inner, dim], GGML_TYPE_Q8_0, 0.1)
+        else:
+            add_t(f"blk.{il}.attn_q.weight", [dim, n_heads * head_dim * 2], GGML_TYPE_Q8_0, 0.1)
+            add_t(f"blk.{il}.attn_k.weight", [dim, n_kv_heads * head_dim], GGML_TYPE_Q8_0, 0.1)
+            add_t(f"blk.{il}.attn_v.weight", [dim, n_kv_heads * head_dim], GGML_TYPE_Q8_0, 0.1)
+            add_t(f"blk.{il}.attn_output.weight", [n_heads * head_dim, dim], GGML_TYPE_Q8_0, 0.1)
+            add_t(f"blk.{il}.attn_q_norm.weight", [head_dim], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.attn_k_norm.weight", [head_dim], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.indexer.q_proj.weight", [dim, idx_heads * idx_dim], ggml_bf16, 0.1)
+            add_t(f"blk.{il}.indexer.k_proj.weight", [dim, idx_dim], ggml_bf16, 0.1)
+            add_t(f"blk.{il}.indexer.q_norm.weight", [idx_dim], GGML_TYPE_F32, 0.05, 1.0)
+            add_t(f"blk.{il}.indexer.k_norm.weight", [idx_dim], GGML_TYPE_F32, 0.05, 1.0)
+        add_t(f"blk.{il}.ffn_gate_inp.weight", [dim, n_experts], GGML_TYPE_F32, 0.1)
+        add_t(f"blk.{il}.ffn_gate_exps.weight", [dim, exp_ffn, n_experts], GGML_TYPE_F32, 0.1)
+        add_t(f"blk.{il}.ffn_up_exps.weight", [dim, exp_ffn, n_experts], GGML_TYPE_F32, 0.1)
+        add_t(f"blk.{il}.ffn_down_exps.weight", [exp_ffn, dim, n_experts], GGML_TYPE_F32, 0.1)
+        add_t(f"blk.{il}.ffn_gate_inp_shexp.weight", [dim], GGML_TYPE_F32, 0.1)
+        add_t(f"blk.{il}.ffn_gate_shexp.weight", [dim, shexp_ffn], GGML_TYPE_Q8_0, 0.1)
+        add_t(f"blk.{il}.ffn_up_shexp.weight", [dim, shexp_ffn], GGML_TYPE_Q8_0, 0.1)
+        add_t(f"blk.{il}.ffn_down_shexp.weight", [shexp_ffn, dim], GGML_TYPE_Q8_0, 0.1)
+
+    def write_gguf(out_p, kv_list, t_list):
+        hdr = bytearray()
+        hdr.extend(struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, len(t_list), len(kv_list)))
+        for k, vt, body in kv_list:
+            hdr.extend(pack_str(k))
+            hdr.extend(struct.pack("<I", vt))
+            hdr.extend(body)
+        cur = 0
+        offs = []
+        for _, _, _, raw in t_list:
+            offs.append(cur)
+            cur = align_up(cur + len(raw))
+        for (name, dims, gtype, _), off in zip(t_list, offs):
+            hdr.extend(pack_str(name))
+            hdr.extend(struct.pack("<I", len(dims)))
+            for d in dims:
+                hdr.extend(struct.pack("<Q", d))
+            hdr.extend(struct.pack("<IQ", gtype, off))
+        hdr.extend(b"\x00" * (align_up(len(hdr)) - len(hdr)))
+        with open(out_p, "wb") as f:
+            f.write(hdr)
+            w = 0
+            for (_, _, _, raw), off in zip(t_list, offs):
+                if off > w:
+                    f.write(b"\x00" * (off - w))
+                    w = off
+                f.write(raw)
+                w += len(raw)
+
+    write_gguf(path, kvs, tensors)
+    if split_base is not None:
+        s2 = [t for t in tensors if t[0] == "per_layer_token_embd.weight" or "_exps." in t[0]]
+        s3 = [t for t in tensors if not (t[0] == "per_layer_token_embd.weight" or "_exps." in t[0])]
+        def skvs(no):
+            return [
+                ("split.no", gguf_u16, struct.pack("<H", no)),
+                ("split.count", gguf_u16, struct.pack("<H", 3)),
+                ("split.tensors.count", GGUF_TYPE_INT32, struct.pack("<i", len(tensors))),
+            ]
+        write_gguf(f"{split_base}-00001-of-00003.gguf", kvs + skvs(0), [])
+        write_gguf(f"{split_base}-00002-of-00003.gguf", skvs(1), s2)
+        write_gguf(f"{split_base}-00003-of-00003.gguf", skvs(2), s3)
+        return (
+            f"{split_base}-00001-of-00003.gguf",
+            f"{split_base}-00002-of-00003.gguf",
+            f"{split_base}-00003-of-00003.gguf",
+            kvs,
+            tensors,
+            s2,
+            s3,
+            write_gguf,
+            skvs,
+        )
+    return None
+
+
+def test_v4_qwen4_cli_e2e_and_fail_closed(cli: str, tmp: str, other_cli: str = None):
+    print("[6/6] v0.4 Qwen4 E2E (single + 3-shard split, GDN+PLE+QSA+MoE, DR-01/02/03, cross-backend bit-exact, tokenize)...")
+    single_p = os.path.join(tmp, "synth_qwen4_v4.gguf")
+    split_base = os.path.join(tmp, "synth_qwen4_split")
+    sh1, sh2, sh3, kvs, tensors, s2, s3, write_gguf, skvs = build_synth_qwen4_gguf(single_p, split_base)
+
+    # 1. inspect succeeds on both single-file and 3-shard split
+    for p_in, exp_splits in [(single_p, "1"), (sh1, "3")]:
+        ri = run_cli(cli, ["inspect", p_in])
+        assert ri.returncode == 0, f"qwen4 inspect failed on {p_in}: {ri.stderr}"
+        kv = parse_kv(ri.stdout)
+        assert kv["status"] == "OK" and kv["arch"] == "qwen4exp" and kv["split_count"] == exp_splits
+
+    # 2. P1-01 + P1-02 + P2-01: cross-mode bit-exactness (1T/4T, batch/bs=2/seq/stream, single & 3-shard)
+    prompt = "abcdefghij"  # 10 tokens > idx_top_k=4 (triggers real QSA sparsity & multi-tile bs=2!)
+    ref_sig = None
+    for p_in in [single_p, sh1]:
+        for flags in [
+            ["-t", "1"],
+            ["-t", "4"],
+            ["-t", "4", "--batch-size", "2"],
+            ["-t", "4", "--no-batch-prefill"],
+            ["-t", "4", "--stream"],
+        ]:
+            rg = run_cli(cli, ["generate", p_in, "--prompt", prompt, "--max-tokens", "6", "--max-seq", "64", "--dump-logits"] + flags)
+            assert rg.returncode == 0, f"qwen4 generate {p_in} {flags} failed: {rg.stderr}"
+            sig = [l for l in (rg.stdout + "\n" + rg.stderr).splitlines() if l.startswith(("STEP0_TOP_BITS=", "STEP0_FIRST8=", "GEN_IDS="))]
+            assert len(sig) == 3, f"missing dump-logits lines: {sig}"
+            if ref_sig is None:
+                ref_sig = sig
+            else:
+                assert sig == ref_sig, f"qwen4 cross-mode bit mismatch ({p_in}, {flags}): {sig} != {ref_sig}"
+
+    # 3. P1-03: --ref must fail closed on qwen4exp (never silently run fast path)
+    r_ref = run_cli(cli, ["generate", single_p, "--prompt", "hi", "--max-tokens", "1", "--ref"])
+    assert r_ref.returncode == 2, f"qwen4 --ref must fail closed with rc=2, got {r_ref.returncode}"
+
+    # 4. P1-05: --threads > 127 and --batch-size 0 must fail closed on qwen4exp
+    r_th = run_cli(cli, ["generate", single_p, "--prompt", "hi", "--max-tokens", "1", "--threads", "128"])
+    assert r_th.returncode == 2, f"qwen4 --threads 128 must fail closed with rc=2, got {r_th.returncode}"
+    r_bs0 = run_cli(cli, ["generate", single_p, "--prompt", prompt, "--max-tokens", "6", "--max-seq", "64", "--dump-logits", "-t", "4", "--batch-size", "0"])
+    assert r_bs0.returncode == 0, f"qwen4 --batch-size 0 (sequential) failed: {r_bs0.stderr}"
+    sig_bs0 = [l for l in (r_bs0.stdout + "\n" + r_bs0.stderr).splitlines() if l.startswith(("STEP0_TOP_BITS=", "STEP0_FIRST8=", "GEN_IDS="))]
+    assert sig_bs0 == ref_sig, f"qwen4 --batch-size 0 bit mismatch: {sig_bs0} != {ref_sig}"
+
+    # 2b. DR-01: Near-tie QSA indexer counterexample (1.8237566947937012f32 + zeroed output row 201)
+    #     must remain bit-exact across RAM 1T/4T/16T, bs=2, bs=4, sequential, stream, and cross-backend!
+    dr01_tensors = []
+    for name, dims, gtype, raw in tensors:
+        if name == "blk.1.indexer.q_norm.weight":
+            arr = list(struct.unpack(f"<{len(raw) // 4}f", raw))
+            arr[0] = 1.8237566947937012
+            raw = struct.pack(f"<{len(arr)}f", *arr)
+        elif name == "output.weight":
+            row_bytes = (dims[0] // 32) * 34
+            ba = bytearray(raw)
+            ba[201 * row_bytes : 202 * row_bytes] = b"\x00" * row_bytes
+            raw = bytes(ba)
+        dr01_tensors.append((name, dims, gtype, raw))
+    dr01_p = os.path.join(tmp, "synth_qwen4_dr01.gguf")
+    write_gguf(dr01_p, kvs, dr01_tensors)
+    dr01_ref = None
+    dr01_modes = [
+        ["-t", "1"],
+        ["-t", "4"],
+        ["-t", "16"],
+        ["-t", "4", "--batch-size", "2"],
+        ["-t", "4", "--batch-size", "4"],
+        ["-t", "4", "--batch-size", "0"],
+        ["-t", "4", "--no-batch-prefill"],
+        ["-t", "4", "--stream"],
+    ]
+    for flags in dr01_modes:
+        rg = run_cli(cli, ["generate", dr01_p, "--prompt", "abcdefgh", "--max-tokens", "6", "--max-seq", "256", "--dump-logits"] + flags)
+        assert rg.returncode == 0, f"DR-01 generate {flags} failed: {rg.stderr}"
+        sig = [l for l in (rg.stdout + "\n" + rg.stderr).splitlines() if l.startswith(("STEP0_TOP_BITS=", "STEP0_FIRST8=", "GEN_IDS="))]
+        assert len(sig) == 3, f"DR-01 missing dump-logits lines: {sig}"
+        if dr01_ref is None:
+            dr01_ref = sig
+        else:
+            assert sig == dr01_ref, f"DR-01 QSA cross-mode bit mismatch ({flags}): {sig} != {dr01_ref}"
+
+    # 2c. DR-05: Direct cross-backend bit-exact check (e.g. avx512 vs v3) in the same CI test run
+    if other_cli is not None:
+        for mp, pr, mseq, expected in [
+            (single_p, prompt, "64", ref_sig),
+            (sh1, prompt, "64", ref_sig),
+            (dr01_p, "abcdefgh", "256", dr01_ref),
+        ]:
+            for flags in [["-t", "1"], ["-t", "4"], ["-t", "4", "--no-batch-prefill"], ["-t", "4", "--stream"]]:
+                ro = run_cli(other_cli, ["generate", mp, "--prompt", pr, "--max-tokens", "6", "--max-seq", mseq, "--dump-logits"] + flags)
+                assert ro.returncode == 0, f"cross-backend other_cli failed on {mp} {flags}: {ro.stderr}"
+                osig = [l for l in (ro.stdout + "\n" + ro.stderr).splitlines() if l.startswith(("STEP0_TOP_BITS=", "STEP0_FIRST8=", "GEN_IDS="))]
+                assert osig == expected, f"DR-05 cross-backend bit mismatch on {mp} {flags}: {osig} != {expected}"
+
+    # 5. P1-06 + DR-02: swapped shards, non-zero entry shard, duplicate tensors, and all-shard split.tensors.count validation
+    r_sh2 = run_cli(cli, ["inspect", sh2])
+    assert r_sh2.returncode != 0, "inspect on shard 2 directly must fail"
+    swp_base = os.path.join(tmp, "swapped_qwen4")
+    write_gguf(f"{swp_base}-00001-of-00003.gguf", kvs + skvs(0), [])
+    write_gguf(f"{swp_base}-00002-of-00003.gguf", skvs(2), s3)  # wrong split.no=2!
+    write_gguf(f"{swp_base}-00003-of-00003.gguf", skvs(1), s2)
+    assert run_cli(cli, ["inspect", f"{swp_base}-00001-of-00003.gguf"]).returncode == 2, "swapped shard inspect must fail"
+    assert run_cli(cli, ["generate", f"{swp_base}-00001-of-00003.gguf", "--prompt", "hi", "--max-tokens", "1"]).returncode == 2, "swapped shard generate must fail"
+
+    dup_base = os.path.join(tmp, "dup_qwen4")
+    write_gguf(f"{dup_base}-00001-of-00003.gguf", kvs + skvs(0), [])
+    write_gguf(f"{dup_base}-00002-of-00003.gguf", skvs(1), s2)
+    write_gguf(f"{dup_base}-00003-of-00003.gguf", skvs(2), s3 + [s2[0]])  # duplicate tensor!
+    assert run_cli(cli, ["inspect", f"{dup_base}-00001-of-00003.gguf"]).returncode == 2, "duplicate tensor inspect must fail"
+
+    gguf_u16 = 2
+    def skvs_custom(no, tc_val, tc_type=GGUF_TYPE_INT32, include_tc=True, cnt=3):
+        out = [
+            ("split.no", gguf_u16, struct.pack("<H", no)),
+            ("split.count", gguf_u16, struct.pack("<H", cnt)),
+        ]
+        if include_tc:
+            if tc_type == GGUF_TYPE_INT32:
+                out.append(("split.tensors.count", GGUF_TYPE_INT32, struct.pack("<i", tc_val)))
+            elif tc_type == GGUF_TYPE_UINT32:
+                out.append(("split.tensors.count", GGUF_TYPE_UINT32, struct.pack("<I", tc_val)))
+            else:
+                out.append(("split.tensors.count", tc_type, tc_val))
+        return out
+
+    bad_tc_cases = [
+        ("s0_777_i32", skvs_custom(0, 777, GGUF_TYPE_INT32), skvs(1), skvs(2)),
+        ("s0_777_u32", skvs_custom(0, 777, GGUF_TYPE_UINT32), skvs(1), skvs(2)),
+        ("s1_777_i32", skvs(0), skvs_custom(1, 777, GGUF_TYPE_INT32), skvs(2)),
+        ("s2_777_u32", skvs(0), skvs(1), skvs_custom(2, 777, GGUF_TYPE_UINT32)),
+        ("s0_neg1_i32", skvs_custom(0, -1, GGUF_TYPE_INT32), skvs(1), skvs(2)),
+        ("s0_zero_u32", skvs_custom(0, 0, GGUF_TYPE_UINT32), skvs(1), skvs(2)),
+        ("s1_neg1_i32", skvs_custom(0, 0, include_tc=False), skvs_custom(1, -1, GGUF_TYPE_INT32), skvs_custom(2, 0, include_tc=False)),
+        ("s2_zero_i32", skvs_custom(0, 0, include_tc=False), skvs_custom(1, 0, include_tc=False), skvs_custom(2, 0, GGUF_TYPE_INT32)),
+        ("s0_bad_type", skvs_custom(0, pack_str("57"), GGUF_TYPE_STRING), skvs(1), skvs(2)),
+    ]
+    for label, k0, k1, k2 in bad_tc_cases:
+        b = os.path.join(tmp, f"badtc_{label}")
+        write_gguf(f"{b}-00001-of-00003.gguf", kvs + k0, [])
+        write_gguf(f"{b}-00002-of-00003.gguf", k1, s2)
+        write_gguf(f"{b}-00003-of-00003.gguf", k2, s3)
+        r_i = run_cli(cli, ["inspect", f"{b}-00001-of-00003.gguf"])
+        r_g = run_cli(cli, ["generate", f"{b}-00001-of-00003.gguf", "--prompt", "hi", "--max-tokens", "1"])
+        assert r_i.returncode == 2, f"DR-02 inspect {label} must fail with rc=2, got {r_i.returncode}"
+        assert r_g.returncode == 2, f"DR-02 generate {label} must fail with rc=2, got {r_g.returncode}"
+
+    # 5b. DR-03: PLE config validation must fail closed up-front on multi-layer, out-of-range, negative, or ngram_size > 8
+    def replace_kv(kv_list, overrides):
+        return [(k, overrides[k][0], overrides[k][1]) if k in overrides else (k, vt, b) for k, vt, b in kv_list]
+
+    bad_ple_cases = [
+        ("multi_ple_0_1", {"qwen4exp.ple.layers": (GGUF_TYPE_ARRAY, struct.pack("<IQ2i", GGUF_TYPE_INT32, 2, 0, 1))}),
+        ("multi_ple_0_99", {"qwen4exp.ple.layers": (GGUF_TYPE_ARRAY, struct.pack("<IQ2i", GGUF_TYPE_INT32, 2, 0, 99))}),
+        ("oob_ple_99", {"qwen4exp.ple.layers": (GGUF_TYPE_ARRAY, struct.pack("<IQ1i", GGUF_TYPE_INT32, 1, 99))}),
+        ("neg_ple_m1", {"qwen4exp.ple.layers": (GGUF_TYPE_ARRAY, struct.pack("<IQ1i", GGUF_TYPE_INT32, 1, -1))}),
+        (
+            "ngram_9",
+            {
+                "qwen4exp.ple.ngram_size": (GGUF_TYPE_UINT32, struct.pack("<I", 9)),
+                "qwen4exp.ple.layer_multipliers": (GGUF_TYPE_ARRAY, struct.pack("<IQ9Q", GGUF_TYPE_UINT64, 9, *[1000 + i for i in range(9)])),
+                "qwen4exp.ple.head_offsets": (GGUF_TYPE_ARRAY, struct.pack("<IQ8Q", GGUF_TYPE_UINT64, 8, *[0] * 8)),
+                "qwen4exp.ple.head_vocab_sizes": (GGUF_TYPE_ARRAY, struct.pack("<IQ8Q", GGUF_TYPE_UINT64, 8, *[4] * 8)),
+            },
+        ),
+    ]
+    for label, ov in bad_ple_cases:
+        bp = os.path.join(tmp, f"badple_{label}.gguf")
+        write_gguf(bp, replace_kv(kvs, ov), tensors)
+        r_g = run_cli(cli, ["generate", bp, "--prompt", "hi", "--max-tokens", "1", "--max-seq", "32"])
+        assert r_g.returncode == 2, f"DR-03 {label} must fail with rc=2, got {r_g.returncode} ({r_g.stderr})"
+        assert "ple_compute_row_indices" not in r_g.stderr, f"DR-03 {label} failed lazily instead of up-front: {r_g.stderr}"
+
+    # 6. P2-02: tokenize --chat --no-think must match generate --chat --no-think PROMPT_IDS across Qwen2, Qwen3, AND Qwen4
+    q2_p = os.path.join(tmp, "tok_qwen2.gguf")
+    q3_p = os.path.join(tmp, "tok_qwen3.gguf")
+    build_synth_gguf(q2_p, arch="qwen2", dim=32, inter=32, n_heads=2, n_kv_heads=2, head_dim=16, ctx_len=256)
+    build_synth_gguf(q3_p, arch="qwen3", dim=32, inter=32, n_heads=2, n_kv_heads=2, head_dim=16, key_len_kv=(GGUF_TYPE_UINT32, struct.pack("<I", 16)), ctx_len=256)
+    for mp in [q2_p, q3_p, single_p]:
+        rt = run_cli(cli, ["tokenize", mp, "--prompt", "Hi", "--chat", "--no-think"])
+        rg = run_cli(cli, ["generate", mp, "--prompt", "Hi", "--chat", "--no-think", "--max-tokens", "1", "--max-seq", "256", "--dump-logits"])
+        assert rt.returncode == 0 and rg.returncode == 0, f"tokenize/generate --chat failed on {mp}: {rt.stderr} / {rg.stderr}"
+        tok_ids = rt.stdout.strip().lstrip("[").rstrip("]").replace(" ", "")
+        gen_pids = [l.split("=", 1)[1] for l in (rg.stdout + "\n" + rg.stderr).splitlines() if l.startswith("PROMPT_IDS=")][0]
+        assert tok_ids == gen_pids, f"tokenize vs generate PROMPT_IDS mismatch on {mp}: {tok_ids} != {gen_pids}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cli", required=True, help="Path to rattle_llm_cli binary")
+    ap.add_argument("--other-cli", default=None, help="Optional second CLI binary for direct cross-backend bit-exact checks")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         test_non_aligned_float_cli_paths(args.cli, tmp)
@@ -882,6 +1337,7 @@ def main():
         test_non_finite_and_tie_logits(args.cli, tmp)
         test_v3_qwen3moe_cli_e2e_and_fail_closed(args.cli, tmp)
         test_v3_sampler_and_live_streaming_cli(args.cli, tmp)
+        test_v4_qwen4_cli_e2e_and_fail_closed(args.cli, tmp, other_cli=args.other_cli)
     print("ALL CLI INTEGRATION REGRESSION TESTS PASSED!")
 
 
