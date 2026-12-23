@@ -158,3 +158,40 @@ q6k_sub16_dot_4tok row xq4 dim idx =
 unfoldable pub Q6k4TokDotsMatch : (row : List ℕ) (xq4 : List ℤ) (dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
 Q6k4TokDotsMatch row xq4 dim out limit =
     (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q6k_sub16_dot_4tok row xq4 dim idx
+
+-- 4-row x 4-token Q4_K v3 output layout:
+-- out[(b * 4 + g) * 32 + h * 16 + r * 4 + t]
+-- for block b (0..n_blocks), group g (0..4), half h (0=lo,1=hi), row r (0..4), token t (0..4)
+unfoldable pub q4k_subblock_dot_4x4_v3 : (w4 : List ℕ) (xq4 : List ℤ) (row_stride dim idx : ℕ) → ℤ
+q4k_subblock_dot_4x4_v3 w4 xq4 row_stride dim idx =
+    let g_idx = idx / 32 in
+    let rem32 = idx % 32 in
+    let h = rem32 / 16 in
+    let r = (rem32 % 16) / 4 in
+    let t = rem32 % 4 in
+    let b = g_idx / 4 in
+    let g = g_idx % 4 in
+    let qs_base = r * row_stride + 144 * b + 16 + 32 * g in
+    let x_base = t * dim + 256 * b + 64 * g in
+    cond (eqb h 0)
+      (q4k_dot_lo w4 xq4 qs_base x_base 32)
+      (q4k_dot_hi w4 xq4 qs_base (x_base + 32) 32)
+
+unfoldable pub Q4k4x4V3DotsMatch : (w4 : List ℕ) (xq4 : List ℤ) (row_stride dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q4k4x4V3DotsMatch w4 xq4 row_stride dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q4k_subblock_dot_4x4_v3 w4 xq4 row_stride dim idx
+
+-- 2-row x 4-token Q8_0 direct signed v3 output layout:
+-- out[b * 8 + r * 4 + t]
+-- for block b (0..n_blocks), row r (0..2), token t (0..4)
+unfoldable pub q8_2x4_signed_dot : (w2 : List ℕ) (xq4 : List ℤ) (row_stride dim idx : ℕ) → ℤ
+q8_2x4_signed_dot w2 xq4 row_stride dim idx =
+    let b = idx / 8 in
+    let rem8 = idx % 8 in
+    let r = rem8 / 4 in
+    let t = rem8 % 4 in
+    q8_signed_dot w2 xq4 (r * row_stride + b * 34 + 2) (t * dim + b * 32) 32
+
+unfoldable pub Q82x4SignedDotsMatch : (w2 : List ℕ) (xq4 : List ℤ) (row_stride dim : ℕ) (out : List ℤ) (limit : ℕ) → Type 0
+Q82x4SignedDotsMatch w2 xq4 row_stride dim out limit =
+    (idx : ℕ) → idx < limit → get_or out idx (pos 0) ≡ q8_2x4_signed_dot w2 xq4 row_stride dim idx

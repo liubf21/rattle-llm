@@ -21,3 +21,6 @@ q2_lbl = 5
 
 abbrev pub q3_lbl : ℕ
 q3_lbl = 6
+
+abbrev pub group_hi : ℕ
+group_hi = 7

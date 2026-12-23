@@ -37,7 +37,7 @@ use crate::quant_k::{
     q4_k_matvec_q8_rows, q4_k_matvec_ref, q6_k_batch_rows_q8, q6_k_matvec_q8_rows,
     q6_k_matvec_ref, quantize_f32_to_q8_0_i8_with_bsums,
 };
-use crate::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
+use crate::{GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
 
 ghost {
     from RattleIntegers.Integer use magnitude
@@ -2922,6 +2922,72 @@ pub fn f32_batch_rows(
     }
 }
 
+/// BF16 row-range matvec (`tensor_bytes` has length `n_rows * n_cols * 2`).
+pub fn bf16_matvec_rows(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (n_cols ≤ 1048576)
+        × (length x.now ≡ n_cols)
+        × (length out.old ≡ row_end - row_start)
+        × (length tensor_bytes.now ≡ n_rows * (n_cols * 2))
+    }
+    ensures { length out.new ≡ row_end - row_start }
+{
+    let row_stride = n_cols * 2;
+    let mut r = row_start;
+    'bf16_mv_r: while r < row_end {
+        let off = r * row_stride;
+        out[r - row_start] = crate::quant::dot_bf16_ref(&tensor_bytes[off..off + row_stride], x);
+        r += 1;
+    }
+}
+
+/// BF16 batched prefill GEMM over rows `[row_start, row_end)` and `batch_len` tokens.
+pub fn bf16_batch_rows(
+    tensor_bytes: &[u8],
+    row_start: usize,
+    row_end: usize,
+    n_rows: usize,
+    n_cols: usize,
+    batch_len: usize,
+    x_batch: &[f32],
+    out: &mut [f32],
+)
+    requires {
+        (row_start ≤ row_end)
+        × (row_end ≤ n_rows)
+        × (n_cols ≤ 1048576)
+        × (length x_batch.now ≡ specs.batch_slice_start batch_len n_cols)
+        × (length out.old ≡ (row_end - row_start) * batch_len)
+        × (length tensor_bytes.now ≡ n_rows * (n_cols * 2))
+    }
+    ensures { length out.new ≡ (row_end - row_start) * batch_len }
+{
+    let row_stride = n_cols * 2;
+    let mut r = row_start;
+    'bf16_bm_r: while r < row_end {
+        let off = r * row_stride;
+        let row_sl = &tensor_bytes[off..off + row_stride];
+        let out_base = (r - row_start) * batch_len;
+        let mut t: usize = 0;
+        'bf16_bm_t: while t < batch_len {
+            let x_t = slice_batch_f32_q8(x_batch, t, batch_len, n_cols);
+            out[out_base + t] = crate::quant::dot_bf16_ref(row_sl, x_t);
+            t += 1;
+        }
+        r += 1;
+    }
+}
+
 /// Zero-precondition-checked row-range matrix-vector multiply on an exact tensor byte slice.
 /// Works identically for both in-RAM (`&data[t.abs_offset..t.abs_offset + t.byte_len]`)
 /// and `--stream` (`pread64`) tensor buffers across all 5 GGML types.
@@ -2963,6 +3029,15 @@ pub fn matmul_tensor_slice_rows_preq(
         q6_k_matvec_q8_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x_scales, x_quants, f16_lut, out);
     } else if t.ggml_type == GGML_TYPE_F16 {
         f16_matvec_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x, out);
+    } else if t.ggml_type == GGML_TYPE_BF16 {
+        let expected_bf16 = match t.n_rows.checked_mul(t.n_cols.checked_mul(2).unwrap_or(0)) {
+            Some(v) => v,
+            None => return false,
+        };
+        if t.n_cols > 1048576 || tensor_bytes.len() != expected_bf16 {
+            return false;
+        }
+        bf16_matvec_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x, out);
     } else {
         f32_matvec_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, x, out);
     }
@@ -3026,6 +3101,15 @@ pub fn batch_matmul_tensor_slice_rows_preq(
         q6_k_batch_rows_q8(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_scales_batch, x_quants_batch, f16_lut, out);
     } else if t.ggml_type == GGML_TYPE_F16 {
         f16_batch_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_batch, out);
+    } else if t.ggml_type == GGML_TYPE_BF16 {
+        let expected_bf16 = match t.n_rows.checked_mul(t.n_cols.checked_mul(2).unwrap_or(0)) {
+            Some(v) => v,
+            None => return false,
+        };
+        if t.n_cols > 1048576 || tensor_bytes.len() != expected_bf16 {
+            return false;
+        }
+        bf16_batch_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_batch, out);
     } else {
         f32_batch_rows(tensor_bytes, row_start, row_end, t.n_rows, t.n_cols, batch_len, x_batch, out);
     }
@@ -3041,6 +3125,11 @@ pub fn read_1d_tensor_slice(tensor_bytes: &[u8], t: TensorRef, out: &mut [f32]) 
         crate::quant::read_f32_slice_into(tensor_bytes, out);
     } else if t.ggml_type == GGML_TYPE_F16 {
         crate::quant::read_f16_slice_into(tensor_bytes, out);
+    } else if t.ggml_type == GGML_TYPE_BF16 {
+        if tensor_bytes.len() != out.len() * 2 {
+            return false;
+        }
+        crate::quant::read_bf16_slice_into(tensor_bytes, out);
     } else if t.ggml_type == GGML_TYPE_Q8_0 {
         crate::quant::dequantize_q8_0_row(tensor_bytes, out);
     } else if t.ggml_type == GGML_TYPE_Q4_K {
@@ -3075,6 +3164,16 @@ pub fn decode_embedding_row_bytes(row_bytes: &[u8], ggml_type: u32, out: &mut [f
             return false;
         }
         crate::quant::read_f16_slice_into(row_bytes, out);
+    } else if ggml_type == GGML_TYPE_BF16 {
+        if row_bytes.len() != n_cols * 2 {
+            return false;
+        }
+        crate::quant::read_bf16_slice_into(row_bytes, out);
+    } else if ggml_type == GGML_TYPE_IQ4_NL {
+        if n_cols % 32 != 0 || row_bytes.len() != (n_cols / 32) * 18 {
+            return false;
+        }
+        crate::quant::dequantize_iq4_nl_row(row_bytes, out);
     } else if ggml_type == GGML_TYPE_F32 {
         if row_bytes.len() % 4 != 0 || row_bytes.len() / 4 != n_cols {
             return false;

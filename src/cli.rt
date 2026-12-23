@@ -150,24 +150,38 @@ fn parse_f32_finite(s: &str) -> Option<f32> {
     Some(f)
 }
 
-fn build_chatml_prompt(user_prompt: &[u8], arch: ArchKind, no_think: bool) -> Vec<u8> {
+pub fn format_chat_prompt_for_arch_bytes(user_prompt: &[u8], arch: &[u8], no_think: bool) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(user_prompt.len() + 192);
-    match arch {
-        ArchKind::Qwen2 => {
-            out.extend_from_slice(b"<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n");
-            out.extend_from_slice(user_prompt);
-            out.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n");
+    if arch == b"qwen2" {
+        out.extend_from_slice(b"<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n");
+        out.extend_from_slice(user_prompt);
+        out.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n");
+    } else if arch == b"qwen4exp" {
+        out.extend_from_slice(b"<|im_start|>user\n");
+        out.extend_from_slice(user_prompt);
+        out.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n");
+        if no_think {
+            out.extend_from_slice(b"<think></think>");
         }
-        ArchKind::Qwen3 | ArchKind::Qwen3MoE => {
-            out.extend_from_slice(b"<|im_start|>user\n");
-            out.extend_from_slice(user_prompt);
-            out.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n");
-            if no_think {
-                out.extend_from_slice(b"<think>\n\n</think>\n\n");
-            }
+    } else {
+        // qwen3 / qwen3moe (and other ChatML thinking models)
+        out.extend_from_slice(b"<|im_start|>user\n");
+        out.extend_from_slice(user_prompt);
+        out.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n");
+        if no_think {
+            out.extend_from_slice(b"<think>\n\n</think>\n\n");
         }
     }
     out
+}
+
+fn build_chatml_prompt(user_prompt: &[u8], arch: ArchKind, no_think: bool) -> Vec<u8> {
+    let arch_bytes: &[u8] = match arch {
+        ArchKind::Qwen2 => b"qwen2",
+        ArchKind::Qwen3 => b"qwen3",
+        ArchKind::Qwen3MoE => b"qwen3moe",
+    };
+    format_chat_prompt_for_arch_bytes(user_prompt, arch_bytes, no_think)
 }
 
 /// Inspects a GGUF file using O(header)-RAM `pread64` reads (starts at 16 MiB, grows only if header > prefix).
@@ -255,6 +269,14 @@ fn cmd_inspect(args: &[String]) {
         process::exit(2);
     }
 
+    if let Ok(true) = crate::qwen4_pool::is_qwen4exp_file(args[model_idx].as_str()) {
+        if let Err(msg) = crate::qwen4_pool::cmd_inspect_qwen4(args[model_idx].as_str()) {
+            write_err(&format!("ERR: {}", msg));
+            process::exit(2);
+        }
+        return;
+    }
+
     let s = match inspect_file_pread(args[model_idx].as_str()) {
         Ok(v) => v,
         Err(msg) => {
@@ -311,7 +333,7 @@ fn cmd_generate(args: &[String]) {
     let mut max_tokens: usize = 48;
     let mut max_seq: usize = 512;
     let mut threads: usize = 1;
-    let mut batch_size: usize = 32;
+    let mut batch_size_opt: Option<usize> = None;
     let mut use_ref = false;
     let mut use_chat = false;
     let mut no_think = false;
@@ -354,10 +376,11 @@ fn cmd_generate(args: &[String]) {
             });
             i += 2;
         } else if a == "--batch-size" && i + 1 < args.len() {
-            batch_size = parse_usize(args[i + 1].as_str()).unwrap_or_else(|| {
+            let v = parse_usize(args[i + 1].as_str()).unwrap_or_else(|| {
                 write_err("ERR: invalid --batch-size");
                 process::exit(2);
             });
+            batch_size_opt = Some(v);
             i += 2;
         } else if a == "--temp" {
             if i + 1 >= args.len() {
@@ -422,7 +445,7 @@ fn cmd_generate(args: &[String]) {
             });
             i += 2;
         } else if a == "--no-batch-prefill" {
-            batch_size = 1;
+            batch_size_opt = Some(1);
             i += 1;
         } else if a == "--ref" {
             use_ref = true;
@@ -483,6 +506,35 @@ fn cmd_generate(args: &[String]) {
         process::exit(2);
     }
 
+    if let Ok(true) = crate::qwen4_pool::is_qwen4exp_file(args[model_idx].as_str()) {
+        if use_ref {
+            write_err("ERR: --ref scalar reference mode is not supported for qwen4exp (fast path will not masquerade as --ref)");
+            process::exit(2);
+        }
+        let q4_batch_size = batch_size_opt.unwrap_or(256);
+        if let Err(msg) = crate::qwen4_pool::cmd_generate_qwen4(
+            args[model_idx].as_str(),
+            args[prompt_idx].as_str(),
+            max_tokens,
+            max_seq,
+            threads,
+            use_chat,
+            no_think,
+            stream,
+            q4_batch_size,
+            live,
+            dump_logits,
+            dump_ids,
+            params,
+            seed,
+        ) {
+            write_err(&format!("ERR: {}", msg));
+            process::exit(2);
+        }
+        return;
+    }
+
+    let batch_size: usize = batch_size_opt.unwrap_or(32);
     let (mut engine, store) = init_engine_and_store(args[model_idx].as_str(), max_seq, threads, stream);
 
     let raw_prompt = args[prompt_idx].as_bytes();
@@ -955,9 +1007,35 @@ pub fn main_entry() {
         "inspect" => cmd_inspect(args.as_slice()),
         "generate" => cmd_generate(args.as_slice()),
         "bench" => cmd_bench(args.as_slice()),
+        "tokenize" => cmd_tokenize(args.as_slice()),
         _ => {
             write_err("ERR: unknown subcommand (expected inspect, generate, or bench)");
             process::exit(2);
         }
+    }
+}
+
+fn cmd_tokenize(args: &[String]) {
+    let mut model_idx: usize = 0;
+    let mut prompt_idx: usize = 0;
+    let mut use_chat = false;
+    let mut no_think = false;
+    let mut i: usize = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--model" && i + 1 < args.len() { model_idx = i + 1; i += 2; }
+        else if a == "--prompt" && i + 1 < args.len() { prompt_idx = i + 1; i += 2; }
+        else if a == "--chat" { use_chat = true; i += 1; }
+        else if a == "--no-think" { no_think = true; i += 1; }
+        else if !a.starts_with("--") && model_idx == 0 { model_idx = i; i += 1; }
+        else { write_err("ERR: Usage: rattle_llm_cli tokenize <model.gguf> --prompt <text>"); process::exit(2); }
+    }
+    if model_idx == 0 || prompt_idx == 0 {
+        write_err("ERR: Usage: rattle_llm_cli tokenize <model.gguf> --prompt <text>");
+        process::exit(2);
+    }
+    if let Err(msg) = crate::qwen4_pool::cmd_tokenize_any(args[model_idx].as_str(), args[prompt_idx].as_str(), use_chat, no_think) {
+        write_err(&format!("ERR: {}", msg));
+        process::exit(2);
     }
 }

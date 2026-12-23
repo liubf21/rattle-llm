@@ -52,6 +52,9 @@ from Rattle.rattle_llm.crate.given use
     quant-dot_q8_0_ref-given,
     quant-q8_0_matvec_ref-given,
     quant-read_f16_slice_into-given,
+    quant-read_bf16_slice_into-given,
+    quant-dequantize_iq4_nl_row-given,
+    quant-dot_bf16_ref-given,
     quant-read_f32_slice_into-given,
     quant-read_q8_0_block-given,
     tokenizer-append_bytes-given,
@@ -167,6 +170,26 @@ abbrev pub quant-read_f16_slice_into {𝓁} : quant-read_f16_slice_into-given {�
 quant-read_f16_slice_into = record {
   read_f16_loop = λ now. (now.i ≤ now.n) × (length now.out.old ≡ now.n);
   read_f16_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub quant-read_bf16_slice_into {𝓁} : quant-read_bf16_slice_into-given {𝓁, _}
+quant-read_bf16_slice_into = record {
+  read_bf16_loop = λ now. (now.i ≤ now.n) × (length now.out.old ≡ now.n);
+  read_bf16_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub quant-dequantize_iq4_nl_row {𝓁} : quant-dequantize_iq4_nl_row-given {𝓁, _}
+quant-dequantize_iq4_nl_row = record {
+  deq_iq4nl_blocks = λ now. (now.b ≤ now.n_blocks) × (length now.out.old ≡ length now.args.out.old);
+  deq_iq4nl_blocks-measure = λ now. now.n_blocks - now.b;
+  deq_iq4nl_elems = λ now. (now.j ≤ 16) × (length now.out.old ≡ length now.args.out.old);
+  deq_iq4nl_elems-measure = λ now. 16 - now.j;
+}
+
+abbrev pub quant-dot_bf16_ref {𝓁} : quant-dot_bf16_ref-given {𝓁, _}
+quant-dot_bf16_ref = record {
+  dot_bf16_loop = λ now. now.i ≤ now.n;
+  dot_bf16_loop-measure = λ now. now.n - now.i;
 }
 
 abbrev pub quant-read_q8_0_block {𝓁} : quant-read_q8_0_block-given {𝓁, _}
@@ -1487,4 +1510,220 @@ sample-impl-Utf8StreamDecoder-push_bytes = record {
   utf8_emit-measure = λ now. now.need - now.k;
   utf8_tail = λ now. (now.r ≤ now.total) × (length now.self.old.pending ≡ now.total);
   utf8_tail-measure = λ now. now.total - now.r;
+}
+
+
+-- ============================================================================
+-- v0.4 BF16 & Qwen4 Hybrid Primitives Invariants
+-- ============================================================================
+
+abbrev pub ops_fast-bf16_matvec_rows {𝓁} : given.ops_fast-bf16_matvec_rows-given {𝓁, _}
+ops_fast-bf16_matvec_rows = record {
+  bf16_mv_r = λ now.
+      (now.args.row_start ≤ now.r)
+      × (now.r ≤ now.args.row_end)
+      × (length now.out.old ≡ now.args.row_end - now.args.row_start);
+  bf16_mv_r-measure = λ now. now.args.row_end - now.r;
+}
+
+abbrev pub ops_fast-bf16_batch_rows {𝓁} : given.ops_fast-bf16_batch_rows-given {𝓁, _}
+ops_fast-bf16_batch_rows = record {
+  bf16_bm_r = λ now.
+      (now.args.row_start ≤ now.r)
+      × (now.r ≤ now.args.row_end)
+      × (length now.out.old ≡ (now.args.row_end - now.args.row_start) * now.args.batch_len);
+  bf16_bm_r-measure = λ now. now.args.row_end - now.r;
+  bf16_bm_t = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (length now.out.old ≡ (now.args.row_end - now.args.row_start) * now.args.batch_len);
+  bf16_bm_t-measure = λ now. now.args.batch_len - now.t;
+}
+
+abbrev pub qwen4-ple_compute_row_indices {𝓁} : given.qwen4-ple_compute_row_indices-given {𝓁, _}
+qwen4-ple_compute_row_indices = record {
+  ple_ctx = λ now. now.s ≤ now.args.ngram_size;
+  ple_ctx-measure = λ now. now.args.ngram_size - now.s;
+  ple_ng = λ now. (now.ng ≤ now.n_grams) × (length now.out_rows.old ≡ now.n_heads);
+  ple_ng-measure = λ now. now.n_grams - now.ng;
+  ple_mix = λ now. now.j ≤ now.n_len;
+  ple_mix-measure = λ now. now.n_len - now.j;
+  ple_head = λ now. (now.g ≤ now.args.heads_per_ngram) × (length now.out_rows.old ≡ now.n_heads);
+  ple_head-measure = λ now. now.args.heads_per_ngram - now.g;
+}
+
+abbrev pub qwen4-checked_rope_neox_partial {𝓁} : given.qwen4-checked_rope_neox_partial-given {𝓁, _}
+qwen4-checked_rope_neox_partial = record {
+  prope_dim = λ now. (now.i ≤ now.half) × (length now.vec.old ≡ now.expected);
+  prope_dim-measure = λ now. now.half - now.i;
+  prope_head = λ now. (now.h ≤ now.args.n_heads) × (length now.vec.old ≡ now.expected);
+  prope_head-measure = λ now. now.args.n_heads - now.h;
+}
+
+abbrev pub qwen4-q4_gdn_l2_norm_heads {𝓁} : given.qwen4-q4_gdn_l2_norm_heads-given {𝓁, _}
+qwen4-q4_gdn_l2_norm_heads = record {
+  gdn_l2_h = λ now. (now.h ≤ now.args.n_heads) × (length now.v.old ≡ now.expected);
+  gdn_l2_h-measure = λ now. now.args.n_heads - now.h;
+  gdn_l2_sum = λ now. now.d ≤ now.args.head_dim;
+  gdn_l2_sum-measure = λ now. now.args.head_dim - now.d;
+  gdn_l2_scale = λ now. (now.d2 ≤ now.args.head_dim) × (length now.v.old ≡ now.expected);
+  gdn_l2_scale-measure = λ now. now.args.head_dim - now.d2;
+}
+
+abbrev pub qwen4-q4_gdn_recurrence_head {𝓁} : given.qwen4-q4_gdn_recurrence_head-given {𝓁, _}
+qwen4-q4_gdn_recurrence_head = record {
+  gdn_row = λ now.
+      (now.j ≤ now.hd)
+      × (length now.state.old ≡ now.mat_len)
+      × (length now.out.old ≡ now.hd);
+  gdn_row-measure = λ now. now.hd - now.j;
+  gdn_pass1 = λ now.
+      (now.i ≤ now.hd)
+      × (now.i % 8 ≡ 0)
+      × (length now.state.old ≡ now.mat_len);
+  gdn_pass1-measure = λ now. now.hd - now.i;
+  gdn_pass2 = λ now.
+      (now.i2 ≤ now.hd)
+      × (now.i2 % 8 ≡ 0)
+      × (length now.state.old ≡ now.mat_len);
+  gdn_pass2-measure = λ now. now.hd - now.i2;
+}
+
+abbrev pub qwen4-checked_bf16_matvec_slice {𝓁} : given.qwen4-checked_bf16_matvec_slice-given {𝓁, _}
+qwen4-checked_bf16_matvec_slice = record {
+  bf16_r4 = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (length now.out.old ≡ now.rows);
+  bf16_r4-measure = λ now. now.rows - now.i;
+  bf16_c4 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  bf16_c4-measure = λ now. now.args.n_cols - now.c;
+  bf16_r1 = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (length now.out.old ≡ now.rows);
+  bf16_r1-measure = λ now. now.rows - now.i;
+  bf16_c1 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  bf16_c1-measure = λ now. now.args.n_cols - now.c;
+}
+
+abbrev pub qwen4-checked_bf16_batch_slice {𝓁} : given.qwen4-checked_bf16_batch_slice-given {𝓁, _}
+qwen4-checked_bf16_batch_slice = record {
+  bf16_br2 = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (now.out_row ≤ now.out_expected)
+      × (length now.out.old ≡ now.out_expected);
+  bf16_br2-measure = λ now. now.rows - now.i;
+  bf16_bt24 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  bf16_bt24-measure = λ now. now.args.batch_len - now.t;
+  bf16_bc24 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  bf16_bc24-measure = λ now. now.args.n_cols - now.c;
+  bf16_bt21 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  bf16_bt21-measure = λ now. now.args.batch_len - now.t;
+  bf16_bc21 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  bf16_bc21-measure = λ now. now.args.n_cols - now.c;
+  bf16_br = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (now.out_row ≤ now.out_expected)
+      × (length now.out.old ≡ now.out_expected);
+  bf16_br-measure = λ now. now.rows - now.i;
+  bf16_bt4 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  bf16_bt4-measure = λ now. now.args.batch_len - now.t;
+  bf16_bc4 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  bf16_bc4-measure = λ now. now.args.n_cols - now.c;
+  bf16_bt1 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  bf16_bt1-measure = λ now. now.args.batch_len - now.t;
+  bf16_bc1 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  bf16_bc1-measure = λ now. now.args.n_cols - now.c;
+}
+
+abbrev pub qwen4-checked_f32_matvec_slice {𝓁} : given.qwen4-checked_f32_matvec_slice-given {𝓁, _}
+qwen4-checked_f32_matvec_slice = record {
+  f32_r4 = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (length now.out.old ≡ now.rows);
+  f32_r4-measure = λ now. now.rows - now.i;
+  f32_c4 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  f32_c4-measure = λ now. now.args.n_cols - now.c;
+  f32_r1 = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (length now.out.old ≡ now.rows);
+  f32_r1-measure = λ now. now.rows - now.i;
+  f32_c1 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  f32_c1-measure = λ now. now.args.n_cols - now.c;
+}
+
+abbrev pub qwen4-checked_f32_batch_slice {𝓁} : given.qwen4-checked_f32_batch_slice-given {𝓁, _}
+qwen4-checked_f32_batch_slice = record {
+  f32_br2 = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (now.out_row ≤ now.out_expected)
+      × (length now.out.old ≡ now.out_expected);
+  f32_br2-measure = λ now. now.rows - now.i;
+  f32_bt24 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  f32_bt24-measure = λ now. now.args.batch_len - now.t;
+  f32_bc24 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  f32_bc24-measure = λ now. now.args.n_cols - now.c;
+  f32_bt21 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  f32_bt21-measure = λ now. now.args.batch_len - now.t;
+  f32_bc21 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  f32_bc21-measure = λ now. now.args.n_cols - now.c;
+  f32_br = λ now.
+      (now.i ≤ now.rows)
+      × (now.w_off ≤ length now.args.tensor_bytes.now)
+      × (now.out_row ≤ now.out_expected)
+      × (length now.out.old ≡ now.out_expected);
+  f32_br-measure = λ now. now.rows - now.i;
+  f32_bt4 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  f32_bt4-measure = λ now. now.args.batch_len - now.t;
+  f32_bc4 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  f32_bc4-measure = λ now. now.args.n_cols - now.c;
+  f32_bt1 = λ now.
+      (now.t ≤ now.args.batch_len)
+      × (now.x_off ≤ length now.args.x_batch.now)
+      × (length now.out.old ≡ now.out_expected);
+  f32_bt1-measure = λ now. now.args.batch_len - now.t;
+  f32_bc1 = λ now. (now.c ≤ now.args.n_cols) × (now.c % 8 ≡ 0);
+  f32_bc1-measure = λ now. now.args.n_cols - now.c;
+}
+
+abbrev pub qwen4-checked_dot_f32_simd {𝓁} : given.qwen4-checked_dot_f32_simd-given {𝓁, _}
+qwen4-checked_dot_f32_simd = record {
+  dot8 = λ now. now.i ≤ now.n;
+  dot8-measure = λ now. now.n - now.i;
+  dot1 = λ now. now.i ≤ now.n;
+  dot1-measure = λ now. now.n - now.i;
+}
+
+abbrev pub qwen4-checked_axpy_f32_simd {𝓁} : given.qwen4-checked_axpy_f32_simd-given {𝓁, _}
+qwen4-checked_axpy_f32_simd = record {
+  axpy8 = λ now. (now.i ≤ now.n) × (length now.dst.old ≡ now.n);
+  axpy8-measure = λ now. now.n - now.i;
+  axpy1 = λ now. (now.i ≤ now.n) × (length now.dst.old ≡ now.n);
+  axpy1-measure = λ now. now.n - now.i;
 }

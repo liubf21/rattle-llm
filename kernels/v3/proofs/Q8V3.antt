@@ -37,7 +37,7 @@ z_i8_term_bound (pos a) (negsuc b) la ua lb ub = grind
 z_i8_term_bound (negsuc a) (pos b) la ua lb ub = grind
 z_i8_term_bound (negsuc a) (negsuc b) la ua lb ub = grind
 
-q8_signed_dot_bound : (w : List ℕ) (xq : List ℤ) (wb xb n : ℕ)
+pub q8_signed_dot_bound : (w : List ℕ) (xq : List ℤ) (wb xb n : ℕ)
     → ((i : ℕ) → get_or w i 0 < 256)
     → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
     → negative (16384 * n) ≤ℤ q8_signed_dot w xq wb xb n × q8_signed_dot w xq wb xb n ≤ℤ pos (16384 * n)
@@ -129,7 +129,7 @@ q8_signed_dot_split8 w xq wb xb =
     e16 ∙ z_interleave8 (p 0) (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) (p 8) (p 9) (p 10) (p 11) (p 12) (p 13) (p 14) (p 15)
 
 -- Core AVX2 Q8_0 32-element block lemma (vpmovsxbw + vpmaddwd + vpaddd)!
-q8_avx2_block_sum : (w : List ℕ) (xq : List ℤ) (wb xb : ℕ)
+pub q8_avx2_block_sum : (w : List ℕ) (xq : List ℤ) (wb xb : ℕ)
     → ((i : ℕ) → get_or w i 0 < 256)
     → ((i : ℕ) → negative 128 ≤ℤ get_or xq i (pos 0) × get_or xq i (pos 0) <ℤ pos 128)
     → let w0 = joined size16 16 λ k. sign_extended size8 size16 (lane size8 k (joined size8 16 λ i. get_or w (wb + i) 0)) in
