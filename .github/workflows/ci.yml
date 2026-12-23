@@ -18,11 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify frozen specs/LlmSpec.antt & specs/V2Spec.antt SHA-256
+      - name: Verify frozen specs (LlmSpec, V2Spec, V3Spec) & specs/V4Spec.antt SHA-256
         run: |
           printf '%s  specs/LlmSpec.antt\n' 019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290 \
             | sha256sum -c -
           printf '%s  specs/V2Spec.antt\n' 7f8fa1c1b95275cb7dd66e38944c664cfeb9df155b331d1c8861873853653448 \
+            | sha256sum -c -
+          printf '%s  specs/V3Spec.antt\n' f1c05eeb04ff2c7cb72fe91c9ed04319ab7338921d7b0af4634b087cafeccc5a \
+            | sha256sum -c -
+          printf '%s  specs/V4Spec.antt\n' f386d90f251a4c7dc04643f582b3c092c5b2b29366e9983d5c1ee11944cebed2 \
             | sha256sum -c -
 
       - name: Verify zero proof escapes or unsafe blocks
