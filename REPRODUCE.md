@@ -22,16 +22,18 @@
       - Download: `https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf`
     - **Qwen3-30B-A3B Q4_K_M (MoE)**: `Qwen3-30B-A3B-Q4_K_M.gguf` (`18,556,685,824` bytes, SHA-256 `0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5`)
       - Download: `https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf`
+    - **Qwen4-35B-A3B Q4_K_M (`qwen4exp`, 3-shard)**: `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` .. `00003-of-00003.gguf` (`32,897,838,496` bytes total across 3 shards, `882` tensors, `gguf_version=3`; cross-verified against mainline `llama.cpp` `llama-completion --no-conversation --temp 0 --top-k 1` built with `-DGGML_NATIVE=ON`)
 
 ---
 
 ## 1. Verify Spec Integrity & Zero-Escape Audit (No Rattle Needed)
 
 ```bash
-# Frozen v0.1 spec and v0.2 spec extension SHA-256 must match exactly:
+# Frozen v0.1/v0.2/v0.3 specs and v0.4 spec extension SHA-256 must match exactly:
 printf '%s  specs/LlmSpec.antt\n' 019b34d0ee7e42fa38b15b0f7d0910079c6bf89ad6a7c366adadf91febaf3290 | sha256sum -c -
 printf '%s  specs/V2Spec.antt\n' 7f8fa1c1b95275cb7dd66e38944c664cfeb9df155b331d1c8861873853653448 | sha256sum -c -
 printf '%s  specs/V3Spec.antt\n' f1c05eeb04ff2c7cb72fe91c9ed04319ab7338921d7b0af4634b087cafeccc5a | sha256sum -c -
+printf '%s  specs/V4Spec.antt\n' f386d90f251a4c7dc04643f582b3c092c5b2b29366e9983d5c1ee11944cebed2 | sha256sum -c -
 
 # Zero proof escapes / unsafe / #[partial] / proved = False / unproved / axioms across code & BUILD files:
 python3 - << 'PY'
@@ -70,9 +72,10 @@ bazel test //... --nocache_test_results --test_output=all
 # Verify zero unproved or axiom artifacts in bazel-bin/:
 test -z "$(find bazel-bin/ -name '*.unproved' -o -name '*.axioms')"
 
-# Verify static-PIE binary footprint:
-ls -lh bazel-bin/rattle_llm_cli
-file bazel-bin/rattle_llm_cli
+# Verify static-PIE binary footprint (v0.4: 1,420,312 B x86-64-v3 / 1,416,944 B AVX-512, NEEDED=0):
+ls -lh bazel-bin/rattle_llm_cli bazel-bin/rattle_llm_cli_avx512
+file bazel-bin/rattle_llm_cli bazel-bin/rattle_llm_cli_avx512
+readelf -d bazel-bin/rattle_llm_cli | grep NEEDED || echo 'NEEDED=0'
 ```
 
 ---
@@ -213,5 +216,38 @@ PB="用一句话解释什么是形式化验证。"
   --temp 0.6 --top-k 40 --top-p 0.95 --repeat-penalty 1.05 --seed 42 --dump-ids
 
 # 4. Opt-in manual AVX-512 VNNI unit & CLI regression tests (excluded from `bazel test //...`; requires x86-64-v4 + avx512vbmi + avx512_vbmi2 + avx512_vnni + avx512_vpopcntdq):
+bazel test //tests:conformance_avx512_test //tests:cli_regression_test_avx512 --nocache_test_results --test_output=all
+```
+
+---
+
+## 8. Real Qwen4-35B-A3B (`Q4_K_M`, 3-Shard `qwen4exp`) & Direct Cross-Backend CI
+
+Set `QWEN4_MODEL=/path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`:
+
+```bash
+# 1. O(header)-RAM multi-shard inspect (validates split.no/split.count/split.tensors.count & tensor uniqueness):
+# Expected: status=OK, arch=qwen4exp, split_count=3, file_bytes=32897838496, gguf_version=3, tensor_count=882
+./bazel-bin/rattle_llm_cli inspect "$QWEN4_MODEL"
+./bazel-bin/rattle_llm_cli_avx512 inspect "$QWEN4_MODEL"
+
+# 2. Prompt A (Coding, 29p/64g) — Tier 2 bit-exact across v3/avx512 & 16T/32T (STEP0_TOP_BITS=1102227971),
+#    64/64 exact greedy match vs mainline llama.cpp:
+PROMPT_A=$'<|im_start|>user\nWrite a concise Python function is_prime(n) and explain its complexity in one sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+./bazel-bin/rattle_llm_cli generate "$QWEN4_MODEL" --prompt "$PROMPT_A" --max-tokens 64 -t 32 --dump-logits --dump-ids
+./bazel-bin/rattle_llm_cli_avx512 generate "$QWEN4_MODEL" --prompt "$PROMPT_A" --max-tokens 64 -t 32 --dump-logits --dump-ids
+
+# 3. Prompt B (Completion, 5p/8g) — Tier 2 bit-exact across RAM / --batch-size 2 / --no-batch-prefill / --stream / avx512
+#    (STEP0_TOP_BITS=1099386541, GEN_IDS=11751,13,561,6511,314,9338,369,524), 8/8 exact vs llama.cpp:
+for extra in "" "--batch-size 2" "--no-batch-prefill" "--stream"; do
+  ./bazel-bin/rattle_llm_cli generate "$QWEN4_MODEL" --prompt "The capital of France is" --max-tokens 8 -t 16 $extra --dump-logits --dump-ids
+done
+
+# 4. Prompt C (Chinese --chat --no-think, 21p to EOS) — STEP0_TOP_BITS=1105869383, GEN_IDS=109705 (巴黎), zero <think> leak:
+./bazel-bin/rattle_llm_cli tokenize "$QWEN4_MODEL" --prompt "法国的首都是哪里？只回答城市名。" --chat --no-think
+./bazel-bin/rattle_llm_cli generate "$QWEN4_MODEL" --prompt "法国的首都是哪里？只回答城市名。" --chat --no-think --max-tokens 32 -t 32 --dump-logits --dump-ids
+
+# 5. Direct cross-backend CI regression suite (passes --other-cli //:rattle_llm_cli to compare v3 vs avx512
+#    on single-file, 3-shard, and near-tie QSA synthetic qwen4exp models):
 bazel test //tests:conformance_avx512_test //tests:cli_regression_test_avx512 --nocache_test_results --test_output=all
 ```
